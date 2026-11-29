@@ -90,6 +90,15 @@ def _fake(conn, config, *, mismatch=False, sleep=0.0, error=None):
             conn.send(("ok", dict(_PHASE, hanchans=played or 1)))
 
 
+def fake_never_ready(conn, config):
+    time.sleep(30)
+
+
+def fake_wrong_pid(conn, config):
+    conn.send(("ready", {"environment": None, "pid": 1}))
+    conn.recv()
+
+
 def fake_ok(conn, config):
     _fake(conn, config)
 
@@ -254,6 +263,25 @@ class StopAndCleanupTest(unittest.TestCase):
         self.assertEqual(report["stop_reason"], "monitoring failed: OSError")
         self.assert_cleaned(report)
 
+    def test_worker_rss_is_monitored_before_ready(self):
+        parent = os.getpid()
+        original = cost.proc_status_kib
+
+        def large_worker(pid, field):
+            return original(pid, field) if pid == parent else 10**9
+
+        with mock.patch.object(cost, "proc_status_kib", large_worker):
+            report = self.run_fake(fake_never_ready)
+        self.assertEqual(report["status"], cost.STATUS_LIMIT)
+        self.assertIn("VmRSS", report["stop_reason"])
+        self.assert_cleaned(report)
+
+    def test_ready_pid_must_match_the_started_process(self):
+        report = self.run_fake(fake_wrong_pid)
+        self.assertEqual(report["status"], cost.STATUS_INVALID)
+        self.assertEqual(report["stop_reason"], "C0 worker reported a different pid")
+        self.assert_cleaned(report)
+
     def test_first_pair_projection_over_budget_stops(self):
         report = self.run_fake(
             fake_ok,
@@ -364,6 +392,25 @@ class RequestRaceTest(unittest.TestCase):
         with self.assertRaises(cost.MeasurementStop) as stopped:
             worker.request(None, 5, TripsAfterReceive())
         self.assertEqual(stopped.exception.status, cost.STATUS_LIMIT)
+
+    def test_response_after_the_deadline_is_not_accepted(self):
+        class Quiet:
+            def check(self):
+                pass
+
+        parent, child = SPAWN.Pipe()
+        child.send(("ok", {"wall_seconds": 0.0}))
+        worker = cost.Worker.__new__(cost.Worker)
+        worker.condition = cost.C0
+        worker.conn = parent
+        worker.process = mock.Mock(is_alive=mock.Mock(return_value=True))
+        worker.ipc_wall_seconds = 0.0
+        clock = iter([0.0] + [10.0] * 10)
+        with mock.patch.object(cost.time, "perf_counter", lambda: next(clock)):
+            with self.assertRaises(cost.MeasurementStop) as stopped:
+                worker.request(None, 5, Quiet())
+        self.assertEqual(stopped.exception.status, cost.STATUS_LIMIT)
+        self.assertEqual(stopped.exception.reason, "C0 worker timed out")
 
 
 class TreeBytesTest(unittest.TestCase):
