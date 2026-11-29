@@ -112,7 +112,7 @@ jobs:
           retention-days: 7
 
   # The full suite without the ML dependency, split so that a slow runner stays
-  # inside the job limit (#467). Every test module is in exactly one shard.
+  # inside the job limit (#467, #602). Every test module is in exactly one shard.
   test-shards:
     name: tests-shard-${{ matrix.shard }}
     needs: native-wheel
@@ -121,7 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3, 4]
 
     steps:
       - name: Check out repository
@@ -156,32 +156,17 @@ jobs:
         shell: bash
         env:
           TEST_SHARD: "${{ matrix.shard }}"
-          TEST_SHARD_COUNT: "3"
+          TEST_SHARD_COUNT: "5"
         run: |
-          mapfile -d '' -t test_files < <(
-            find tests -type f -name 'test*.py' -print0 | sort -z
-          )
-          ((${#test_files[@]} > 0))
-
-          declare -A seen_patterns=()
+          # #602: modules are balanced by measured seconds; every module is in
+          # exactly one shard and duplicate basenames fail.
+          shard_list="$RUNNER_TEMP/test-shard-files.txt"
+          python scripts/ci_test_shards.py --shard "$TEST_SHARD" --count "$TEST_SHARD_COUNT" > "$shard_list"
           selected_patterns=()
-          for index in "${!test_files[@]}"; do
-            test_file="${test_files[$index]}"
-            pattern="$(basename "$test_file")"
-            if [[ -n "${seen_patterns[$pattern]:-}" ]]; then
-              echo "Duplicate test filename cannot be selected safely: $pattern" >&2
-              echo "  ${seen_patterns[$pattern]}" >&2
-              echo "  $test_file" >&2
-              exit 1
-            fi
-            seen_patterns[$pattern]="$test_file"
-            if (( index % TEST_SHARD_COUNT == TEST_SHARD )); then
-              selected_patterns+=("$pattern")
-            fi
-          done
+          while IFS= read -r test_file; do
+            selected_patterns+=("$(basename "$test_file")")
+          done < "$shard_list"
           ((${#selected_patterns[@]} > 0))
-
-          echo "Test shard ${TEST_SHARD}/${TEST_SHARD_COUNT}: ${#selected_patterns[@]} of ${#test_files[@]} modules"
 
           # The runner lives under RUNNER_TEMP, so explicitly keep the repository
           # root importable for namespace-package imports such as `from tests import ...`.
@@ -243,7 +228,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3, 4]
 
     steps:
       - name: Check out repository
@@ -284,22 +269,13 @@ jobs:
         shell: bash
         env:
           ML_TEST_SHARD: "${{ matrix.shard }}"
-          ML_TEST_SHARD_COUNT: "3"
+          ML_TEST_SHARD_COUNT: "5"
         run: |
-          mapfile -d '' -t test_files < <(
-            find tests -type f -name 'test*.py' -print0 | sort -z
-          )
-          ((${#test_files[@]} > 0))
-
-          selected_files=()
-          for index in "${!test_files[@]}"; do
-            if (( index % ML_TEST_SHARD_COUNT == ML_TEST_SHARD )); then
-              selected_files+=("${test_files[$index]}")
-            fi
-          done
+          # #602: the same balanced assignment as the test shards.
+          shard_list="$RUNNER_TEMP/ml-test-shard-files.txt"
+          python scripts/ci_test_shards.py --shard "$ML_TEST_SHARD" --count "$ML_TEST_SHARD_COUNT" > "$shard_list"
+          mapfile -t selected_files < "$shard_list"
           ((${#selected_files[@]} > 0))
-
-          echo "ML test shard ${ML_TEST_SHARD}/${ML_TEST_SHARD_COUNT}: ${#selected_files[@]} of ${#test_files[@]} modules"
 
           # The runner lives under RUNNER_TEMP, so explicitly keep the repository
           # root importable for namespace-package imports such as `from tests import ...`.
