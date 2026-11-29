@@ -62,6 +62,7 @@ LIMITS = {
 }
 PROJECTION_SAFETY = 1.25
 POLL_SECONDS = 1.0
+MONITOR_JOIN_SECONDS = 30.0
 EXTRAPOLATION_HANCHANS = (360, 3000)
 EXTRAPOLATION_SAFETY = 2
 ACCESS = "measurement executor only (lisbun/lisjong-arena#600)"
@@ -167,16 +168,24 @@ def meminfo_kib(field: str) -> int:
     raise OSError(f"{field} is missing in /proc/meminfo")
 
 
-def _raise(error: OSError) -> None:
-    raise error
-
-
 def tree_bytes(root: Path) -> int:
-    """``root`` 配下のfileのbytes合計。走査できなければ例外（過小値を返さない）。"""
+    """``root`` 配下のfileのbytes合計。走査できなければ例外（過小値を返さない）。
+
+    許すのは、走査中に消えたstaging（captureの書込みはstaging directoryへ書いてから
+    renameで確定する）の``FileNotFoundError``だけ。root自体が読めなければ例外。
+    """
     if not os.path.isdir(root):
         raise OSError(f"{root} is not a readable directory")
+
+    def onerror(error: OSError) -> None:
+        if isinstance(error, FileNotFoundError) and os.path.normpath(
+            error.filename or ""
+        ) != os.path.normpath(root):
+            return
+        raise error
+
     total = 0
-    for dirpath, _, filenames in os.walk(root, onerror=_raise):
+    for dirpath, _, filenames in os.walk(root, onerror=onerror):
         for name in filenames:
             try:
                 total += os.lstat(os.path.join(dirpath, name)).st_size
@@ -726,12 +735,15 @@ def run_measurement(
         report["status"] = STATUS_FAILED
         report["stop_reason"] = f"parent raised {type(error).__name__}"
     finally:
+        # 監視は測定の終わりで止める。workerの停止・削除中は監視対象が意図どおり
+        # 消えるので、続けると誤ったSTOPになる（cleanupを含む全体wallは下で検査する）
+        monitor.finished.set()
+        monitor.join(MONITOR_JOIN_SECONDS)
+        monitor_stopped = not monitor.is_alive()
         stopped = {condition: worker.close() for condition, worker in workers.items()}
         cleanup_started = time.perf_counter()
         report["cleanup"] = remove_directory(directory, remover)
         harness["cleanup_wall_seconds"] = time.perf_counter() - cleanup_started
-        monitor.finished.set()
-        monitor.join(5)
         report["monitor"] = {
             "peak_total_rss_kib": monitor.peak_rss_kib,
             "peak_temp_disk_bytes": monitor.peak_disk_bytes,
@@ -750,6 +762,8 @@ def run_measurement(
         report["harness"] = harness
 
     problems = []
+    if not monitor_stopped:
+        problems.append("the monitor did not stop before cleanup")
     if not all(stopped.values()):
         problems.append("a worker did not stop")
     if not report["cleanup"]["removed"]:
