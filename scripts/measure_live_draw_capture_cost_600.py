@@ -424,8 +424,8 @@ def pair_schedule(seeds=SEEDS) -> list[tuple[int, int, int, tuple[str, str]]]:
 class Monitor(threading.Thread):
     """全processのVmRSS合計・一時disk・wall timeを1秒ごとに見る（sampled soft STOP）。
 
-    起動直後（worker起動前）から親processを監視し、workerの準備ができたら
-    ``add_pid`` で対象に加える。異常・上限超過は ``tripped`` と ``reason`` に残す。
+    起動直後（worker起動前）から親processを監視し、各workerは ``process.start()``
+    の直後に ``add_pid`` で対象に加える（起動中も監視する）。異常・上限超過は ``tripped`` と ``reason`` に残す。
     """
 
     def __init__(self, directory: Path, limits: dict, started: float) -> None:
@@ -518,6 +518,11 @@ class Worker:
                 kind, value = self.conn.recv()
                 # 応答と監視の停止通知が競合しても、tripしていれば応答を採用しない
                 monitor.check()
+                # deadlineを過ぎてから届いた応答も採用しない
+                if time.perf_counter() > deadline:
+                    raise MeasurementStop(
+                        STATUS_LIMIT, f"{self.condition} worker timed out"
+                    )
                 if kind == "error":
                     raise MeasurementStop(
                         STATUS_FAILED, f"{self.condition} worker raised {value}"
@@ -660,14 +665,22 @@ def run_measurement(
                 engine_revision,
             )
             workers[condition] = Worker(context, config, target)
+            # 起動（wheel比較・native import等）の間も監視するため、start直後に登録する
+            monitor.add_pid(workers[condition].process.pid)
         timeout = float(limits["hanchan_timeout_seconds"])
         ready = {}
         startup = {}
         for condition, worker in workers.items():
             ready[condition] = worker.request(None, timeout, monitor)
             startup[condition] = time.perf_counter() - worker.started
-            monitor.add_pid(ready[condition]["pid"])
+            if ready[condition].get("pid") != worker.process.pid:
+                raise MeasurementStop(
+                    STATUS_INVALID, f"{condition} worker reported a different pid"
+                )
         harness["worker_startup_wall_seconds"] = startup
+        # 最初のplayの前に、両workerを含めて同期でsampleする
+        monitor.sample()
+        monitor.check()
         environments = {c: r["environment"] for c, r in ready.items()}
         if environments[C0] != environments[C1]:
             raise MeasurementStop(STATUS_INVALID, "worker environments differ")
