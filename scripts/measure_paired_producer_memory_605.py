@@ -180,15 +180,20 @@ def _synthetic_hanchans(source):
         return completed, _relabel(captured, seed, placement)
 
     def build(captures, **kwargs):
-        relabeled = [dataclasses.replace(item, seed=SOURCE_SEED) for item in captures]
-        rows, events, status = real_build(relabeled, **kwargs)
-        for row, item in zip(rows, captures, strict=True):
+        # 半荘ごとに元のseedで射影してから付け替える。旧producerは全件を1回で渡すので、
+        # まとめて元のseedへ戻すと(seed, placement)が重複してK1に当たる
+        rows = []
+        for item in captures:
+            (row,), _, _ = real_build(
+                [dataclasses.replace(item, seed=SOURCE_SEED)], **kwargs
+            )
             row["seed"] = item.seed
             for kyoku in row["kyokus"]:
                 kyoku["round_seed"] = derive_round_seed(
                     item.seed, kyoku["round_ordinal"]
                 )
-        return rows, events, status
+            rows.append(row)
+        return rows, None, None
 
     with (
         patch.object(paired_run, "capture_live_draw_hanchan", capture),
