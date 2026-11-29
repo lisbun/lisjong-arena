@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from dataclasses import dataclass
@@ -323,6 +324,25 @@ class StopAndCleanupTest(unittest.TestCase):
         self.assertEqual(report["status"], cost.STATUS_FAILED)
         self.assertIn("did not stop", report["stop_reason"])
 
+    def test_monitor_stops_before_workers_close(self):
+        # workerの停止・削除で監視対象が消えても、監視の誤STOPにならない
+        original = cost.Worker.close
+        monitor_alive = []
+
+        def recording_close(worker):
+            monitor_alive.append(
+                any(
+                    isinstance(thread, cost.Monitor) and thread.is_alive()
+                    for thread in threading.enumerate()
+                )
+            )
+            return original(worker)
+
+        with mock.patch.object(cost.Worker, "close", recording_close):
+            report = self.run_fake(fake_ok)
+        self.assertEqual(report["status"], cost.STATUS_COMPLETED, report["stop_reason"])
+        self.assertEqual(monitor_alive, [False, False])
+
 
 class RequestRaceTest(unittest.TestCase):
     def test_response_after_a_trip_is_not_accepted(self):
@@ -351,6 +371,31 @@ class TreeBytesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaises(OSError):
                 cost.tree_bytes(Path(root) / "missing")
+
+    def walk_with_error(self, root, error):
+        def fake_walk(top, onerror):
+            onerror(error)
+            yield str(top), [], ["a"]
+
+        with mock.patch.object(cost.os, "walk", fake_walk):
+            return cost.tree_bytes(root)
+
+    def test_vanished_staging_directory_is_skipped(self):
+        # captureのstagingがrenameで消えた場合だけを許す
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "a").write_bytes(b"xyz")
+            vanished = FileNotFoundError(2, "gone", str(Path(root) / "staging"))
+            self.assertEqual(self.walk_with_error(Path(root), vanished), 3)
+
+    def test_root_vanishing_or_unreadable_subdirectory_fails_closed(self):
+        with tempfile.TemporaryDirectory() as root:
+            for error in (
+                FileNotFoundError(2, "gone", root),
+                PermissionError(13, "denied", str(Path(root) / "sub")),
+            ):
+                with self.subTest(error=type(error).__name__):
+                    with self.assertRaises(OSError):
+                        self.walk_with_error(Path(root), error)
 
 
 class SummaryTest(unittest.TestCase):
