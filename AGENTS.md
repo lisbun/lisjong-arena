@@ -309,6 +309,9 @@ current physical placement、migration historyは`docs/architecture.md`を正本
 - 実行順序は各protocol contractに従ってdeterministicにし、raw resultの順序も監査可能に保つ
 - artifactは実行用modelと分離したimmutable snapshotとし、factory・callable・任意codeを保存・復元しない。
   既存artifactを上書きせず、内部矛盾をload時にfail closedする
+- 評価artifactのwrite / read / join / verify / lock経路を新設・変更するPRでは、
+  [`docs/evaluation-artifact-binding-checklist.md`](docs/evaluation-artifact-binding-checklist.md)の該当項目を確認し、
+  該当しない項目は理由をPR本文に記録する
 - migrationではexisting evaluation pathを壊さずmain branchをbroken stateにしない
 - temporary compatibility / re-exportを使う場合はimplementationを複製せず、removal conditionをfollow-up Issueへ明記する
 - cross-repository physical migrationで短期間のlegacy implementation copyが不可避な場合は、concrete Issueで
