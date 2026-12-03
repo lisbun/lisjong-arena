@@ -198,6 +198,28 @@ The final Git push is also a concurrency boundary: it is fast-forward only. Thus
 two branches or operators cannot both establish authority merely because the same
 range looked locally free.
 
+### Authority integrity (lisbun/lisjong-project#138 T1)
+
+The workflow also treats the live branch itself as untrusted input:
+
+- it runs only from the workflow definition on `main`
+  (`GITHUB_REF` / `GITHUB_WORKFLOW_REF`); a dispatch from any other ref stops
+  before checkout, because `workflow_dispatch` executes the dispatched ref's
+  definition;
+- before any operation it replays every authority commit
+  (`origin/main..origin/seed-registry`): each must have one parent, change only
+  the ledger, be an append-only step from its parent (`validate-branch`), and
+  every allocation it adds must name an `arena_revision` merged into `main`
+  (`added-revisions`). A direct push that deletes, rewrites or regresses an
+  allocation therefore stops the next run instead of becoming authority;
+- after a mutating operation it checks the new state against the state the run
+  loaded.
+
+These checks detect a bad direct push at the next run; they do not prevent it.
+Preventing deletion and force-push of the branch is a repository ruleset
+(settings), recorded in lisbun/lisjong-project#138. A forged history that is
+itself consistent and append-only is not detectable by these checks alone.
+
 The `main` CI separately validates:
 
 - deterministic/canonical bootstrap serialization;

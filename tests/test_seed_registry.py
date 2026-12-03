@@ -220,6 +220,45 @@ class SeedRegistryTest(unittest.TestCase):
         with self.assertRaises(seed_registry.SeedRegistryError):
             seed_registry.validate_branch_against_base(base, committed)
 
+    def test_added_arena_revisions_lists_only_new_allocations(self):
+        # lisbun/lisjong-project#138 T1: the workflow re-checks the revision of
+        # every allocation an authority commit adds.
+        base, _ = reserved(seed_registry.new_ledger(), range(70, 75))
+        branch, _ = reserved(base, range(80, 85))
+        self.assertEqual(
+            seed_registry.added_arena_revisions(branch, base), (ARENA_REVISION,)
+        )
+        self.assertEqual(seed_registry.added_arena_revisions(base, base), ())
+
+    def test_added_allocation_without_a_full_revision_fails_closed(self):
+        base = seed_registry.new_ledger()
+        branch, record = reserved(base, range(70, 75))
+        broken = json.loads(json.dumps(branch))
+        broken["allocations"][-1]["arena_revision"] = None
+        with self.assertRaises(seed_registry.SeedRegistryError):
+            seed_registry.added_arena_revisions(broken, base)
+
+    def test_cli_added_revisions_prints_one_revision_per_added_allocation(self):
+        base, _ = reserved(seed_registry.new_ledger(), range(70, 75))
+        branch, _ = reserved(base, range(80, 85))
+        with tempfile.TemporaryDirectory() as tmp:
+            base_path = Path(tmp) / "base.json"
+            branch_path = Path(tmp) / "branch.json"
+            seed_registry.write_ledger(base_path, base)
+            seed_registry.write_ledger(branch_path, branch)
+            with patch("builtins.print") as printed:
+                status = seed_registry.main(
+                    [
+                        "--ledger",
+                        str(branch_path),
+                        "added-revisions",
+                        "--base-ledger",
+                        str(base_path),
+                    ]
+                )
+        self.assertEqual(status, 0)
+        printed.assert_called_once_with(ARENA_REVISION)
+
     def test_bootstrap_contains_history_and_the_332_candidate_remains_fresh(self):
         ledger = seed_registry.load_ledger()
 

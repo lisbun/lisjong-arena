@@ -88,6 +88,18 @@ jobs:
       PROVENANCE_REFERENCE: ${{ inputs.provenance_reference }}
 
     steps:
+      # lisbun/lisjong-project#138 T1: workflow_dispatch runs the workflow
+      # definition of the dispatched ref. Only the definition merged into main
+      # may write the live authority.
+      - name: Require the workflow definition from main
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/main" || "${GITHUB_WORKFLOW_REF}" != *"@refs/heads/main" ]]; then
+            echo "STOP / INVALID: the seed registry runs only from main (ref=${GITHUB_REF})" >&2
+            exit 2
+          fi
+
       - name: Check out current Arena main
         uses: actions/checkout@v4
         with:
@@ -116,6 +128,46 @@ jobs:
             git fetch --no-tags origin "+refs/heads/${REGISTRY_BRANCH}:refs/remotes/origin/${REGISTRY_BRANCH}"
             git show "origin/${REGISTRY_BRANCH}:${LEDGER_PATH}" > "${live_ledger}"
             echo "branch_exists=true" >> "${GITHUB_OUTPUT}"
+
+            # lisbun/lisjong-project#138 T1: every authority commit must be a
+            # single-parent, ledger-only, append-only step from its parent, and
+            # every allocation it adds must name a revision merged into main.
+            # A direct push that deletes, rewrites or regresses an allocation
+            # stops here before any operation.
+            # Assigned first so that a failing rev-list stops the job
+            # instead of yielding an empty (vacuously valid) history.
+            registry_commits="$(git rev-list --reverse --topo-order "origin/main..origin/${REGISTRY_BRANCH}")"
+            checked=0
+            while IFS= read -r commit; do
+              [[ -z "${commit}" ]] && continue
+              parents=($(git rev-list --parents -n 1 "${commit}"))
+              if (( ${#parents[@]} != 2 )); then
+                echo "STOP / INVALID: authority commit ${commit} is not a single-parent commit" >&2
+                exit 2
+              fi
+              changed_paths="$(git diff --name-only --no-renames "${commit}^" "${commit}")"
+              if [[ "${changed_paths}" != "${LEDGER_PATH}" ]]; then
+                echo "STOP / INVALID: authority commit ${commit} changes files other than the ledger" >&2
+                exit 2
+              fi
+              previous="${RUNNER_TEMP}/history-previous.json"
+              current="${RUNNER_TEMP}/history-current.json"
+              git show "${commit}^:${LEDGER_PATH}" > "${previous}"
+              git show "${commit}:${LEDGER_PATH}" > "${current}"
+              python -m lisjong_arena.seed_registry --ledger "${current}" validate-branch \
+                --base-ledger "${previous}"
+              revisions="$(python -m lisjong_arena.seed_registry --ledger "${current}" added-revisions \
+                --base-ledger "${previous}")"
+              while IFS= read -r revision; do
+                [[ -z "${revision}" ]] && continue
+                if ! git merge-base --is-ancestor "${revision}" origin/main; then
+                  echo "STOP / INVALID: authority commit ${commit} adds an allocation not bound to Arena main" >&2
+                  exit 2
+                fi
+              done <<< "${revisions}"
+              checked=$((checked + 1))
+            done <<< "${registry_commits}"
+            echo "Verified ${checked} authority commits."
             echo "authority_commit=$(git rev-parse "origin/${REGISTRY_BRANCH}")" >> "${GITHUB_OUTPUT}"
           else
             cp "${bootstrap_ledger}" "${live_ledger}"
@@ -126,6 +178,7 @@ jobs:
           python -m lisjong_arena.seed_registry --ledger "${live_ledger}" validate-ledger
           python -m lisjong_arena.seed_registry --ledger "${live_ledger}" validate-branch \
             --base-ledger "${bootstrap_ledger}"
+          cp "${live_ledger}" "${RUNNER_TEMP}/seed-ledger-before.json"
           echo "live_ledger=${live_ledger}" >> "${GITHUB_OUTPUT}"
 
       - name: Apply registry operation
@@ -222,6 +275,13 @@ jobs:
               exit 2
               ;;
           esac
+
+          if [[ "${changed}" == "true" ]]; then
+            # lisbun/lisjong-project#138 T1: the new authority state must be an
+            # append-only step from the state this run loaded.
+            python -m lisjong_arena.seed_registry --ledger "${ledger}" validate-branch \
+              --base-ledger "${RUNNER_TEMP}/seed-ledger-before.json"
+          fi
 
           echo "changed=${changed}" >> "${GITHUB_OUTPUT}"
           {

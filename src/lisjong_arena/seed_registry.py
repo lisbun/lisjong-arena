@@ -593,6 +593,27 @@ def validate_branch_against_base(branch: object, base: object) -> None:
             raise SeedRegistryError("new branch allocation collides with current main")
 
 
+def added_arena_revisions(branch: object, base: object) -> tuple[str, ...]:
+    """Return the Arena revision of each allocation that ``branch`` adds to ``base``.
+
+    lisbun/lisjong-project#138 T1: the registry workflow re-checks that every
+    allocation added on the live authority branch names a revision merged into
+    Arena main.  An added allocation without a full revision fails closed.
+    """
+
+    branch, base = validate_ledger(branch), validate_ledger(base)
+    known = {record["allocation_identity"] for record in base["allocations"]}
+    revisions: list[str] = []
+    for record in branch["allocations"]:
+        if record["allocation_identity"] in known:
+            continue
+        revision = record["arena_revision"]
+        if type(revision) is not str or not _SHA1.fullmatch(revision):
+            raise SeedRegistryError("added allocation has no full arena_revision")
+        revisions.append(revision)
+    return tuple(revisions)
+
+
 def parse_seed_spec(value: str) -> tuple[int, ...]:
     value = value.strip()
     if ".." in value:
@@ -656,6 +677,8 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("validate-bootstrap")
     branch = commands.add_parser("validate-branch")
     branch.add_argument("--base-ledger")
+    added = commands.add_parser("added-revisions")
+    added.add_argument("--base-ledger", required=True)
 
     args = parser.parse_args(argv)
     path = Path(args.ledger)
@@ -756,6 +779,11 @@ def main(argv: list[str] | None = None) -> int:
                     sort_keys=True,
                 )
             )
+        elif args.command == "added-revisions":
+            for revision in added_arena_revisions(
+                ledger, load_ledger(args.base_ledger)
+            ):
+                print(revision)
         else:
             base = load_ledger(args.base_ledger) if args.base_ledger else new_ledger()
             validate_branch_against_base(ledger, base)
