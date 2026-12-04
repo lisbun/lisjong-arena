@@ -32,12 +32,34 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          # Full history: the forbidden-path check walks every commit in range.
+          fetch-depth: 0
 
       - name: Set up Python 3.14
         uses: actions/setup-python@v5
         with:
           python-version: "3.14"
           cache: pip
+
+      # lisbun/lisjong-project#138 T2: the local hook's forbidden artifact /
+      # credential path rule, applied to every commit of the change range.
+      - name: Reject forbidden artifact / credential paths
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            python scripts/check_forbidden_paths.py --base "$PR_BASE" --head "$PR_HEAD"
+          elif [[ -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
+            python scripts/check_forbidden_paths.py --base "$PUSH_BEFORE" --head "$PUSH_AFTER"
+          else
+            python scripts/check_forbidden_paths.py --all
+          fi
 
       - name: Install package and development tools
         run: python -m pip install --disable-pip-version-check -e ".[dev]"
