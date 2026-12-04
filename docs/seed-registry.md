@@ -200,25 +200,43 @@ range looked locally free.
 
 ### Authority integrity (lisbun/lisjong-project#138 T1)
 
-The workflow also treats the live branch itself as untrusted input:
+The workflow treats the live branch itself as untrusted input:
 
-- it runs only from the workflow definition on `main`
-  (`GITHUB_REF` / `GITHUB_WORKFLOW_REF`); a dispatch from any other ref stops
-  before checkout, because `workflow_dispatch` executes the dispatched ref's
-  definition;
-- before any operation it replays every authority commit
-  (`origin/main..origin/seed-registry`): each must have one parent, change only
-  the ledger, be an append-only step from its parent (`validate-branch`), and
-  every allocation it adds must name an `arena_revision` merged into `main`
-  (`added-revisions`). A direct push that deletes, rewrites or regresses an
-  allocation therefore stops the next run instead of becoming authority;
-- after a mutating operation it checks the new state against the state the run
-  loaded.
+- **Main definition only.** The jobs run only from the workflow definition on
+  `main` (`GITHUB_REF` / `GITHUB_WORKFLOW_REF`). `workflow_dispatch` executes
+  the dispatched ref's definition, so this keeps the reviewed definition from
+  being replaced by dispatching another ref. It does not stop a different
+  workflow, or any holder of repository write access, from writing the branch.
+- **Trusted checkpoint.** `AUTHORITY_CHECKPOINT` in the workflow names a
+  reviewed authority commit. Its history (112 authority commits up to
+  `aca5325e`) was replayed with the same per-commit checks on 2026-12-04, and
+  the commit SHA fixes that history. The live branch must contain the
+  checkpoint. Advancing it is a reviewed change to `main`.
+- **Every later commit is one legal operation.** Each commit after the
+  checkpoint must have one parent, change only the ledger, and be exactly one
+  operation on its parent (`validate-step`): one new `RESERVED` allocation, or
+  a forward state change of one allocation, with immutable fields and the
+  ledger header unchanged and no deletion, regression or collision. Every
+  allocation it adds must name an `arena_revision` merged into `main`
+  (`added-revisions`).
+- **No bootstrap fallback.** The authority is established, so a missing branch
+  or a failed fetch stops. Re-bootstrapping is a separate decision.
+- **Read-only by default.** The `registry` job (all operations, including
+  `validate` / `list` / `show` / `check`) has `contents: read`. Only the
+  `publish` job has `contents: write`, and it runs only when an operation
+  changed the state. It receives the proposed ledger from the same run. It
+  stops unless the branch head is still the commit the `registry` job
+  verified, and it re-runs `validate-step` and the merged-revision check. The
+  push is never forced, so a concurrent update fails closed.
 
-These checks detect a bad direct push at the next run; they do not prevent it.
-Preventing deletion and force-push of the branch is a repository ruleset
-(settings), recorded in lisbun/lisjong-project#138. A forged history that is
-itself consistent and append-only is not detectable by these checks alone.
+Residual risk:
+
+- These checks detect a bad direct push at the next run. They do not prevent
+  it, and they do not prove who wrote a correctly formed single-operation
+  commit.
+- Preventing deletion and force-push of the branch is a repository ruleset
+  (settings, lisbun/lisjong-project#138 stage A). The ruleset protects history.
+  It does not restrict who may update the branch.
 
 The `main` CI separately validates:
 

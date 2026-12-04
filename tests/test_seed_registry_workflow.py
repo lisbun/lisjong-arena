@@ -62,11 +62,11 @@ class SeedRegistryWorkflowTest(unittest.TestCase):
         text = _WORKFLOW.read_text(encoding="utf-8")
         history = text.index('registry_commits="$(git rev-list --reverse --topo-order')
         self.assertLess(history, text.index("Apply registry operation"))
-        self.assertIn('"origin/main..origin/${REGISTRY_BRANCH}"', text)
+        self.assertIn('"${AUTHORITY_CHECKPOINT}..${authority_commit}"', text)
         self.assertIn("is not a single-parent commit", text)
         self.assertIn("changes files other than the ledger", text)
         self.assertIn(
-            'python -m lisjong_arena.seed_registry --ledger "${current}" validate-branch',
+            'python -m lisjong_arena.seed_registry --ledger "${current}" validate-step',
             text,
         )
         self.assertIn('--base-ledger "${previous}"', text)
@@ -84,6 +84,48 @@ class SeedRegistryWorkflowTest(unittest.TestCase):
         self.assertIn(check, text)
         self.assertLess(text.index(snapshot), text.index(check))
         self.assertLess(text.index(check), text.index("Publish live authority state"))
+
+    def test_history_starts_at_a_trusted_checkpoint_without_bootstrap_fallback(self):
+        # lisbun/lisjong-project#138 T1: the established authority never falls
+        # back to the main bootstrap, and must contain the reviewed checkpoint.
+        text = _WORKFLOW.read_text(encoding="utf-8")
+        self.assertRegex(text, r"AUTHORITY_CHECKPOINT: [0-9a-f]{40}\n")
+        self.assertIn(
+            'git merge-base --is-ancestor "${AUTHORITY_CHECKPOINT}" "${authority_commit}"',
+            text,
+        )
+        self.assertIn("cannot fetch the established authority branch", text)
+        self.assertNotIn("BOOTSTRAP_FROM_MAIN", text)
+        self.assertNotIn("git ls-remote", text)
+        self.assertNotIn('git switch -C "${REGISTRY_BRANCH}" main', text)
+
+    def test_only_the_publish_job_can_write(self):
+        text = _WORKFLOW.read_text(encoding="utf-8")
+        top = text[: text.index("\njobs:\n")]
+        registry = text[text.index("  registry:\n") : text.index("  publish:\n")]
+        publish = text[text.index("  publish:\n") :]
+        self.assertIn("permissions:\n  contents: read\n", top)
+        self.assertNotIn("contents: write", top + registry)
+        self.assertIn("contents: write", publish)
+        self.assertIn("if: needs.registry.outputs.changed == 'true'", publish)
+        self.assertIn("git push", publish)
+        self.assertNotIn("git push", registry)
+
+    def test_publish_rechecks_the_verified_authority_before_pushing(self):
+        text = _WORKFLOW.read_text(encoding="utf-8")
+        publish = text[text.index("  publish:\n") :]
+        moved = publish.index("the authority moved after it was verified")
+        step = publish.index(
+            'python -m lisjong_arena.seed_registry --ledger "${proposed}" validate-step'
+        )
+        merged = publish.index("the proposed allocation is not bound to Arena main")
+        push = publish.index('git push origin "HEAD:refs/heads/${REGISTRY_BRANCH}"')
+        self.assertLess(moved, step)
+        self.assertLess(step, merged)
+        self.assertLess(merged, push)
+        self.assertIn(
+            'git switch -C "${REGISTRY_BRANCH}" "${EXPECTED_AUTHORITY}"', publish
+        )
 
     def test_workflow_exposes_read_and_mutating_operations(self):
         text = _WORKFLOW.read_text(encoding="utf-8")
