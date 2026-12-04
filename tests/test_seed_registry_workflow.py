@@ -54,7 +54,8 @@ class SeedRegistryWorkflowTest(unittest.TestCase):
         # before it checks out code or touches the authority.
         text = _WORKFLOW.read_text(encoding="utf-8")
         guard = text.index("Require the workflow definition from main")
-        self.assertLess(guard, text.index("Check out current Arena main"))
+        self.assertLess(guard, text.index("Check out the dispatched Arena main commit"))
+        self.assertIn('"${GITHUB_WORKFLOW_SHA}" != "${GITHUB_SHA}"', text)
         self.assertIn('"${GITHUB_REF}" != "refs/heads/main"', text)
         self.assertIn('"${GITHUB_WORKFLOW_REF}" != *"@refs/heads/main"', text)
 
@@ -125,6 +126,34 @@ class SeedRegistryWorkflowTest(unittest.TestCase):
         self.assertLess(merged, push)
         self.assertIn(
             'git switch -C "${REGISTRY_BRANCH}" "${EXPECTED_AUTHORITY}"', publish
+        )
+
+    def test_both_jobs_are_pinned_to_the_dispatched_main_commit(self):
+        # lisbun/lisjong-project#138 T1: verification and publication use the
+        # same main revision; if main moves, no job writes.
+        text = _WORKFLOW.read_text(encoding="utf-8")
+        registry = text[text.index("  registry:\n") : text.index("  publish:\n")]
+        publish = text[text.index("  publish:\n") :]
+        for job in (registry, publish):
+            with self.subTest(job=job[:12]):
+                self.assertIn("ref: ${{ github.sha }}", job)
+                self.assertNotIn("ref: main", job)
+                self.assertIn("Arena main moved after this run was dispatched", job)
+                self.assertLess(
+                    job.index("Pin Arena main to the dispatched commit"),
+                    job.index("Install Arena runtime dependencies"),
+                )
+        self.assertIn("main_sha: ${{ github.sha }}", registry)
+        self.assertIn("EXPECTED_MAIN: ${{ needs.registry.outputs.main_sha }}", publish)
+        self.assertLess(
+            publish.index('"${EXPECTED_MAIN}" != "${GITHUB_SHA}"'),
+            publish.index("git push"),
+        )
+        self.assertLess(
+            publish.index(
+                'validate-branch \\\n            --base-ledger "${LEDGER_PATH}"'
+            ),
+            publish.index("git push"),
         )
 
     def test_workflow_exposes_read_and_mutating_operations(self):

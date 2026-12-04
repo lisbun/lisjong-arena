@@ -87,6 +87,7 @@ jobs:
     outputs:
       changed: ${{ steps.operation.outputs.changed }}
       authority_commit: ${{ steps.authority.outputs.authority_commit }}
+      main_sha: ${{ github.sha }}
     env:
       OPERATION: ${{ inputs.operation }}
       ALLOCATION_IDENTITY: ${{ inputs.allocation_identity }}
@@ -103,9 +104,9 @@ jobs:
 
     steps:
       # lisbun/lisjong-project#138 T1: workflow_dispatch runs the workflow
-      # definition of the dispatched ref. This guard keeps the reviewed main
-      # definition from being bypassed by dispatching another ref; it does not
-      # stop a different workflow from writing with its own token.
+      # definition of the dispatched ref. This guard binds only this
+      # definition: it stops this file from running from another ref, not a
+      # different workflow (or any write-access holder) from writing.
       - name: Require the workflow definition from main
         shell: bash
         run: |
@@ -114,12 +115,35 @@ jobs:
             echo "STOP / INVALID: the seed registry runs only from main (ref=${GITHUB_REF})" >&2
             exit 2
           fi
+          # The definition that runs and the code it checks out are the same
+          # dispatched main commit.
+          if [[ "${GITHUB_WORKFLOW_SHA}" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: workflow definition and checkout revision differ" >&2
+            exit 2
+          fi
 
-      - name: Check out current Arena main
+      - name: Check out the dispatched Arena main commit
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
+
+      # lisbun/lisjong-project#138 T1: both jobs use the code and bootstrap of
+      # the one dispatched main commit. If main has moved, stop instead of
+      # mixing revisions; a later dispatch uses the new main.
+      - name: Pin Arena main to the dispatched commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          if [[ "$(git rev-parse --verify "origin/main^{commit}")" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: Arena main moved after this run was dispatched" >&2
+            exit 2
+          fi
+          if [[ "$(git rev-parse HEAD)" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: checkout is not the dispatched commit" >&2
+            exit 2
+          fi
 
       - name: Set up Python 3.14
         uses: actions/setup-python@v5
@@ -335,6 +359,7 @@ jobs:
     env:
       OPERATION: ${{ inputs.operation }}
       EXPECTED_AUTHORITY: ${{ needs.registry.outputs.authority_commit }}
+      EXPECTED_MAIN: ${{ needs.registry.outputs.main_sha }}
 
     steps:
       - name: Require the workflow definition from main
@@ -345,12 +370,35 @@ jobs:
             echo "STOP / INVALID: the seed registry runs only from main (ref=${GITHUB_REF})" >&2
             exit 2
           fi
+          # The definition that runs and the code it checks out are the same
+          # dispatched main commit.
+          if [[ "${GITHUB_WORKFLOW_SHA}" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: workflow definition and checkout revision differ" >&2
+            exit 2
+          fi
 
-      - name: Check out current Arena main
+      - name: Check out the dispatched Arena main commit
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
+
+      # lisbun/lisjong-project#138 T1: both jobs use the code and bootstrap of
+      # the one dispatched main commit. If main has moved, stop instead of
+      # mixing revisions; a later dispatch uses the new main.
+      - name: Pin Arena main to the dispatched commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          if [[ "$(git rev-parse --verify "origin/main^{commit}")" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: Arena main moved after this run was dispatched" >&2
+            exit 2
+          fi
+          if [[ "$(git rev-parse HEAD)" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: checkout is not the dispatched commit" >&2
+            exit 2
+          fi
 
       - name: Set up Python 3.14
         uses: actions/setup-python@v5
@@ -372,6 +420,10 @@ jobs:
           set -euo pipefail
           proposed="${RUNNER_TEMP}/proposed/seed-ledger.json"
           before="${RUNNER_TEMP}/seed-ledger-before.json"
+          if [[ -z "${EXPECTED_MAIN}" || "${EXPECTED_MAIN}" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: the publish job is not on the main commit the registry job verified" >&2
+            exit 2
+          fi
           git fetch --no-tags origin "+refs/heads/${REGISTRY_BRANCH}:refs/remotes/origin/${REGISTRY_BRANCH}"
           # The authority must still be exactly the state the registry job
           # verified and changed.
@@ -381,6 +433,9 @@ jobs:
           fi
           git show "${EXPECTED_AUTHORITY}:${LEDGER_PATH}" > "${before}"
           python -m lisjong_arena.seed_registry --ledger "${proposed}" validate-ledger
+          python -m lisjong_arena.seed_registry --ledger "${LEDGER_PATH}" validate-bootstrap
+          python -m lisjong_arena.seed_registry --ledger "${proposed}" validate-branch \
+            --base-ledger "${LEDGER_PATH}"
           python -m lisjong_arena.seed_registry --ledger "${proposed}" validate-step \
             --base-ledger "${before}"
           revisions="$(python -m lisjong_arena.seed_registry --ledger "${proposed}" added-revisions \

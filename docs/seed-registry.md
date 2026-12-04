@@ -202,11 +202,16 @@ range looked locally free.
 
 The workflow treats the live branch itself as untrusted input:
 
-- **Main definition only.** The jobs run only from the workflow definition on
-  `main` (`GITHUB_REF` / `GITHUB_WORKFLOW_REF`). `workflow_dispatch` executes
-  the dispatched ref's definition, so this keeps the reviewed definition from
-  being replaced by dispatching another ref. It does not stop a different
-  workflow, or any holder of repository write access, from writing the branch.
+- **Main definition only, one main commit.** The jobs run only from this
+  workflow definition on `main` (`GITHUB_REF` / `GITHUB_WORKFLOW_REF`, and
+  `GITHUB_WORKFLOW_SHA` equal to `GITHUB_SHA`). `workflow_dispatch` executes the
+  dispatched ref's definition, so the guard keeps this reviewed definition from
+  running from another ref. The guard lives in this definition, so it binds only
+  this definition. It does not stop a different workflow, or any holder of
+  repository write access, from writing the branch. Both jobs check out the
+  dispatched commit (`github.sha`), and each stops if `main` has moved since
+  dispatch. Verification and publication therefore use the same code and
+  bootstrap.
 - **Trusted checkpoint.** `AUTHORITY_CHECKPOINT` in the workflow names a
   reviewed authority commit. Its history (112 authority commits up to
   `aca5325e`) was replayed with the same per-commit checks on 2026-12-04, and
@@ -214,7 +219,8 @@ The workflow treats the live branch itself as untrusted input:
   checkpoint. Advancing it is a reviewed change to `main`.
 - **Every later commit is one legal operation.** Each commit after the
   checkpoint must have one parent, change only the ledger, and be exactly one
-  operation on its parent (`validate-step`): one new `RESERVED` allocation, or
+  operation on its parent (`validate-step`): one new `RESERVED` allocation
+  outside the bootstrap-only legacy domain (as `reserve` requires), or
   a forward state change of one allocation, with immutable fields and the
   ledger header unchanged and no deletion, regression or collision. Every
   allocation it adds must name an `arena_revision` merged into `main`
@@ -237,6 +243,10 @@ Residual risk:
 - Preventing deletion and force-push of the branch is a repository ruleset
   (settings, lisbun/lisjong-project#138 stage A). The ruleset protects history.
   It does not restrict who may update the branch.
+- Until stage A is applied and confirmed, start no new production mutation.
+  Rollback of history after the checkpoint and delete races are not prevented
+  without it. A successful `validate` / `list` run is not evidence that the
+  write path works. Only a separately approved regular mutation run shows that.
 
 The `main` CI separately validates:
 

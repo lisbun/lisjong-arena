@@ -598,8 +598,9 @@ def validate_authority_step(branch: object, base: object) -> None:
 
     lisbun/lisjong-project#138 T1: on top of ``validate_branch_against_base``
     (no deletion, immutable fields, no state regression, no collision), one
-    authority commit either adds one ``RESERVED`` allocation or advances the
-    state of one existing allocation, and changes nothing else.
+    authority commit either adds one ``RESERVED`` allocation outside the
+    bootstrap-only legacy domain (as ``reserve_allocation`` requires) or advances
+    the state of one existing allocation, and changes nothing else.
     """
 
     validate_branch_against_base(branch, base)
@@ -626,6 +627,9 @@ def validate_authority_step(branch: object, base: object) -> None:
         raise SeedRegistryError("authority step must apply exactly one operation")
     if added and added[0]["state"] != RESERVED:
         raise SeedRegistryError("a new allocation must start RESERVED")
+    if added and added[0]["seed_domain"] == LEGACY_SEED_DOMAIN:
+        # Same rule as reserve_allocation: the legacy domain is bootstrap-only.
+        raise SeedRegistryError("legacy seed domain is bootstrap-only")
 
 
 def added_arena_revisions(branch: object, base: object) -> tuple[str, ...]:

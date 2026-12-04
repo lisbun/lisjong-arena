@@ -298,6 +298,43 @@ class SeedRegistryTest(unittest.TestCase):
             with self.subTest(name), self.assertRaises(seed_registry.SeedRegistryError):
                 seed_registry.validate_authority_step(branch, previous)
 
+    def test_authority_step_keeps_legacy_history_but_rejects_new_legacy_rows(self):
+        bootstrap = seed_registry.load_ledger()
+        legacy = [
+            row
+            for row in bootstrap["allocations"]
+            if row["seed_domain"] == seed_registry.LEGACY_SEED_DOMAIN
+        ]
+        self.assertTrue(legacy)
+        added, record = reserved(bootstrap, range(990000, 990003))
+        seed_registry.validate_authority_step(added, bootstrap)
+        committed = seed_registry.transition_allocation(
+            added, record["allocation_identity"], state=seed_registry.COMMITTED
+        )
+        seed_registry.validate_authority_step(committed, added)
+
+        # A well-formed RESERVED row in the legacy domain, which only a direct
+        # write (not reserve_allocation) can produce.
+        row = seed_registry.build_allocation_record(
+            owner_issue="lisbun/lisjong-arena#999",
+            protocol="test-protocol",
+            seed_domain=seed_registry.LEGACY_SEED_DOMAIN,
+            purpose="forged",
+            population="test-population",
+            split=None,
+            seeds=range(990100, 990103),
+            arena_revision=ARENA_REVISION,
+            protocol_revision=PROTOCOL_REVISION,
+            provenance_reference="synthetic test fixture",
+            allocation_timestamp="2026-12-05T00:00:00Z",
+        )
+        forged = json.loads(json.dumps(bootstrap))
+        forged["allocations"].append(row)
+        forged["allocations"].sort(key=seed_registry._sort_key)
+        seed_registry.validate_ledger(forged)
+        with self.assertRaisesRegex(seed_registry.SeedRegistryError, "bootstrap-only"):
+            seed_registry.validate_authority_step(forged, bootstrap)
+
     def test_cli_validate_step_fails_closed(self):
         base, _ = reserved(seed_registry.new_ledger(), range(70, 75))
         two, _ = reserved(reserved(base, range(80, 85))[0], range(90, 95))
