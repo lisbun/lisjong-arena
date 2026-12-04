@@ -60,20 +60,35 @@ on:
         required: false
         type: string
 
+# Read-only by default; only the publish job below gets repository write access
+# (lisbun/lisjong-project#138 T1).
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: arena-seed-registry-authority
   cancel-in-progress: false
 
+env:
+  PYTHONPATH: src
+  REGISTRY_BRANCH: seed-registry
+  LEDGER_PATH: src/lisjong_arena/seed-ledger.json
+  # lisbun/lisjong-project#138 T1: trusted authority checkpoint. Its history
+  # (112 authority commits) was replayed with the same per-commit checks on
+  # 2026-12-04. The live branch must contain it, and every commit after it is
+  # verified on each run. Advancing it is a reviewed change to main.
+  AUTHORITY_CHECKPOINT: aca5325e387d26890bdd59cd4c8aee36c8682ea3
+
 jobs:
   registry:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.operation.outputs.changed }}
+      authority_commit: ${{ steps.authority.outputs.authority_commit }}
+      main_sha: ${{ github.sha }}
     env:
-      PYTHONPATH: src
-      REGISTRY_BRANCH: seed-registry
-      LEDGER_PATH: src/lisjong_arena/seed-ledger.json
       OPERATION: ${{ inputs.operation }}
       ALLOCATION_IDENTITY: ${{ inputs.allocation_identity }}
       OWNER_ISSUE: ${{ inputs.owner_issue }}
@@ -88,11 +103,47 @@ jobs:
       PROVENANCE_REFERENCE: ${{ inputs.provenance_reference }}
 
     steps:
-      - name: Check out current Arena main
+      # lisbun/lisjong-project#138 T1: workflow_dispatch runs the workflow
+      # definition of the dispatched ref. This guard binds only this
+      # definition: it stops this file from running from another ref, not a
+      # different workflow (or any write-access holder) from writing.
+      - name: Require the workflow definition from main
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/main" || "${GITHUB_WORKFLOW_REF}" != *"@refs/heads/main" ]]; then
+            echo "STOP / INVALID: the seed registry runs only from main (ref=${GITHUB_REF})" >&2
+            exit 2
+          fi
+          # The definition that runs and the code it checks out are the same
+          # dispatched main commit.
+          if [[ "${GITHUB_WORKFLOW_SHA}" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: workflow definition and checkout revision differ" >&2
+            exit 2
+          fi
+
+      - name: Check out the dispatched Arena main commit
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
+
+      # lisbun/lisjong-project#138 T1: both jobs use the code and bootstrap of
+      # the one dispatched main commit. If main has moved, stop instead of
+      # mixing revisions; a later dispatch uses the new main.
+      - name: Pin Arena main to the dispatched commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          if [[ "$(git rev-parse --verify "origin/main^{commit}")" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: Arena main moved after this run was dispatched" >&2
+            exit 2
+          fi
+          if [[ "$(git rev-parse HEAD)" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: checkout is not the dispatched commit" >&2
+            exit 2
+          fi
 
       - name: Set up Python 3.14
         uses: actions/setup-python@v5
@@ -102,7 +153,7 @@ jobs:
       - name: Install Arena runtime dependencies
         run: python -m pip install --disable-pip-version-check -e .
 
-      - name: Load live authority ledger
+      - name: Load and verify live authority ledger
         id: authority
         shell: bash
         run: |
@@ -112,20 +163,63 @@ jobs:
           cp "${LEDGER_PATH}" "${bootstrap_ledger}"
           python -m lisjong_arena.seed_registry --ledger "${bootstrap_ledger}" validate-bootstrap
 
-          if git ls-remote --exit-code --heads origin "refs/heads/${REGISTRY_BRANCH}" >/dev/null 2>&1; then
-            git fetch --no-tags origin "+refs/heads/${REGISTRY_BRANCH}:refs/remotes/origin/${REGISTRY_BRANCH}"
-            git show "origin/${REGISTRY_BRANCH}:${LEDGER_PATH}" > "${live_ledger}"
-            echo "branch_exists=true" >> "${GITHUB_OUTPUT}"
-            echo "authority_commit=$(git rev-parse "origin/${REGISTRY_BRANCH}")" >> "${GITHUB_OUTPUT}"
-          else
-            cp "${bootstrap_ledger}" "${live_ledger}"
-            echo "branch_exists=false" >> "${GITHUB_OUTPUT}"
-            echo "authority_commit=BOOTSTRAP_FROM_MAIN" >> "${GITHUB_OUTPUT}"
+          # The authority is established: a missing branch or a failed fetch
+          # stops; neither falls back to the main bootstrap.
+          if ! git fetch --no-tags origin "+refs/heads/${REGISTRY_BRANCH}:refs/remotes/origin/${REGISTRY_BRANCH}"; then
+            echo "STOP / INVALID: cannot fetch the established authority branch" >&2
+            exit 2
+          fi
+          authority_commit="$(git rev-parse --verify "origin/${REGISTRY_BRANCH}^{commit}")"
+          if ! git merge-base --is-ancestor "${AUTHORITY_CHECKPOINT}" "${authority_commit}"; then
+            echo "STOP / INVALID: the authority branch does not contain the trusted checkpoint" >&2
+            exit 2
           fi
 
+          # lisbun/lisjong-project#138 T1: every authority commit after the
+          # checkpoint must be a single-parent, ledger-only commit applying
+          # exactly one operation to its parent, and every allocation it adds
+          # must name a revision merged into main.
+          # Assigned first so that a failing rev-list stops the job
+          # instead of yielding an empty (vacuously valid) history.
+          registry_commits="$(git rev-list --reverse --topo-order "${AUTHORITY_CHECKPOINT}..${authority_commit}")"
+          checked=0
+          while IFS= read -r commit; do
+            [[ -z "${commit}" ]] && continue
+            parents=($(git rev-list --parents -n 1 "${commit}"))
+            if (( ${#parents[@]} != 2 )); then
+              echo "STOP / INVALID: authority commit ${commit} is not a single-parent commit" >&2
+              exit 2
+            fi
+            changed_paths="$(git diff --name-only --no-renames "${commit}^" "${commit}")"
+            if [[ "${changed_paths}" != "${LEDGER_PATH}" ]]; then
+              echo "STOP / INVALID: authority commit ${commit} changes files other than the ledger" >&2
+              exit 2
+            fi
+            previous="${RUNNER_TEMP}/history-previous.json"
+            current="${RUNNER_TEMP}/history-current.json"
+            git show "${commit}^:${LEDGER_PATH}" > "${previous}"
+            git show "${commit}:${LEDGER_PATH}" > "${current}"
+            python -m lisjong_arena.seed_registry --ledger "${current}" validate-step \
+              --base-ledger "${previous}"
+            revisions="$(python -m lisjong_arena.seed_registry --ledger "${current}" added-revisions \
+              --base-ledger "${previous}")"
+            while IFS= read -r revision; do
+              [[ -z "${revision}" ]] && continue
+              if ! git merge-base --is-ancestor "${revision}" origin/main; then
+                echo "STOP / INVALID: authority commit ${commit} adds an allocation not bound to Arena main" >&2
+                exit 2
+              fi
+            done <<< "${revisions}"
+            checked=$((checked + 1))
+          done <<< "${registry_commits}"
+          echo "Verified ${checked} authority commits after the checkpoint."
+
+          git show "${authority_commit}:${LEDGER_PATH}" > "${live_ledger}"
           python -m lisjong_arena.seed_registry --ledger "${live_ledger}" validate-ledger
           python -m lisjong_arena.seed_registry --ledger "${live_ledger}" validate-branch \
             --base-ledger "${bootstrap_ledger}"
+          cp "${live_ledger}" "${RUNNER_TEMP}/seed-ledger-before.json"
+          echo "authority_commit=${authority_commit}" >> "${GITHUB_OUTPUT}"
           echo "live_ledger=${live_ledger}" >> "${GITHUB_OUTPUT}"
 
       - name: Apply registry operation
@@ -223,40 +317,142 @@ jobs:
               ;;
           esac
 
+          if [[ "${changed}" == "true" ]]; then
+            if cmp -s "${ledger}" "${RUNNER_TEMP}/seed-ledger-before.json"; then
+              changed=false
+            else
+              # lisbun/lisjong-project#138 T1: the new authority state must be
+              # exactly one operation on the state this run loaded.
+              python -m lisjong_arena.seed_registry --ledger "${ledger}" validate-step \
+                --base-ledger "${RUNNER_TEMP}/seed-ledger-before.json"
+              mkdir -p "${RUNNER_TEMP}/proposed"
+              cp "${ledger}" "${RUNNER_TEMP}/proposed/seed-ledger.json"
+            fi
+          fi
+
           echo "changed=${changed}" >> "${GITHUB_OUTPUT}"
           {
             echo "### Arena seed registry"
             echo
             echo "- operation: \`${OPERATION}\`"
             echo "- authority before: \`${{ steps.authority.outputs.authority_commit }}\`"
-            echo "- live branch existed: \`${{ steps.authority.outputs.branch_exists }}\`"
             if [[ -n "${result}" ]]; then
               echo "- result: \`${result}\`"
             fi
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Publish live authority state
+      - name: Hand the proposed state to the publish job
         if: steps.operation.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: proposed-seed-ledger
+          path: ${{ runner.temp }}/proposed/seed-ledger.json
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: registry
+    if: needs.registry.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      OPERATION: ${{ inputs.operation }}
+      EXPECTED_AUTHORITY: ${{ needs.registry.outputs.authority_commit }}
+      EXPECTED_MAIN: ${{ needs.registry.outputs.main_sha }}
+
+    steps:
+      - name: Require the workflow definition from main
         shell: bash
         run: |
           set -euo pipefail
-          live_ledger="${{ steps.authority.outputs.live_ledger }}"
+          if [[ "${GITHUB_REF}" != "refs/heads/main" || "${GITHUB_WORKFLOW_REF}" != *"@refs/heads/main" ]]; then
+            echo "STOP / INVALID: the seed registry runs only from main (ref=${GITHUB_REF})" >&2
+            exit 2
+          fi
+          # The definition that runs and the code it checks out are the same
+          # dispatched main commit.
+          if [[ "${GITHUB_WORKFLOW_SHA}" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: workflow definition and checkout revision differ" >&2
+            exit 2
+          fi
+
+      - name: Check out the dispatched Arena main commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      # lisbun/lisjong-project#138 T1: both jobs use the code and bootstrap of
+      # the one dispatched main commit. If main has moved, stop instead of
+      # mixing revisions; a later dispatch uses the new main.
+      - name: Pin Arena main to the dispatched commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          if [[ "$(git rev-parse --verify "origin/main^{commit}")" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: Arena main moved after this run was dispatched" >&2
+            exit 2
+          fi
+          if [[ "$(git rev-parse HEAD)" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: checkout is not the dispatched commit" >&2
+            exit 2
+          fi
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install Arena runtime dependencies
+        run: python -m pip install --disable-pip-version-check -e .
+
+      - name: Receive the proposed state
+        uses: actions/download-artifact@v4
+        with:
+          name: proposed-seed-ledger
+          path: ${{ runner.temp }}/proposed
+
+      - name: Publish live authority state
+        shell: bash
+        run: |
+          set -euo pipefail
+          proposed="${RUNNER_TEMP}/proposed/seed-ledger.json"
+          before="${RUNNER_TEMP}/seed-ledger-before.json"
+          if [[ -z "${EXPECTED_MAIN}" || "${EXPECTED_MAIN}" != "${GITHUB_SHA}" ]]; then
+            echo "STOP / INVALID: the publish job is not on the main commit the registry job verified" >&2
+            exit 2
+          fi
+          git fetch --no-tags origin "+refs/heads/${REGISTRY_BRANCH}:refs/remotes/origin/${REGISTRY_BRANCH}"
+          # The authority must still be exactly the state the registry job
+          # verified and changed.
+          if [[ "$(git rev-parse --verify "origin/${REGISTRY_BRANCH}^{commit}")" != "${EXPECTED_AUTHORITY}" ]]; then
+            echo "STOP / INVALID: the authority moved after it was verified" >&2
+            exit 2
+          fi
+          git show "${EXPECTED_AUTHORITY}:${LEDGER_PATH}" > "${before}"
+          python -m lisjong_arena.seed_registry --ledger "${proposed}" validate-ledger
+          python -m lisjong_arena.seed_registry --ledger "${LEDGER_PATH}" validate-bootstrap
+          python -m lisjong_arena.seed_registry --ledger "${proposed}" validate-branch \
+            --base-ledger "${LEDGER_PATH}"
+          python -m lisjong_arena.seed_registry --ledger "${proposed}" validate-step \
+            --base-ledger "${before}"
+          revisions="$(python -m lisjong_arena.seed_registry --ledger "${proposed}" added-revisions \
+            --base-ledger "${before}")"
+          while IFS= read -r revision; do
+            [[ -z "${revision}" ]] && continue
+            if ! git merge-base --is-ancestor "${revision}" origin/main; then
+              echo "STOP / INVALID: the proposed allocation is not bound to Arena main" >&2
+              exit 2
+            fi
+          done <<< "${revisions}"
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          if [[ "${{ steps.authority.outputs.branch_exists }}" == "true" ]]; then
-            git switch -C "${REGISTRY_BRANCH}" "origin/${REGISTRY_BRANCH}"
-          else
-            git switch -C "${REGISTRY_BRANCH}" main
-          fi
-
-          cp "${live_ledger}" "${LEDGER_PATH}"
+          git switch -C "${REGISTRY_BRANCH}" "${EXPECTED_AUTHORITY}"
+          cp "${proposed}" "${LEDGER_PATH}"
           git add "${LEDGER_PATH}"
-          if git diff --cached --quiet; then
-            echo "No authority-state change to publish."
-            exit 0
-          fi
-
           git commit -m "seed-registry: ${OPERATION}"
           # Never force-push. A concurrent/manual authority update produces a
           # non-fast-forward rejection and therefore fails closed.
