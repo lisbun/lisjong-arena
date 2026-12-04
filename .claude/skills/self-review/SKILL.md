@@ -19,6 +19,7 @@ Prioritize:
 - existing contract violations
 - repository ownership, dependency, and information-flow boundary violations
 - concrete changed behavior that lacks necessary regression coverage
+- for new or changed evaluation-artifact write/read/join/verify/lock paths, the applicable items of `docs/evaluation-artifact-binding-checklist.md`
 
 Do not make speculative extensibility, unrelated cleanup, or style already enforced by tooling blocking.
 
