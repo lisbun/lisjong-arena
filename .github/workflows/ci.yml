@@ -56,8 +56,10 @@ jobs:
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             python scripts/check_forbidden_paths.py --base "$PR_BASE" --head "$PR_HEAD"
           elif [[ -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
-            python scripts/check_forbidden_paths.py --base "$PUSH_BEFORE" --head "$PUSH_AFTER"
+            python scripts/check_forbidden_paths.py --base "$PUSH_BEFORE" --head "$PUSH_AFTER" --require-ancestor
           else
+            # A new branch has no previous push: only the current tree can be
+            # checked, not its history.
             python scripts/check_forbidden_paths.py --all
           fi
 

@@ -11,8 +11,11 @@ Every added, copied, modified, renamed-to or type-changed path of every commit
 in ``BASE..HEAD`` is checked (a merge commit against each parent), plus the
 final ``BASE...HEAD`` diff.  A file that one commit adds and a later commit
 removes therefore still fails: on a public repository it was already published.
-Deleting a forbidden file is allowed.  Any Git failure (unknown SHA, history
-missing from a shallow checkout) exits 2 instead of passing.
+Deleting a forbidden file is allowed.  A shallow repository, a SHA that is
+missing, abbreviated or unknown, a push range whose base is not an ancestor of
+its head (``--require-ancestor``), or any Git failure exits 2 instead of passing.
+
+``--all`` checks only the current tree; it says nothing about history.
 
 This keeps such files out of ``main``.  It does not prevent a leak: a pushed
 branch is already public, and a PR can change this script or the workflow.
@@ -22,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -32,6 +36,7 @@ _GUARD_PATH = _ROOT / ".claude" / "hooks" / "workflow_guard.py"
 _ZERO_SHA = "0" * 40
 # Added, copied, modified, renamed-to and type-changed; deletions pass.
 _CHANGED = "ACMRT"
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 class RangeError(RuntimeError):
@@ -63,12 +68,33 @@ def _git(cwd: Path, *args: str) -> str:
 def _require_commit(cwd: Path, sha: str, name: str) -> None:
     if not sha or sha == _ZERO_SHA:
         raise RangeError(f"{name} SHA is missing")
+    if not _FULL_SHA.fullmatch(sha):
+        raise RangeError(f"{name} must be a full lowercase commit SHA")
     _git(cwd, "cat-file", "-e", f"{sha}^{{commit}}")
 
 
-def range_paths(cwd: Path, base: str, head: str) -> list[str]:
+def _require_full_history(cwd: Path) -> None:
+    # Both ends can exist in a shallow clone while commits between them are
+    # missing; git log would then silently return a partial range.
+    if _git(cwd, "rev-parse", "--is-shallow-repository").strip() != "false":
+        raise RangeError("repository is shallow; the full range cannot be checked")
+
+
+def range_paths(
+    cwd: Path, base: str, head: str, *, require_ancestor: bool = False
+) -> list[str]:
+    _require_full_history(cwd)
     _require_commit(cwd, base, "base")
     _require_commit(cwd, head, "head")
+    if require_ancestor:
+        ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", base, head],
+            cwd=cwd,
+            capture_output=True,
+            check=False,
+        )
+        if ancestor.returncode != 0:
+            raise RangeError("base is not an ancestor of head; the range is undefined")
     # Every commit, including what a merge commit itself adds against each of
     # its parents (``-m``), plus the final merge-base diff.  NUL-separated so
     # quoted, non-ASCII or newline-containing names are read verbatim.
@@ -106,6 +132,11 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--base")
     group.add_argument("--all", action="store_true")
     parser.add_argument("--head")
+    parser.add_argument(
+        "--require-ancestor",
+        action="store_true",
+        help="stop unless BASE is an ancestor of HEAD (push ranges)",
+    )
     parser.add_argument("--repo", default=".")
     args = parser.parse_args(argv)
     cwd = Path(args.repo)
@@ -116,7 +147,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if not args.head:
                 raise RangeError("--head is required with --base")
-            paths = range_paths(cwd, args.base, args.head)
+            paths = range_paths(
+                cwd, args.base, args.head, require_ancestor=args.require_ancestor
+            )
     except RangeError as error:
         print(f"STOP / INVALID: {error}", file=sys.stderr)
         return 2

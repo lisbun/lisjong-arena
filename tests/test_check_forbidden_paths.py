@@ -50,8 +50,10 @@ class ForbiddenPathRangeTest(unittest.TestCase):
 
     def run_check(self, *args: str) -> tuple[int, str]:
         err = StringIO()
+        if "--repo" not in args:
+            args = (*args, "--repo", str(self.repo))
         with redirect_stdout(StringIO()), redirect_stderr(err):
-            status = check.main([*args, "--repo", str(self.repo)])
+            status = check.main(list(args))
         return status, err.getvalue()
 
     def run_range(self, head: str) -> tuple[int, str]:
@@ -129,6 +131,43 @@ class ForbiddenPathRangeTest(unittest.TestCase):
         self.assertEqual(self.run_check("--base", "0" * 40, "--head", head)[0], 2)
         self.assertEqual(self.run_check("--base", self.base)[0], 2)
 
+    def test_abbreviated_sha_fails_closed(self) -> None:
+        head = self.commit({"src/a.py": "x = 1\n"}, "ok")
+        self.assertEqual(self.run_check("--base", self.base[:12], "--head", head)[0], 2)
+
+    def test_shallow_clone_fails_closed_even_when_both_ends_exist(self) -> None:
+        self.commit({"middle.pt": "w"}, "middle")
+        self.commit({"middle.pt": None}, "remove")
+        head = self.commit({"src/a.py": "x = 1\n"}, "tip")
+        clone = Path(self._tmp.name) / "shallow"
+        _git(
+            self.repo,
+            "clone",
+            "-q",
+            "--depth",
+            "1",
+            f"file://{self.repo}",
+            str(clone),
+        )
+        _git(clone, "fetch", "-q", "--depth", "1", "origin", self.base)
+        self.assertEqual(_git(clone, "rev-parse", "--is-shallow-repository"), "true")
+        _git(clone, "cat-file", "-e", f"{self.base}^{{commit}}")
+        _git(clone, "cat-file", "-e", f"{head}^{{commit}}")
+        status, err = self.run_check(
+            "--base", self.base, "--head", head, "--repo", str(clone)
+        )
+        self.assertEqual(status, 2)
+        self.assertIn("shallow", err)
+
+    def test_push_range_with_a_non_ancestor_base_fails_closed(self) -> None:
+        _git(self.repo, "switch", "-q", "-c", "old")
+        old = self.commit({"old.txt": "o"}, "old")
+        _git(self.repo, "switch", "-q", "main")
+        head = self.commit({"src/a.py": "x = 1\n"}, "rewritten")
+        args = ("--base", old, "--head", head)
+        self.assertEqual(self.run_check(*args, "--require-ancestor")[0], 2)
+        self.assertEqual(self.run_check(*args)[0], 0)
+
     def test_whole_tree_mode(self) -> None:
         self.assertEqual(self.run_check("--all")[0], 0)
         self.commit({"id_rsa": "k"}, "bad")
@@ -155,6 +194,7 @@ class CiWiringTest(unittest.TestCase):
         self.assertIn("python scripts/check_forbidden_paths.py", job)
         self.assertIn("github.event.pull_request.base.sha", job)
         self.assertIn("github.event.before", job)
+        self.assertIn("--require-ancestor", job)
 
 
 if __name__ == "__main__":
