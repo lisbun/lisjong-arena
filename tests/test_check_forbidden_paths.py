@@ -89,6 +89,40 @@ class ForbiddenPathRangeTest(unittest.TestCase):
         head = self.commit({"old.onnx": None}, "cleanup")
         self.assertEqual(self.run_range(head)[0], 0)
 
+    def test_file_added_by_the_merge_commit_itself_fails(self) -> None:
+        _git(self.repo, "switch", "-q", "-c", "side")
+        self.commit({"side.txt": "s"}, "side")
+        _git(self.repo, "switch", "-q", "main")
+        self.commit({"main.txt": "m"}, "main")
+        _git(self.repo, "merge", "-q", "--no-ff", "--no-commit", "side")
+        (self.repo / "evil.safetensors").write_text("w", encoding="utf-8")
+        _git(self.repo, "add", "evil.safetensors")
+        _git(self.repo, "commit", "-q", "-m", "merge")
+        _git(self.repo, "rm", "-q", "evil.safetensors")
+        _git(self.repo, "commit", "-q", "-m", "hide")
+        status, err = self.run_range(_git(self.repo, "rev-parse", "HEAD"))
+        self.assertEqual(status, 1)
+        self.assertIn("evil.safetensors", err)
+
+    def test_unusual_path_names_are_read_verbatim(self) -> None:
+        names = ["モデル.pt", "dir with space/x.key", 'q"uote.pem', "new\nline.p12"]
+        head = self.commit(dict.fromkeys(names, "w"), "odd")
+        status, err = self.run_range(head)
+        self.assertEqual(status, 1)
+        for name in names:
+            with self.subTest(name=name):
+                self.assertIn(name, err)
+
+    def test_type_change_of_a_forbidden_path_fails(self) -> None:
+        self.base = self.commit({"cfg.pem": "k", "target.txt": "t"}, "legacy")
+        (self.repo / "cfg.pem").unlink()
+        (self.repo / "cfg.pem").symlink_to("target.txt")
+        _git(self.repo, "add", "cfg.pem")
+        _git(self.repo, "commit", "-q", "-m", "typechange")
+        status, err = self.run_range(_git(self.repo, "rev-parse", "HEAD"))
+        self.assertEqual(status, 1)
+        self.assertIn("cfg.pem", err)
+
     def test_unknown_or_missing_base_fails_closed(self) -> None:
         head = self.commit({"src/a.py": "x = 1\n"}, "ok")
         self.assertEqual(self.run_check("--base", "f" * 40, "--head", head)[0], 2)

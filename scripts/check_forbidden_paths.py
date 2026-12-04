@@ -7,9 +7,10 @@ only applies it to every commit of a CI range, so the two never diverge.
     python scripts/check_forbidden_paths.py --base BASE_SHA --head HEAD_SHA
     python scripts/check_forbidden_paths.py --all
 
-Every added, copied, modified or renamed-to path of every commit in
-``BASE..HEAD`` is checked, so a file that one commit adds and a later commit
-removes still fails: on a public repository it was already published.
+Every added, copied, modified, renamed-to or type-changed path of every commit
+in ``BASE..HEAD`` is checked (a merge commit against each parent), plus the
+final ``BASE...HEAD`` diff.  A file that one commit adds and a later commit
+removes therefore still fails: on a public repository it was already published.
 Deleting a forbidden file is allowed.  Any Git failure (unknown SHA, history
 missing from a shallow checkout) exits 2 instead of passing.
 
@@ -29,6 +30,8 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[1]
 _GUARD_PATH = _ROOT / ".claude" / "hooks" / "workflow_guard.py"
 _ZERO_SHA = "0" * 40
+# Added, copied, modified, renamed-to and type-changed; deletions pass.
+_CHANGED = "ACMRT"
 
 
 class RangeError(RuntimeError):
@@ -66,18 +69,31 @@ def _require_commit(cwd: Path, sha: str, name: str) -> None:
 def range_paths(cwd: Path, base: str, head: str) -> list[str]:
     _require_commit(cwd, base, "base")
     _require_commit(cwd, head, "head")
-    output = _git(
+    # Every commit, including what a merge commit itself adds against each of
+    # its parents (``-m``), plus the final merge-base diff.  NUL-separated so
+    # quoted, non-ASCII or newline-containing names are read verbatim.
+    per_commit = _git(
         cwd,
         "log",
         "-m",
         "--no-renames",
-        "--diff-filter=ACMR",
+        f"--diff-filter={_CHANGED}",
         "--format=",
         "--name-only",
         "-z",
         f"{base}..{head}",
     )
-    return sorted({path for path in output.split("\0") if path.strip()})
+    final = _git(
+        cwd,
+        "diff",
+        "--no-renames",
+        f"--diff-filter={_CHANGED}",
+        "--name-only",
+        "-z",
+        f"{base}...{head}",
+    )
+    paths = (per_commit + final).split("\0")
+    return sorted({path for path in paths if path})
 
 
 def tree_paths(cwd: Path) -> list[str]:

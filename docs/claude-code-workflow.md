@@ -54,8 +54,9 @@ guardのみである。
 
 forbidden file classの判定（`is_forbidden_path`）はCIでも使う
 （lisbun/lisjong-project#138 T2）。`static-checks` jobの
-`scripts/check_forbidden_paths.py`が、PRまたはpushの範囲にある全commitの
-追加・変更・rename先pathを同じ規則で検査する。途中のcommitで追加して後で削除した
+`scripts/check_forbidden_paths.py`が、PRまたはpushの範囲にある全commit
+（merge commitは各parentとの差分）と最終差分の、追加・変更・rename先・type変更の
+pathを同じ規則で検査する。途中のcommitで追加して後で削除した
 fileも拒否し、既存fileの削除は許可する。範囲を検査できない場合（SHA欠落、
 shallow history等）はfail closedする。これは`main`への混入を防ぐ検査であり、
 pushされたbranchは既に公開されているため漏洩防止の代替ではない。また、PRは
