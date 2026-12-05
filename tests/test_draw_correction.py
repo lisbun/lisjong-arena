@@ -492,6 +492,82 @@ class StreamingProducerTest(unittest.TestCase):
             _replay_eval(parent / "run", fail)
         self.assertEqual(list(parent.iterdir()), [])
 
+    def test_results_open_failure_closes_the_capture_before_cleanup(self):
+        parent = Path(tempfile.mkdtemp(dir=_root()))
+        seen = []
+
+        class Stream(paired_run.LiveDrawCaptureStream):
+            def close(self):
+                super().close()
+                # (payloadが閉じたか, stagingがまだcleanupされていないか)
+                seen.append((self._payload._stream.closed, self._directory.is_dir()))
+
+        def refuse(path):
+            raise OSError(28, "No space left on device")
+
+        with (
+            patch.object(paired_run, "LiveDrawCaptureStream", Stream),
+            patch.object(paired_run, "_ResultsWriter", refuse),
+        ):
+            with self.assertRaises(OSError) as raised:
+                _replay_eval(parent / "run")
+        self.assertEqual(raised.exception.errno, 28)
+        self.assertEqual(seen, [(True, True)])
+        self.assertEqual(list(parent.iterdir()), [])
+
+    def test_a_close_failure_still_closes_the_other_file_and_publishes_nothing(self):
+        for failing in ("stream", "results"):
+            for during_run in (False, True):
+                with self.subTest(failing=failing, during_run=during_run):
+                    parent = Path(tempfile.mkdtemp(dir=_root()))
+                    closed = {}
+
+                    class Stream(paired_run.LiveDrawCaptureStream):
+                        def close(self, failing=failing):
+                            super().close()
+                            closed["stream"] = (
+                                self._payload._stream.closed,
+                                self._directory.is_dir(),
+                            )
+                            if failing == "stream":
+                                raise OSError("simulated close failure")
+
+                    class Results(paired_run._ResultsWriter):
+                        def __init__(self, path):
+                            super().__init__(path)
+                            self._path = path
+
+                        def close(self, failing=failing):
+                            super().close()
+                            closed["results"] = (
+                                self._stream.closed,
+                                self._path.parent.is_dir(),
+                            )
+                            if failing == "results":
+                                raise OSError("simulated close failure")
+
+                    def fail(call, destination, during_run=during_run):
+                        if during_run and call == 4:
+                            raise RuntimeError("hanchan failed")
+
+                    with (
+                        patch.object(paired_run, "LiveDrawCaptureStream", Stream),
+                        patch.object(paired_run, "_ResultsWriter", Results),
+                    ):
+                        with self.assertRaisesRegex(
+                            OSError, "simulated close failure"
+                        ) as raised:
+                            _replay_eval(parent / "run", fail)
+                    self.assertEqual(
+                        closed, {"stream": (True, True), "results": (True, True)}
+                    )
+                    if during_run:
+                        # 元の失敗は隠さず、例外の連鎖に残る。
+                        self.assertIsInstance(
+                            raised.exception.__context__, RuntimeError
+                        )
+                    self.assertEqual(list(parent.iterdir()), [])
+
     def test_destination_created_during_the_run_is_not_replaced(self):
         for name, contents in (("empty", None), ("non_empty", b"existing")):
             with self.subTest(case=name):

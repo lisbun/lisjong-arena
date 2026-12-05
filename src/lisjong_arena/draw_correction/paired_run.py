@@ -38,6 +38,7 @@ manifestの小さなmetadata（半荘ごとのdigest・局ごとの件数）だ�
 import hashlib
 import json
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -277,25 +278,26 @@ def produce_paired_split(
     with staged_artifact_directory(destination) as staging:
         capture_dir = staging / CAPTURE_DIRNAME
         capture_dir.mkdir()
-        stream = LiveDrawCaptureStream(
-            capture_dir,
-            plan=schedule,
-            arena_revision=plan.revision("arena"),
-            engine_revision=plan.revision("engine"),
-            rules=RULES_DIGEST,
-            access=access,
-            retention=retention,
-        )
-        results = _ResultsWriter(staging / RESULTS_FILENAME)
-        try:
+        # 開いたfileはstagingのcleanupより前に必ず閉じる。片方のopen / closeが
+        # 失敗しても、開いている他方のcloseを試みる（ExitStackは例外を連鎖して残す）。
+        with ExitStack() as handles:
+            stream = LiveDrawCaptureStream(
+                capture_dir,
+                plan=schedule,
+                arena_revision=plan.revision("arena"),
+                engine_revision=plan.revision("engine"),
+                rules=RULES_DIGEST,
+                access=access,
+                retention=retention,
+            )
+            handles.callback(stream.close)
+            results = _ResultsWriter(staging / RESULTS_FILENAME)
+            handles.callback(results.close)
             entries = [
                 _run_hanchan(seed, placement, plan, makers, stream, results)
                 for seed, placement in schedule
             ]
             capture = stream.finish()
-        finally:
-            stream.close()
-            results.close()
         manifest = {
             **_plan_fields(plan, role),
             "access": access,
