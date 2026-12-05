@@ -220,6 +220,134 @@ class SeedRegistryTest(unittest.TestCase):
         with self.assertRaises(seed_registry.SeedRegistryError):
             seed_registry.validate_branch_against_base(base, committed)
 
+    def test_added_arena_revisions_lists_only_new_allocations(self):
+        # lisbun/lisjong-project#138 T1: the workflow re-checks the revision of
+        # every allocation an authority commit adds.
+        base, _ = reserved(seed_registry.new_ledger(), range(70, 75))
+        branch, _ = reserved(base, range(80, 85))
+        self.assertEqual(
+            seed_registry.added_arena_revisions(branch, base), (ARENA_REVISION,)
+        )
+        self.assertEqual(seed_registry.added_arena_revisions(base, base), ())
+
+    def test_added_allocation_without_a_full_revision_fails_closed(self):
+        base = seed_registry.new_ledger()
+        branch, record = reserved(base, range(70, 75))
+        broken = json.loads(json.dumps(branch))
+        broken["allocations"][-1]["arena_revision"] = None
+        with self.assertRaises(seed_registry.SeedRegistryError):
+            seed_registry.added_arena_revisions(broken, base)
+
+    def test_cli_added_revisions_prints_one_revision_per_added_allocation(self):
+        base, _ = reserved(seed_registry.new_ledger(), range(70, 75))
+        branch, _ = reserved(base, range(80, 85))
+        with tempfile.TemporaryDirectory() as tmp:
+            base_path = Path(tmp) / "base.json"
+            branch_path = Path(tmp) / "branch.json"
+            seed_registry.write_ledger(base_path, base)
+            seed_registry.write_ledger(branch_path, branch)
+            with patch("builtins.print") as printed:
+                status = seed_registry.main(
+                    [
+                        "--ledger",
+                        str(branch_path),
+                        "added-revisions",
+                        "--base-ledger",
+                        str(base_path),
+                    ]
+                )
+        self.assertEqual(status, 0)
+        printed.assert_called_once_with(ARENA_REVISION)
+
+    def test_authority_step_accepts_exactly_one_operation(self):
+        # lisbun/lisjong-project#138 T1: one authority commit is one operation.
+        base, _ = reserved(seed_registry.new_ledger(), range(70, 75))
+        added, record = reserved(base, range(80, 85))
+        seed_registry.validate_authority_step(added, base)
+        committed = seed_registry.transition_allocation(
+            added, record["allocation_identity"], state=seed_registry.COMMITTED
+        )
+        seed_registry.validate_authority_step(committed, added)
+        retired = seed_registry.transition_allocation(
+            committed, record["allocation_identity"], state=seed_registry.RETIRED
+        )
+        seed_registry.validate_authority_step(retired, committed)
+
+    def test_authority_step_rejects_anything_but_one_operation(self):
+        base, _ = reserved(seed_registry.new_ledger(), range(70, 75))
+        one, record = reserved(base, range(80, 85))
+        two, _ = reserved(one, range(90, 95))
+        started_committed = json.loads(json.dumps(one))
+        for row in started_committed["allocations"]:
+            if row["allocation_identity"] == record["allocation_identity"]:
+                row["state"] = seed_registry.COMMITTED
+        header = json.loads(json.dumps(one))
+        header["extra_field"] = "x"
+        regressed = seed_registry.transition_allocation(
+            one, record["allocation_identity"], state=seed_registry.COMMITTED
+        )
+        cases = {
+            "no change": (base, base),
+            "two additions": (two, base),
+            "new allocation not RESERVED": (started_committed, base),
+            "header change": (header, one),
+            "state regression": (one, regressed),
+            "deletion": (base, one),
+        }
+        for name, (branch, previous) in cases.items():
+            with self.subTest(name), self.assertRaises(seed_registry.SeedRegistryError):
+                seed_registry.validate_authority_step(branch, previous)
+
+    def test_authority_step_keeps_legacy_history_but_rejects_new_legacy_rows(self):
+        bootstrap = seed_registry.load_ledger()
+        legacy = [
+            row
+            for row in bootstrap["allocations"]
+            if row["seed_domain"] == seed_registry.LEGACY_SEED_DOMAIN
+        ]
+        self.assertTrue(legacy)
+        added, record = reserved(bootstrap, range(990000, 990003))
+        seed_registry.validate_authority_step(added, bootstrap)
+        committed = seed_registry.transition_allocation(
+            added, record["allocation_identity"], state=seed_registry.COMMITTED
+        )
+        seed_registry.validate_authority_step(committed, added)
+
+        # A well-formed RESERVED row in the legacy domain, which only a direct
+        # write (not reserve_allocation) can produce.
+        row = seed_registry.build_allocation_record(
+            owner_issue="lisbun/lisjong-arena#999",
+            protocol="test-protocol",
+            seed_domain=seed_registry.LEGACY_SEED_DOMAIN,
+            purpose="forged",
+            population="test-population",
+            split=None,
+            seeds=range(990100, 990103),
+            arena_revision=ARENA_REVISION,
+            protocol_revision=PROTOCOL_REVISION,
+            provenance_reference="synthetic test fixture",
+            allocation_timestamp="2026-12-05T00:00:00Z",
+        )
+        forged = json.loads(json.dumps(bootstrap))
+        forged["allocations"].append(row)
+        forged["allocations"].sort(key=seed_registry._sort_key)
+        seed_registry.validate_ledger(forged)
+        with self.assertRaisesRegex(seed_registry.SeedRegistryError, "bootstrap-only"):
+            seed_registry.validate_authority_step(forged, bootstrap)
+
+    def test_cli_validate_step_fails_closed(self):
+        base, _ = reserved(seed_registry.new_ledger(), range(70, 75))
+        two, _ = reserved(reserved(base, range(80, 85))[0], range(90, 95))
+        with tempfile.TemporaryDirectory() as tmp:
+            base_path = Path(tmp) / "base.json"
+            branch_path = Path(tmp) / "branch.json"
+            seed_registry.write_ledger(base_path, base)
+            seed_registry.write_ledger(branch_path, two)
+            argv = ["--ledger", str(branch_path), "validate-step"]
+            with patch("builtins.print"):
+                status = seed_registry.main([*argv, "--base-ledger", str(base_path)])
+        self.assertNotEqual(status, 0)
+
     def test_bootstrap_contains_history_and_the_332_candidate_remains_fresh(self):
         ledger = seed_registry.load_ledger()
 

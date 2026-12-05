@@ -593,6 +593,66 @@ def validate_branch_against_base(branch: object, base: object) -> None:
             raise SeedRegistryError("new branch allocation collides with current main")
 
 
+def validate_authority_step(branch: object, base: object) -> None:
+    """Require ``branch`` to be exactly one registry operation applied to ``base``.
+
+    lisbun/lisjong-project#138 T1: on top of ``validate_branch_against_base``
+    (no deletion, immutable fields, no state regression, no collision), one
+    authority commit either adds one ``RESERVED`` allocation outside the
+    bootstrap-only legacy domain (as ``reserve_allocation`` requires) or advances
+    the state of one existing allocation, and changes nothing else.
+    """
+
+    validate_branch_against_base(branch, base)
+    branch, base = validate_ledger(branch), validate_ledger(base)
+    branch_header = {k: v for k, v in branch.items() if k != "allocations"}
+    base_header = {k: v for k, v in base.items() if k != "allocations"}
+    if branch_header != base_header:
+        raise SeedRegistryError("authority step changes fields outside allocations")
+    base_by_id = {
+        record["allocation_identity"]: record for record in base["allocations"]
+    }
+    added = [
+        record
+        for record in branch["allocations"]
+        if record["allocation_identity"] not in base_by_id
+    ]
+    changed = [
+        record
+        for record in branch["allocations"]
+        if record["allocation_identity"] in base_by_id
+        and record != base_by_id[record["allocation_identity"]]
+    ]
+    if len(added) + len(changed) != 1:
+        raise SeedRegistryError("authority step must apply exactly one operation")
+    if added and added[0]["state"] != RESERVED:
+        raise SeedRegistryError("a new allocation must start RESERVED")
+    if added and added[0]["seed_domain"] == LEGACY_SEED_DOMAIN:
+        # Same rule as reserve_allocation: the legacy domain is bootstrap-only.
+        raise SeedRegistryError("legacy seed domain is bootstrap-only")
+
+
+def added_arena_revisions(branch: object, base: object) -> tuple[str, ...]:
+    """Return the Arena revision of each allocation that ``branch`` adds to ``base``.
+
+    lisbun/lisjong-project#138 T1: the registry workflow re-checks that every
+    allocation added on the live authority branch names a revision merged into
+    Arena main.  An added allocation without a full revision fails closed.
+    """
+
+    branch, base = validate_ledger(branch), validate_ledger(base)
+    known = {record["allocation_identity"] for record in base["allocations"]}
+    revisions: list[str] = []
+    for record in branch["allocations"]:
+        if record["allocation_identity"] in known:
+            continue
+        revision = record["arena_revision"]
+        if type(revision) is not str or not _SHA1.fullmatch(revision):
+            raise SeedRegistryError("added allocation has no full arena_revision")
+        revisions.append(revision)
+    return tuple(revisions)
+
+
 def parse_seed_spec(value: str) -> tuple[int, ...]:
     value = value.strip()
     if ".." in value:
@@ -656,6 +716,10 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("validate-bootstrap")
     branch = commands.add_parser("validate-branch")
     branch.add_argument("--base-ledger")
+    added = commands.add_parser("added-revisions")
+    added.add_argument("--base-ledger", required=True)
+    step = commands.add_parser("validate-step")
+    step.add_argument("--base-ledger", required=True)
 
     args = parser.parse_args(argv)
     path = Path(args.ledger)
@@ -756,6 +820,14 @@ def main(argv: list[str] | None = None) -> int:
                     sort_keys=True,
                 )
             )
+        elif args.command == "validate-step":
+            validate_authority_step(ledger, load_ledger(args.base_ledger))
+            print(json.dumps({"status": "PASS"}, sort_keys=True))
+        elif args.command == "added-revisions":
+            for revision in added_arena_revisions(
+                ledger, load_ledger(args.base_ledger)
+            ):
+                print(revision)
         else:
             base = load_ledger(args.base_ledger) if args.base_ledger else new_ledger()
             validate_branch_against_base(ledger, base)
