@@ -24,6 +24,8 @@ capture_live_draw_hanchan(policies, seed, placement)
   └─ LiveDrawCapture.finish(CompletedMatch) → CapturedHanchan
 write_live_draw_capture(destination, hanchans, plan=..., ...) → privileged artifact（計画と完全一致した場合だけ公開）
 read_live_draw_capture(source) → LiveDrawArtifact（行をidentity / pre_draw / realizedに分けて返す）
+LiveDrawCaptureStream(directory, plan=..., ...)   1半荘ずつ検査して追記する（#605、保存bytesは上と同じ）
+verify_live_draw_capture(source) → LiveDrawSummary（readと同じ検査。行を保持せず、半荘ごとの行のdigestを返す）
 ```
 
 | module | 役割 |
@@ -149,6 +151,15 @@ captureはbundleを照合にだけ使い、保存しない。
 - payloadのbytes・SHA-256・行数、各行がcanonical JSON
 - `(seed, placement)`の一意性、半荘・局ごとの件数、行の順序と`draw_index`の連番、
   局内の`revision`の増加
+- 半荘・局の境界はmanifestの件数で決める。0行の局・半荘（全体が0行のpayloadを含む）は
+  受理範囲である
+- 逐次書き出し（#605）: `LiveDrawCaptureStream`は既存の空directory（callerのstaging内）へ
+  1半荘ずつ追記し、行の本体を保持しない。例外の後・`finish`の後は受け付けない。
+  `verify_live_draw_capture`は`read_live_draw_capture`と同じ受理範囲で、payloadを2回読む
+  （1回目でbytes・SHA-256・UTF-8・末尾改行・行数、2回目で各行。行は`str.splitlines`の意味で
+  分割する）。`write_live_draw_capture`は内部でstreamを使い、公開前にstream検査、公開後に
+  materializeする読み戻しを行う。rename直前にもdestinationの不在を確かめる（renameは空の
+  directoryを置き換え得るため。1つのdestinationへの書き手は1つだけとし、原子的な排他はしない）
 
 ## 5. 情報境界（high-risk）
 

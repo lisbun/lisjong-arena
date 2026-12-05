@@ -13,8 +13,9 @@ capture [#596](engine-live-draw-capture.md)、parent [lisbun/lisjong-project#134
 
 ```text
 plan.write_plan()                    事前固定plan（write-once）: participant・rules・revision・V1・下限・TRAIN / EVALのseed列
-paired_run.produce_paired_split()    planの1 splitを1回ずつ実行し、captureと半荘結果を同じ実行からpairで保存
+paired_run.produce_paired_split()    planの1 splitを1回ずつ実行し、captureと半荘結果を同じ実行からpairで保存（受領記録を返す）
 paired_run.read_paired_split()       planとの一致と、同じ実行のbinding（半荘ごとのdigest）を検査して読む
+paired_run.verify_paired_split()     read_paired_splitと同じ検査を、行を保持せずに行う（受領記録を返す）
   └─ projection.project_record()     pre_draw → lisjongのp用・V用の射影、realized → lookup用カテゴリ
        └─ lisjong.draw_correction    p・V1・単位補正（κ = 1、lisjongが所有）
 join.join_paired()                   seed blockごとの D と X（JoinedBlocks: planのidentity・split role付き）
@@ -76,6 +77,15 @@ planがbindするのはcallerが渡すlabelではなく、実際に使うもの�
 - `produce_paired_split`は、planのsplitの各seed × placement 0..5を1回だけ実行し、その実行の
   `CompletedMatch`から`CapturedHanchan`（#596の`finish`がhistoryと照合済み）と第1層の半荘rowを同時に作る。
   Policyは各半荘・各席ごとにfactoryから新しく作り、seatのidentityはplanの`participants`を記録する
+- 半荘ごとの逐次書き出し（#605）: 1半荘ずつcapture行と結果rowをstagingへ追記し、その半荘の
+  `CompletedMatch`・capture・rowを手放す。保持するのはmanifestの小さなmetadata（半荘ごとのdigest・
+  局ごとの件数）だけで、保存bytesは逐次化の前と同じ。公開の前後で`verify_paired_split`にかけ、
+  全件を読み戻さずに`PairedSplitReceipt`（manifest・capture・結果のdigestと件数）を返す。中身が必要な
+  callerは`read_paired_split`を明示的に呼ぶ（`kappa` / `analysis`は従来どおり全件を読む）
+  - 公開前に失敗した場合はdestinationを作らない。公開後の検査に失敗した場合は受領記録を返さず
+    `PairedRunError`にし、destinationは削除しない（調査のために残す）
+  - 1つのdestinationへの書き手は1つだけとする。rename直前にもdestinationの不在を確かめる
+    （renameは空のdirectoryを置き換え得る）。原子的な排他はしない
 - `read_paired_split`の検査（どれも失敗時はfail closed）
   - file集合、manifestのschema・information class・canonical bytes
   - planのidentity・role・seed列・participant・rules・revision・V1がplanと一致
@@ -88,7 +98,8 @@ planがbindするのはcallerが渡すlabelではなく、実際に使うもの�
   digestが合わずに拒否される。manifestのdigestまで書き直した内部では整合したartifactも、participantがplanと
   違えば拒否される。署名基盤ではないので、manifestごと正しいplanの値で作り直す改ざんまでは防がない
 - 通常ツモは各局の最初に親が必ず行うので、captureの行がない局はない。bindingは半荘単位のdigestで、
-  行による局ごとの照合（親・場風）とは独立に働く
+  行による局ごとの照合（親・場風）とは独立に働く。読込側は0行の半荘も受理範囲とし（空列のdigest）、
+  `verify_paired_split`は半荘の境界をcaptureのmanifestの件数で決める
 
 ## 2. 射影（`projection.py`）
 
