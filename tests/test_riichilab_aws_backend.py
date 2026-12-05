@@ -21,6 +21,9 @@ from lisjong_arena.shanten_backend_verification.backend import (
 
 _ROOT = Path(__file__).resolve().parents[1]
 _BOOTSTRAP = _ROOT / "scripts/aws/bootstrap-riichilab-12h.sh"
+# Hang guard only, not a performance assertion: pwsh cold start on a loaded CI
+# runner has exceeded 10s for a ~1s script (#612).
+_SUBPROCESS_HANG_GUARD_SECONDS = 60
 
 
 def _record(name="rust"):
@@ -243,7 +246,7 @@ RUNNER_BOUND_ARGS=(--duration-seconds 1800)
                     },
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=_SUBPROCESS_HANG_GUARD_SECONDS,
                 )
                 self.assertEqual(0, result.returncode, result.stderr)
                 for profile, port in (("dev", "8765"), ("baseline", "8766")):
@@ -301,7 +304,7 @@ RUNNER_BOUND_ARGS=(--duration-seconds 1800)
                     ["bash", str(_BOOTSTRAP), "--arena-revision", "1" * 40, *args],
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=_SUBPROCESS_HANG_GUARD_SECONDS,
                 )
                 self.assertEqual(2, result.returncode)
                 self.assertNotIn("dnf", result.stdout)
@@ -342,7 +345,7 @@ RUNNER_BOUND_ARGS=(--duration-seconds 1800)
                     env=env,
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=_SUBPROCESS_HANG_GUARD_SECONDS,
                 )
                 self.assertEqual(7 if failure else 0, result.returncode, result.stderr)
                 self.assertEqual(not failure, "FINISHED" in result.stdout)
@@ -434,7 +437,7 @@ class LauncherPreflightTest(unittest.TestCase):
                         ],
                         capture_output=True,
                         text=True,
-                        timeout=10,
+                        timeout=_SUBPROCESS_HANG_GUARD_SECONDS,
                     )
                     self.assertEqual(valid, result.returncode == 0, result.stderr)
                     self.assertEqual(valid, "VALIDATED" in result.stdout)
@@ -469,7 +472,7 @@ function Invoke-AwsJson { param($Arguments)
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=10,
+                    timeout=_SUBPROCESS_HANG_GUARD_SECONDS,
                 )
                 self.assertEqual(allowed, result.returncode == 0, result.stderr)
                 self.assertEqual(allowed, "PASSED" in result.stdout)
