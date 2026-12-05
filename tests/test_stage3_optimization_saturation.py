@@ -1164,7 +1164,8 @@ class ResultArtifactTest(unittest.TestCase):
             self.predecessor_lock,
             self.baseline,
         ):
-            destination = self.root / f"result-{id(value)}.json"
+            # id()はobject解放後に再利用され得るため、呼び出しごとに一意なdirectoryを使う。
+            destination = Path(tempfile.mkdtemp(dir=self.root)) / "result.json"
             save_result(destination, value, self.lock)
             return load_result(destination, self.lock)
 
