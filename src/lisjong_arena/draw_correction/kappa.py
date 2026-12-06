@@ -23,8 +23,6 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
-from lisjong.draw_correction import v1_definition
-
 from lisjong_arena._artifact_io import (
     ArtifactValidationError,
     canonical_json_text,
@@ -35,6 +33,7 @@ from lisjong_arena.learning_candidate_engine_aabb.protocol import (
     RULES_DIGEST,
 )
 
+from .endpoints import value_definition
 from .join import JoinedBlocks, join_paired
 from .paired_run import read_paired_split
 from .plan import TRAIN, CorrectionPlan, read_canonical_document, read_plan
@@ -148,7 +147,10 @@ def _require_train(plan: CorrectionPlan, train: object) -> JoinedBlocks:
         )
     if train.seeds != plan.train_seeds:
         raise DrawCorrectionKappaError("train seed blocks differ from the plan")
-    if train.protocol_id != PROTOCOL_ID or train.value_definition != v1_definition():
+    if (
+        train.protocol_id != plan.protocol_id
+        or train.value_definition != value_definition(plan.protocol_id)
+    ):
         raise DrawCorrectionKappaError("train protocol / value definition differ")
     return train
 
@@ -205,17 +207,19 @@ def _plan_fields(plan: CorrectionPlan) -> dict:
         "minimum_blocks": plan.minimum_blocks,
         "participants": dict(plan.participants),
         "plan_sha256": plan.sha256,
-        "protocol_id": PROTOCOL_ID,
+        "protocol_id": plan.protocol_id,
         "revisions": dict(plan.revisions),
         "rules_digest": RULES_DIGEST,
         "train_seeds": list(plan.train_seeds),
-        "value_definition": v1_definition(),
+        "value_definition": value_definition(plan.protocol_id),
     }
 
 
-def freeze_kappa(path: Path, *, plan_path: Path, train_path: Path) -> FrozenKappa:
+def freeze_kappa(
+    path: Path, *, plan_path: Path, train_path: Path, protocol_id: str = PROTOCOL_ID
+) -> FrozenKappa:
     """planとTRAINのpaired filesを読み戻し、join・推定して凍結artifactをwrite-onceで書く。"""
-    plan = read_plan(plan_path)
+    plan = read_plan(plan_path, protocol_id=protocol_id)
     split = read_paired_split(train_path, plan)
     if split.role != TRAIN:
         raise DrawCorrectionKappaError("kappa can only be frozen from the TRAIN split")

@@ -3,7 +3,7 @@
 TRAIN推定・凍結・評価のすべてが、同じplanへ結び付くことを要求する。planは次を固定する。
 
 ```text
-protocol_id / rules_digest       learning engine AABB（protocol invariant）
+protocol_id / rules_digest       Learning順位またはRR対Championのpoints（明示して照合）
 participants                     candidate / incumbent のbinding（Policy identity・factory・artifactのSHA-256、
                                  `participants.py`）
 revisions                        Arena / lisjong-engine / lisjong（40桁）
@@ -21,8 +21,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from lisjong.draw_correction import v1_definition
-
 from lisjong_arena._artifact_io import (
     canonical_json_text,
     parse_json_text,
@@ -34,6 +32,7 @@ from lisjong_arena.learning_candidate_engine_aabb.protocol import (
     RULES_DIGEST,
 )
 
+from .endpoints import require_endpoint_participants, value_definition
 from .errors import DrawCorrectionPlanError
 from .participants import validate_binding
 
@@ -69,6 +68,7 @@ class CorrectionPlan:
     minimum_blocks: int
     train_seeds: tuple[int, ...]
     evaluation_seeds: tuple[int, ...]
+    protocol_id: str = PROTOCOL_ID
 
     def participant(self, role: str) -> dict:
         """roleのbinding document（Policy identity・factory・artifact）。"""
@@ -131,19 +131,20 @@ def _minimum_blocks(value: object) -> int:
     return value
 
 
-def _validate(document: object) -> dict:
+def _validate(document: object, protocol_id: str) -> dict:
     if type(document) is not dict or set(document) != _FIELDS:
         raise DrawCorrectionPlanError("plan fields are invalid")
     if document["schema"] != PLAN_SCHEMA:
         raise DrawCorrectionPlanError("plan schema is unknown")
     if (
-        document["protocol_id"] != PROTOCOL_ID
+        document["protocol_id"] != protocol_id
         or document["rules_digest"] != RULES_DIGEST
     ):
         raise DrawCorrectionPlanError("plan protocol / rules differ")
-    if document["value_definition"] != v1_definition():
+    if document["value_definition"] != value_definition(protocol_id):
         raise DrawCorrectionPlanError("plan value definition differs from lisjong V1")
-    _participants(document["participants"])
+    bindings = _participants(document["participants"])
+    require_endpoint_participants(protocol_id, bindings)
     _revisions(document["revisions"])
     _minimum_blocks(document["minimum_blocks"])
     splits = document["splits"]
@@ -165,12 +166,13 @@ def write_plan(
     minimum_blocks: int,
     train_seeds: Sequence[int],
     evaluation_seeds: Sequence[int],
+    protocol_id: str = PROTOCOL_ID,
 ) -> CorrectionPlan:
     """planをwrite-onceで書き、strict readbackした値を返す。"""
     document = {
         "minimum_blocks": minimum_blocks,
         "participants": _participants(participants),
-        "protocol_id": PROTOCOL_ID,
+        "protocol_id": protocol_id,
         "revisions": _revisions(revisions),
         "rules_digest": RULES_DIGEST,
         "schema": PLAN_SCHEMA,
@@ -178,11 +180,11 @@ def write_plan(
             EVAL: _seed_list(evaluation_seeds, "evaluation_seeds"),
             TRAIN: _seed_list(train_seeds, "train_seeds"),
         },
-        "value_definition": v1_definition(),
+        "value_definition": value_definition(protocol_id),
     }
-    _validate(document)
+    _validate(document, protocol_id)
     write_new_artifact_file(Path(path), canonical_json_text(document))
-    return read_plan(path)
+    return read_plan(path, protocol_id=protocol_id)
 
 
 def read_canonical_document(path: Path, error_type) -> tuple[dict, str]:
@@ -200,12 +202,13 @@ def read_canonical_document(path: Path, error_type) -> tuple[dict, str]:
     return document, sha256_bytes(data)
 
 
-def read_plan(path: Path) -> CorrectionPlan:
+def read_plan(path: Path, *, protocol_id: str = PROTOCOL_ID) -> CorrectionPlan:
     """planをstrictに読み戻す（canonical bytesも照合する）。"""
     document, digest = read_canonical_document(path, DrawCorrectionPlanError)
-    _validate(document)
+    _validate(document, protocol_id)
     return CorrectionPlan(
         sha256=digest,
+        protocol_id=protocol_id,
         participants=tuple(_participants(document["participants"]).items()),
         revisions=tuple(_revisions(document["revisions"]).items()),
         minimum_blocks=document["minimum_blocks"],
