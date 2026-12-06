@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -34,7 +35,7 @@ from lisjong_arena.heuristic_candidate_engine_aabb.record_store import (
     KyokuRecordStream,
     write_kyoku_records,
 )
-from lisjong_arena.learning_candidate_engine_aabb import runner
+from lisjong_arena.learning_candidate_engine_aabb import parallel, runner
 from lisjong_arena.learning_candidate_engine_aabb.lock import save_lock
 from lisjong_arena.learning_candidate_engine_aabb.parallel import (
     stream_parallel_tasks,
@@ -64,6 +65,36 @@ def _crashing_play(task):
     if (task.seed, task.placement) == (fx.SEEDS[2], 1):
         os._exit(17)
     return fx.fake_play(task)
+
+
+def _crash_first_play(task):
+    import os
+
+    if task.placement == 0:
+        os._exit(17)
+    return fx.fake_play(task)
+
+
+class _SubmitSeesBrokenPool(ProcessPoolExecutor):
+    """2件目のsubmitを、worker crashでpoolがbrokenになるまで待たせる。
+
+    CPythonはin-flight futureを失敗させる前にpoolをbrokenにするため、crashが
+    submit側の ``BrokenProcessPool`` として先に現れる競合を決定的に再現する。
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.submits = 0
+
+    def submit(self, fn, /, *args, **kwargs):
+        self.submits += 1
+        if self.submits == 2:
+            deadline = time.monotonic() + 60
+            while not self._broken:
+                if time.monotonic() > deadline:
+                    raise AssertionError("the crashed worker never broke the pool")
+                time.sleep(0.01)
+        return super().submit(fn, *args, **kwargs)
 
 
 def _live_captures() -> int:
@@ -242,6 +273,25 @@ class StreamParallelTest(unittest.TestCase):
         self.assertEqual(sorted(delivered), list(range(6)))
         head = delivered.index(0)
         self.assertEqual(delivered[:head], [1])
+
+    def test_pool_broken_at_submit_is_reported_as_the_crashed_worker(self):
+        """submit側のBrokenProcessPoolも、crashした半荘のworker failedとしてSTOPする。"""
+        delivered = []
+        with (
+            mock.patch.object(parallel, "ProcessPoolExecutor", _SubmitSeesBrokenPool),
+            self.assertRaisesRegex(
+                RunStopped, r"placement 0: worker failed: BrokenProcessPool"
+            ),
+        ):
+            stream_parallel_tasks(
+                _tasks(range(4)),
+                workers=2,
+                timeout_seconds=60,
+                expected_environment=fx.ENVIRONMENT,
+                play=_crash_first_play,
+                on_result=lambda index, item: delivered.append(index),
+            )
+        self.assertEqual(delivered, [])
 
     def test_max_ahead_below_workers_is_rejected(self):
         with self.assertRaisesRegex(RunStopped, "max_ahead"):

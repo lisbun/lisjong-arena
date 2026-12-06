@@ -15,6 +15,7 @@ import multiprocessing
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from multiprocessing.connection import wait as wait_processes
 
@@ -131,6 +132,12 @@ def stream_parallel_tasks(
     ``poll`` (with ``poll_seconds``) runs on every loop iteration, and the loop
     never sleeps longer than ``poll_seconds``; it may raise to stop the event
     (the cgroup memory guard of #580).
+
+    A worker that dies is reported as that task's ``worker failed``. The pool is
+    marked broken before its in-flight futures are failed, so a crash may first
+    surface as ``BrokenProcessPool`` from ``submit``; submission then stops and
+    the in-flight futures are drained so the crashed task is still the one
+    reported (#618).
     """
     require_workers(workers)
     if workers < 2:
@@ -152,26 +159,34 @@ def stream_parallel_tasks(
     next_index = 0
     first_unfinished = 0
     completed = 0
+    broken: BrokenProcessPool | None = None
     pool = ProcessPoolExecutor(
         max_workers=workers, mp_context=multiprocessing.get_context("spawn")
     )
 
     def can_submit() -> bool:
+        if broken is not None:
+            return False
         if next_index >= len(tasks) or len(pending) >= workers:
             return False
         return max_ahead is None or next_index < first_unfinished + max_ahead
 
     def submit_one() -> None:
-        nonlocal next_index
+        nonlocal next_index, broken
         if remaining_seconds is not None and remaining_seconds() <= 0:
             raise RunStopped("event wall time limit was reached")
         index = next_index
-        next_index += 1
         task = tasks[index]
         label = f"seed {task.seed} placement {task.placement}"
         # No more than 'workers' in flight: never enqueue behind running tasks.
         start = time.monotonic()
-        future = pool.submit(_guarded, play, task, label)
+        try:
+            future = pool.submit(_guarded, play, task, label)
+        except BrokenProcessPool as error:
+            # The crashed task's future fails right after; report it there.
+            broken = error
+            return
+        next_index += 1
         pending[future] = _Pending(index, task, start)
 
     try:
@@ -233,6 +248,11 @@ def stream_parallel_tasks(
             # task must not cause fresh tasks to be submitted in this iteration.
             while can_submit():
                 submit_one()
+        if broken is not None:
+            # Defensive: no in-flight future carried the crash.
+            raise RunStopped(
+                f"worker failed: {type(broken).__name__}: {broken}"
+            ) from None
     except BaseException:
         _stop_pool(pool)
         raise
