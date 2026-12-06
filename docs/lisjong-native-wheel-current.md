@@ -20,7 +20,7 @@ lisjong #387（PR #397）のオーラスの着順変化による押し引き候�
 | wheel SHA-256 | `7f7ed6cdbf728685c92c296808c3b6f339130339022f619602284a5bc0cc0d76`（CIの「Record wheel identity」の出力・`SHA256SUMS`） |
 | source archive SHA-256 | 未計算（取得時に`git archive --format=tar --prefix=lisjong/ c0bf758…`をLinux checkoutのgitで計算して記録する） |
 | native API_VERSION / SCORING_API_VERSION | `3` / `1` |
-| main push CI | [47668879485](https://github.com/lisbun/lisjong/actions/runs/47668879485)（wheelはattempt 1でbuild。attempt 1は`quality`のtimeout 10分で打ち切られ、失敗jobだけを再実行した。結果は下記） |
+| main push CI | [47668879485](https://github.com/lisbun/lisjong/actions/runs/47668879485) / attempt 2 / success（wheelはattempt 1でbuild。attempt 1は`quality`がjobのtimeout 10分で打ち切られ、失敗jobだけを再実行してattempt 2で全job success） |
 | artifact | `lisjong-native-wheel-c0bf758d30696296839d67bad9ad4b95b4385651`（301,309 bytesのzip、期限2027-03-06） |
 | build | manylinux_2_28_x86_64、CPython 3.14.10、rustc 1.98.1、maturin 1.15.0、release / `--locked` |
 | 取得先 | `C:\Dev\lisjong-artifacts\native\c0bf758d30696296839d67bad9ad4b95b4385651\` |
