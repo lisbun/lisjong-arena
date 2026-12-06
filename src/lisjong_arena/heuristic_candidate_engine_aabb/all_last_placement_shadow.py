@@ -1031,7 +1031,12 @@ class MonitorUnavailableError(Exception):
 
 
 def read_process_usage(pid: int) -> dict[str, float]:
-    """Linuxの``/proc``から子processのCPU時間とpeak RSS（VmHWM）を読む。"""
+    """Linuxの``/proc``から子processのCPU時間とpeak RSS（VmHWM）を読む。
+
+    終了してまだ回収していない子（zombie、state ``Z``）はmemoryを手放しており
+    VmHWMがない。そのときはpeak RSSを0として返し（監督は既に読んだ値と、回収時の
+    rusageの``ru_maxrss``を使う）、監視不能とはみなさない。
+    """
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
         status = Path(f"/proc/{pid}/status").read_text(encoding="ascii")
@@ -1041,6 +1046,8 @@ def read_process_usage(pid: int) -> dict[str, float]:
     cpu = (int(fields[11]) + int(fields[12])) / _CLOCK_TICKS
     match = re.search(r"^VmHWM:\s+(\d+) kB$", status, re.MULTILINE)
     if match is None:
+        if fields[0] == "Z":
+            return {"cpu_seconds": cpu, "peak_rss_kib": 0}
         raise MonitorUnavailableError(f"/proc/{pid}/status has no VmHWM")
     return {"cpu_seconds": cpu, "peak_rss_kib": int(match.group(1))}
 

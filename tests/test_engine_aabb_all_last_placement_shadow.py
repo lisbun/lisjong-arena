@@ -1147,6 +1147,28 @@ class SupervisorTest(unittest.TestCase):
         with self.assertRaisesRegex(ShadowInvariantError, "only plan.json"):
             supervise(output, command=lambda index: ["true"])
 
+    def test_exited_unreaped_child_is_not_a_monitor_failure(self) -> None:
+        import os
+        import subprocess
+        import sys
+        import time
+
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        try:
+            state = ""
+            deadline = time.monotonic() + 30
+            while state != "Z" and time.monotonic() < deadline:
+                stat = Path(f"/proc/{child.pid}/stat").read_text(encoding="ascii")
+                state = stat.rsplit(")", 1)[1].split()[0]
+                time.sleep(0.01)
+            self.assertEqual(state, "Z")
+            usage = shadow_module.read_process_usage(child.pid)
+            self.assertEqual(usage["peak_rss_kib"], 0)
+            self.assertGreaterEqual(usage["cpu_seconds"], 0)
+        finally:
+            _, status = os.waitpid(child.pid, 0)
+            child.returncode = os.waitstatus_to_exitcode(status)
+
     def test_read_process_usage(self) -> None:
         import os
 
