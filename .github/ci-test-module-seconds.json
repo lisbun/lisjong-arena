@@ -7,6 +7,7 @@
     "test_comparison_integration.py": 8,
     "test_draw_correction.py": 359,
     "test_draw_correction_permutation_invariance.py": 29,
+    "test_engine_aabb_all_last_placement_shadow.py": 8,
     "test_engine_aabb_calibration.py": 22,
     "test_engine_aabb_call_value_shadow.py": 39,
     "test_engine_aabb_paijia_tie.py": 20,

@@ -63,9 +63,11 @@ RECORDED_BACKENDS = (PYTHON_BACKEND, RUST_BACKEND)
 EXECUTION_BACKENDS = (RUST_BACKEND,)
 """Backends that new execution accepts (#531)."""
 
-EXPECTED_LISJONG_REVISION = "f4cb807b317517c4bbdbbc5c47837639163cc585"
-"""lisjong#392 merge on ``main`` (draw-correction V1 / p / unit correction of lisjong#391
-included); the project pin and the wheel build source."""
+EXPECTED_LISJONG_REVISION = "3f6378afa9d3fb748f9b83a31d6ce851b7698ee3"
+"""lisjong#387 candidate (all-last placement push/fold on top of RR) included;
+the project pin and the wheel build source. Provisional: the head of lisjong PR #397.
+Re-pin to its merge commit on ``main`` (and update ``EXPECTED_WHEEL_SHA256`` from that
+push's CI wheel) before this Arena change merges."""
 
 EXPECTED_WHEEL_FILENAME = "lisjong_native-0.1.0-cp314-cp314-manylinux_2_28_x86_64.whl"
 EXPECTED_WHEEL_SHA256 = (
