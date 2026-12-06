@@ -577,6 +577,16 @@ class RunShardTest(unittest.TestCase):
             shadow.observe(_decision(), _decision().legal_actions[0])
         return {"seed": seed, "focus_seat": seat, "completed_match_sha256": "m"}
 
+    @staticmethod
+    def _collect(output, shard_count):
+        return collect_records(
+            output,
+            shard_count,
+            seeds=(5, 6, 7),
+            scope=SCOPE_ALL,
+            candidate_identities=("a",),
+        )
+
     def _run(self, output, **overrides):
         options = {
             "seeds": (5, 6, 7),
@@ -598,7 +608,7 @@ class RunShardTest(unittest.TestCase):
                 result = self._run(output, shard=(index, 2))
                 self.assertEqual(result["status"], "DONE")
             self.assertEqual(result["completed_tasks"], 4)
-            records = collect_records(output, 2)
+            records = self._collect(output, 2)
             summary = summarize(
                 records, seeds=(5, 6, 7), candidate_identities=("a",), scope=SCOPE_ALL
             )
@@ -624,7 +634,7 @@ class RunShardTest(unittest.TestCase):
             self.assertEqual(result["completed_tasks"], 4)
             self.assertIn("INVALID", result["reason"])
             with self.assertRaisesRegex(ShadowInvariantError, "stopped"):
-                collect_records(output, 1)
+                self._collect(output, 1)
 
     def test_limits_and_errors_stop(self) -> None:
         def failing(seed, seat, *, shadow):
@@ -652,7 +662,33 @@ class RunShardTest(unittest.TestCase):
             output = Path(directory)
             self._run(output, shard=(0, 2))
             with self.assertRaisesRegex(ShadowInvariantError, "not complete"):
-                collect_records(output, 2)
+                self._collect(output, 2)
+
+    def test_shards_from_another_run_are_rejected(self) -> None:
+        cases = (
+            ({"manifest": {"arena_revision": "other"}}, "differs from shard 0"),
+            ({"seeds": (5, 6, 7, 8)}, "differs from the plan"),
+            ({"scope": SCOPE_ALL_LAST}, "differs from the plan"),
+        )
+        for overrides, message in cases:
+            with self.subTest(message), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory)
+                self._run(output, shard=(0, 2), manifest={"arena_revision": "a"})
+                options = {"shard": (1, 2), "manifest": {"arena_revision": "a"}}
+                options.update(overrides)
+                self._run(output, **options)
+                with self.assertRaisesRegex(ShadowInvariantError, message):
+                    self._collect(output, 2)
+
+    def test_tampered_record_count_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            self._run(output)
+            path = output / "shadow-shard-000-of-001.jsonl"
+            lines = path.read_text().splitlines(keepends=True)
+            path.write_text("".join(lines[:-1]))
+            with self.assertRaisesRegex(ShadowInvariantError, "record counts"):
+                self._collect(output, 1)
 
 
 class SeedLedgerTest(unittest.TestCase):

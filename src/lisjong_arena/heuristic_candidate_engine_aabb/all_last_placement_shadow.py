@@ -705,19 +705,63 @@ def _read_lines(path: Path) -> list[dict]:
         return [json.loads(line) for line in handle if line.strip()]
 
 
-def collect_records(output: Path, shard_count: int) -> list[dict]:
-    """全shardがDONEで、STOPが1つもないときだけ記録を集める。"""
-    records = []
+_SHARD_SPECIFIC_FIELDS = frozenset({"shard", "task_count"})
+
+
+def collect_records(
+    output: Path,
+    shard_count: int,
+    *,
+    seeds: Sequence[int],
+    scope: str,
+    candidate_identities: Sequence[str],
+) -> list[dict]:
+    """全shardがDONEで、STOPが1つもないときだけ記録を集める。
+
+    全shardのmanifestが、shard固有のfieldを除いて一致し（同じrun・revision・
+    環境・上限）、計画したseed範囲・scope・shard数・候補と一致することを要求する。
+    """
+    if type(shard_count) is not int or shard_count < 1:
+        raise ShadowInvariantError("shard_count must be a positive int")
     if any(output.glob("STOP-*.json")):
         raise ShadowInvariantError("a shard stopped; the measurement is not adopted")
+    seeds = tuple(seeds)
+    expected_seeds = {"count": len(seeds), "first": seeds[0], "last": seeds[-1]}
+    if seeds != tuple(range(seeds[0], seeds[-1] + 1)):
+        raise ShadowInvariantError("seeds must be one ascending range")
+    common: dict | None = None
+    records = []
     for index in range(shard_count):
         label = f"shard-{index:03d}-of-{shard_count:03d}"
         if not (output / f"DONE-{label}.json").exists():
             raise ShadowInvariantError(f"{label} is not complete")
+        manifest = json.loads((output / f"manifest-{label}.json").read_text())
+        if manifest.get("shard") != [index, shard_count]:
+            raise ShadowInvariantError(f"{label}: manifest shard mismatch")
+        if (
+            manifest.get("seeds") != expected_seeds
+            or manifest.get("scope") != scope
+            or manifest.get("candidates") != list(candidate_identities)
+            or manifest.get("shadow_version") != SHADOW_VERSION
+        ):
+            raise ShadowInvariantError(f"{label}: manifest differs from the plan")
+        shared = {
+            key: value
+            for key, value in manifest.items()
+            if key not in _SHARD_SPECIFIC_FIELDS
+        }
+        if common is None:
+            common = shared
+        elif shared != common:
+            raise ShadowInvariantError(f"{label}: manifest differs from shard 0")
         objectives = _read_lines(output / f"{OBJECTIVE_PREFIX}-{label}.jsonl")
         shadows = _read_lines(output / f"{SHADOW_PREFIX}-{label}.jsonl")
-        if len(objectives) != len(shadows):
-            raise ShadowInvariantError(f"{label}: objective / shadow counts differ")
+        if len(objectives) != len(shadows) or len(objectives) != manifest.get(
+            "task_count"
+        ):
+            raise ShadowInvariantError(
+                f"{label}: record counts differ from the manifest"
+            )
         for objective, shadow in zip(objectives, shadows):
             if (objective["seed"], objective["focus_seat"]) != (
                 shadow["seed"],
@@ -796,11 +840,18 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(result, sort_keys=True))
             return 0 if result["status"] == "DONE" else STOP_EXIT_CODE
-        records = collect_records(arguments.output, arguments.shards)
+        identities = [item.identity for item in default_candidates()]
+        records = collect_records(
+            arguments.output,
+            arguments.shards,
+            seeds=arguments.seeds,
+            scope=arguments.scope,
+            candidate_identities=identities,
+        )
         document = summarize(
             records,
             seeds=arguments.seeds,
-            candidate_identities=[item.identity for item in default_candidates()],
+            candidate_identities=identities,
             scope=arguments.scope,
         )
         document["timings"] = timing_summary(arguments.output, arguments.shards)

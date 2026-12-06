@@ -45,6 +45,7 @@ shadow    焦点席の判断ごとに:
 - 候補の例外、合法でない行動
 - shadowあり / なしの客観記録の不一致（下記）
 - 集計時の記録の欠落・重複・計画外の(seed, 席)・shadow version / scope / 候補の並びの不一致
+- shard間のmanifestの不一致（Arena revision・環境・上限・seed範囲・scope・候補が、shard固有のfieldを除いて同じでない）、manifestの件数と記録の件数の不一致
 
 Arenaは着順・打点・規則の条件を再計算しない。lisjongのanalysisと実際の行動の整合だけを照合する。
 
