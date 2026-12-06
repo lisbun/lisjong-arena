@@ -27,6 +27,7 @@ from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
 
+from .endpoints import RANK_PROTOCOL_ID
 from .join import BlockContrast, join_paired
 from .kappa import DrawCorrectionKappaError, read_frozen_kappa, sample_covariance
 from .paired_run import read_paired_split
@@ -185,6 +186,7 @@ def analyze_correction(
     bootstrap_resamples: int,
     bootstrap_seed: int,
     extreme_count: int = 5,
+    protocol_id: str = RANK_PROTOCOL_ID,
 ) -> dict:
     """plan・凍結κ・評価のpaired artifactを読み戻して照合し、評価blockの補正を分析する。"""
     if type(frozen_sha256) is not str or not re.fullmatch(
@@ -193,7 +195,7 @@ def analyze_correction(
         raise DrawCorrectionKappaError(
             "frozen_sha256 must be the recorded 64-hex digest"
         )
-    plan = read_plan(plan_path)
+    plan = read_plan(plan_path, protocol_id=protocol_id)
     frozen = read_frozen_kappa(frozen_path, plan, expected_sha256=frozen_sha256)
     evaluation = join_paired(read_paired_split(evaluation_path, plan))
     if evaluation.role != EVAL:
@@ -207,6 +209,8 @@ def analyze_correction(
         bootstrap_seed=bootstrap_seed,
         extreme_count=extreme_count,
     )
+    if protocol_id != RANK_PROTOCOL_ID:
+        summary["protocol_id"] = protocol_id
     return {
         **summary,
         "evaluation_paired_manifest_sha256": evaluation.paired_manifest_sha256,

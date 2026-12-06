@@ -1,6 +1,6 @@
-"""captureの行と半荘結果のjoin、rank contrast（D）と補正のcontrast（X）。
+"""captureの行と半荘結果のjoin、主対比（D）と補正のcontrast（X）。
 
-初回の対象はlearning engine AABB（``arena-learning-candidate-engine-aabb-v1``）の順位差だけ。
+Learningは順位差、RR対Championではengine final_pointsの差を扱う。
 
 ```text
 半荘の結果   第1層の半荘row（局recordの`validate_hanchan_row`で検査、AABB layoutの鍵・seat）
@@ -21,7 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 
-from lisjong.draw_correction import unit_draw_corrections, v1_definition
+from lisjong.draw_correction import unit_draw_corrections
 
 from lisjong_arena.heuristic_candidate_engine_aabb.kyoku_record import (
     AABB_LAYOUT,
@@ -31,14 +31,19 @@ from lisjong_arena.heuristic_candidate_engine_aabb.kyoku_record import (
     KyokuRecordError,
     validate_hanchan_row,
 )
+from lisjong_arena.heuristic_candidate_engine_aabb.protocol import (
+    INTERNAL_UNITS_PER_POINT,
+    EngineAabbProtocolError,
+)
+from lisjong_arena.heuristic_candidate_engine_aabb.statistics import block_totals
 from lisjong_arena.learning_candidate_engine_aabb.protocol import (
     PROTOCOL_ID,
     SEAT_RESULTS_PER_ROLE_PER_BLOCK,
-    LearningEngineAabbError,
 )
 from lisjong_arena.learning_candidate_engine_aabb.statistics import block_rank_totals
 from lisjong_arena.lisjong_engine.live_draw_store import LiveDrawArtifact
 
+from .endpoints import RR_POINTS_PROTOCOL_ID, value_definition
 from .paired_run import PairedSplit
 from .projection import project_record
 
@@ -52,13 +57,13 @@ class DrawCorrectionJoinError(ValueError):
 
 @dataclass(frozen=True)
 class BlockContrast:
-    """1 seed blockのrank contrastと補正contrast（κ = 1）。"""
+    """1 blockのD・X。rank_sumは順位経路だけで記録する。"""
 
     seed: int
     d: Fraction
     x: Fraction
-    rank_sum_a: int
-    rank_sum_b: int
+    rank_sum_a: int | None
+    rank_sum_b: int | None
     draw_count: int
     drawer_corrections: tuple[Fraction, ...]
     """block内の全通常ツモのdrawer席の単位補正（観測順）。異常値の記述用。"""
@@ -101,7 +106,7 @@ def _require_complete_blocks(plan: Sequence[tuple[int, int]]) -> list[int]:
 
 
 def _seat_corrections(
-    records, kyokus, context: str
+    records, kyokus, context: str, *, points: bool
 ) -> tuple[list[Fraction], list[Fraction]]:
     """1半荘の行から、席ごとの Σ_t c_t と drawerの補正列を作る。局の親・場風を照合する。"""
     totals = [Fraction(0)] * SEAT_COUNT
@@ -121,6 +126,13 @@ def _seat_corrections(
         corrections = unit_draw_corrections(
             projected.probability, projected.value, projected.realized_category
         )
+        if points:
+            # 向聴が小さいほど大きなpointsを期待する。drawer診断にも同じ符号を適用。
+            corrections = tuple(-value for value in corrections)
+            if sum(corrections) != 0:
+                raise DrawCorrectionJoinError(
+                    f"{context}: seat corrections must sum to zero"
+                )
         for seat in range(SEAT_COUNT):
             totals[seat] += corrections[seat]
         drawer_corrections.append(corrections[projected.value.drawer_seat])
@@ -133,25 +145,30 @@ def join_paired(split: PairedSplit) -> JoinedBlocks:
         raise DrawCorrectionJoinError(
             "join requires a PairedSplit read against its plan"
         )
-    blocks = _join_blocks(split.capture, split.rows)
+    definition = value_definition(split.protocol_id)
+    blocks = _join_blocks(split.capture, split.rows, protocol_id=split.protocol_id)
     if tuple(block.seed for block in blocks) != split.seeds:
         raise DrawCorrectionJoinError("joined seed blocks differ from the plan split")
     return JoinedBlocks(
         plan_sha256=split.plan_sha256,
         role=split.role,
         paired_manifest_sha256=split.manifest_sha256,
-        protocol_id=PROTOCOL_ID,
-        value_definition=v1_definition(),
+        protocol_id=split.protocol_id,
+        value_definition=definition,
         blocks=blocks,
     )
 
 
 def _join_blocks(
-    artifact: LiveDrawArtifact, hanchans: Sequence[dict]
+    artifact: LiveDrawArtifact,
+    hanchans: Sequence[dict],
+    *,
+    protocol_id: str = PROTOCOL_ID,
 ) -> tuple[BlockContrast, ...]:
     """captureのartifactを、同じ実行の第1層の半荘row列へ結び、seed blockごとのD・Xを返す。"""
     if not isinstance(artifact, LiveDrawArtifact):
         raise DrawCorrectionJoinError("artifact must be a LiveDrawArtifact")
+    points = protocol_id == RR_POINTS_PROTOCOL_ID
     manifest = artifact.manifest
     plan = [tuple(item) for item in manifest["plan"]]
     seeds = _require_complete_blocks(plan)
@@ -189,36 +206,42 @@ def _join_blocks(
                 f"{context}: round ordinals differ between capture and result"
             )
         seat_totals[key], drawer_by_hanchan[key] = _seat_corrections(
-            by_hanchan[key], kyokus, context
+            by_hanchan[key], kyokus, context, points=points
         )
 
     try:
-        rank_blocks = block_rank_totals(rows)
-    except LearningEngineAabbError as error:
-        raise DrawCorrectionJoinError(f"rank contrast is invalid: {error}") from error
+        outcomes = block_totals(rows) if points else block_rank_totals(rows)
+    except EngineAabbProtocolError as error:
+        raise DrawCorrectionJoinError(f"block contrast is invalid: {error}") from error
 
     blocks = []
-    for seed, rank_block in zip(seeds, rank_blocks, strict=True):
-        if rank_block["seed"] != seed:
-            raise DrawCorrectionJoinError("rank blocks are out of plan order")
+    for index, (seed, outcome) in enumerate(zip(seeds, outcomes, strict=True)):
+        if outcome["seed"] != seed:
+            raise DrawCorrectionJoinError("outcome blocks are out of plan order")
         role_totals = {ROLE_CANDIDATE: Fraction(0), ROLE_INCUMBENT: Fraction(0)}
         drawer_corrections = []
         for placement in range(PLACEMENTS):
-            row = rows[seeds.index(seed) * PLACEMENTS + placement]
+            row = rows[index * PLACEMENTS + placement]
             totals = seat_totals[(seed, placement)]
             for seat, assignment in enumerate(row["seats"]):
                 role_totals[assignment["role"]] += totals[seat]
             drawer_corrections.extend(drawer_by_hanchan[(seed, placement)])
+        if points:
+            d = Fraction(
+                outcome["difference_internal"],
+                SEAT_RESULTS_PER_ROLE_PER_BLOCK * INTERNAL_UNITS_PER_POINT,
+            )
+            unit_difference = role_totals[ROLE_CANDIDATE] - role_totals[ROLE_INCUMBENT]
+        else:
+            d = Fraction(outcome["difference_ranks"], SEAT_RESULTS_PER_ROLE_PER_BLOCK)
+            unit_difference = role_totals[ROLE_INCUMBENT] - role_totals[ROLE_CANDIDATE]
         blocks.append(
             BlockContrast(
                 seed=seed,
-                d=Fraction(
-                    rank_block["difference_ranks"], SEAT_RESULTS_PER_ROLE_PER_BLOCK
-                ),
-                x=(role_totals[ROLE_INCUMBENT] - role_totals[ROLE_CANDIDATE])
-                / SEAT_RESULTS_PER_ROLE_PER_BLOCK,
-                rank_sum_a=rank_block["rank_sum_a"],
-                rank_sum_b=rank_block["rank_sum_b"],
+                d=d,
+                x=unit_difference / SEAT_RESULTS_PER_ROLE_PER_BLOCK,
+                rank_sum_a=outcome.get("rank_sum_a"),
+                rank_sum_b=outcome.get("rank_sum_b"),
                 draw_count=len(drawer_corrections),
                 drawer_corrections=tuple(drawer_corrections),
             )
