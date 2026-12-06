@@ -125,13 +125,13 @@ class ComparisonIntegrationTest(unittest.TestCase):
         # Arena #556でlisjong #366（P1学習）のrevisionへ、
         # Arena #591でlisjong #377（リーチ下1向聴の押し引き候補）を含むrevisionへ、
         # Arena #598でlisjong #391（通常ツモ補正のV1・p・単位補正）を含むrevisionへ、
-        # lisjong #387（オーラスの着順変化による押し引き候補）を含むrevisionへ更新した。
+        # Arena #621でlisjong #387（オーラスの着順変化による押し引き候補）を含むrevisionへ更新した。
         # Issue #196のdiagnosticsが固定する
         # `OPEN_HAND_DIAGNOSTIC_LISJONG_REVISION`はcurrent pinではなく完了済み
         # runのlocked evidence boundaryであり、ここでは追随しない。
         self.assertEqual(
             artifact.provenance.lisjong_revision,
-            "3f6378afa9d3fb748f9b83a31d6ce851b7698ee3",
+            "c0bf758d30696296839d67bad9ad4b95b4385651",
         )
 
 
