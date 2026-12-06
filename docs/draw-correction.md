@@ -9,6 +9,8 @@ capture [#596](engine-live-draw-capture.md)、parent [lisbun/lisjong-project#134
 > 正式protocolの主指標・結果・判定、既存の正式経路は変えない（opt-inも追加しない）。
 > 対象はLearning engine AABBの順位差と、[#620](https://github.com/lisbun/lisjong-arena/issues/620) のRR対Championのpoints差。
 
+費用校正の承認状態・固定条件・ローカルコマンドは[RR points費用校正の実行票（#623）](points-cost-calibration-623.md)を参照。
+
 ## 1. 構成と責任分界
 
 ```text
