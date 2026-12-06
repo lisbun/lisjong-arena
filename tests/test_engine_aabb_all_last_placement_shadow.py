@@ -1135,6 +1135,19 @@ class SupervisorTest(unittest.TestCase):
         )
         self._assert_stopped(output, result, "stage output_bytes")
 
+    def test_child_exiting_while_unreadable_is_reaped_normally(self) -> None:
+        def exiting(pid):
+            import os
+
+            # 監督のwait4が「実行中」と見た直後に子が終了し、未回収のまま読めなくなる
+            # （CIで観測した競合）を毎回起こす: 終了まで待ってから読めないと答える
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            raise shadow_module.MonitorUnavailableError("no VmHWM while exiting")
+
+        output, result = self._supervise(["ok", "ok"], usage_reader=exiting)
+        self.assertEqual(result["status"], "DONE", result)
+        write_verification(output)
+
     def test_unreadable_monitor_fails_closed(self) -> None:
         def unreadable(pid):
             raise shadow_module.MonitorUnavailableError("no /proc")

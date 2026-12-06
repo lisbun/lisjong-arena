@@ -1026,6 +1026,11 @@ VERIFY_FILE = "VERIFY-PASS.json"
 _CLOCK_TICKS = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
 
+EXIT_RACE_RETRIES = 20
+EXIT_RACE_SECONDS = 0.05
+"""読めない子を回収できるか確かめる回数と間隔（合計約1秒）。"""
+
+
 class MonitorUnavailableError(Exception):
     """子processの資源を読めない（監視不能はfail closed）。"""
 
@@ -1183,7 +1188,20 @@ def supervise(
                 running_pids[index] = running[index]["process"].pid
             for index in list(running):
                 entry = running[index]
-                pid, status, rusage = os.wait4(entry["process"].pid, os.WNOHANG)
+                # 子は終了の途中（memoryを手放した後、回収できるようになる前）に
+                # VmHWMを読めなくなる。読めなければ短く待って回収を試し、回収できれば
+                # 通常の終了として扱う。生きたまま読めない状態が続けば監視不能（STOP）
+                for attempt in range(EXIT_RACE_RETRIES + 1):
+                    pid, status, rusage = os.wait4(entry["process"].pid, os.WNOHANG)
+                    if pid:
+                        break
+                    try:
+                        reading = usage_reader(entry["process"].pid)
+                        break
+                    except MonitorUnavailableError:
+                        if attempt == EXIT_RACE_RETRIES:
+                            raise
+                        time.sleep(EXIT_RACE_SECONDS)
                 if pid:
                     reap(index, status, rusage)
                     if finished[index]["exit_code"] != 0:
@@ -1192,7 +1210,6 @@ def supervise(
                         )
                         break
                     continue
-                reading = usage_reader(entry["process"].pid)
                 entry["cpu_seconds"] = reading["cpu_seconds"]
                 entry["peak_rss_kib"] = max(
                     entry["peak_rss_kib"], reading["peak_rss_kib"]
