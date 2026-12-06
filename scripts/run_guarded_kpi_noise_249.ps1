@@ -21,7 +21,9 @@ param(
     [Parameter(Mandatory)][string]$LogPath,
     [double]$WallLimitSeconds = 3600,
     [long]$MemoryLimitBytes = 4GB,
-    [switch]$TestFailPeakQuery  # test only: make the peak query fail
+    [double]$ExitWaitSeconds = 10,  # bounded wait for the child to exit after a kill
+    [switch]$TestFailPeakQuery,  # test only: make the peak query fail
+    [switch]$TestSkipKill  # test only: make every Kill fail (the child keeps running)
 )
 $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath $LogPath) { throw "log already exists: $LogPath" }
@@ -86,10 +88,17 @@ try {
         Start-Sleep -Milliseconds 200
     }
     if ($problems.Count -gt 0 -and -not $process.HasExited) {
-        try { $process.Kill($true) } catch { $problems.Add("kill failed: $($_.Exception.Message)") }
+        try {
+            if ($TestSkipKill) { throw 'simulated kill failure' }
+            $process.Kill($true)
+        } catch { $problems.Add("kill failed: $($_.Exception.Message)") }
     }
-    $process.WaitForExit()
-    $exitCode = $process.ExitCode
+    # bounded wait: never wait forever for a child that will not stop
+    if ($process.WaitForExit([int]($ExitWaitSeconds * 1000))) {
+        $exitCode = $process.ExitCode
+    } else {
+        $problems.Add("child pid $($process.Id) did not exit within $ExitWaitSeconds s; check for a leftover process manually")
+    }
     $watch.Stop()
     if ($watch.Elapsed.TotalSeconds -gt $WallLimitSeconds -and $problems -notcontains 'wall time limit') {
         $problems.Add('wall time limit (found after exit)')
@@ -105,7 +114,12 @@ try {
     $problems.Add("guard error: $($_.Exception.Message)")
 } finally {
     if ($process -and -not $process.HasExited) {
-        try { $process.Kill($true); $process.WaitForExit() } catch { $problems.Add("child still running: $($_.Exception.Message)") }
+        try {
+            if (-not $TestSkipKill) { $process.Kill($true) }
+            if (-not $process.WaitForExit([int]($ExitWaitSeconds * 1000))) {
+                $problems.Add("child pid $($process.Id) still running after final kill; check manually")
+            }
+        } catch { $problems.Add("child pid $($process.Id) still running: $($_.Exception.Message)") }
     }
     $watch.Stop()
 }
