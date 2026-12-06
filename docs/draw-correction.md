@@ -1,4 +1,4 @@
-# 通常ツモ補正の射影・join・rank contrast・κの推定/凍結と未公開牌置換fixture（#598）
+# 通常ツモ補正の射影・join・順位・pointsの対比とκの推定/凍結（#598・#620）
 
 Issue: [lisbun/lisjong-arena#598](https://github.com/lisbun/lisjong-arena/issues/598)
 （設計 [lisbun/lisjong#390](https://github.com/lisbun/lisjong/issues/390)、
@@ -7,7 +7,9 @@ capture [#596](engine-live-draw-capture.md)、parent [lisbun/lisjong-project#134
 
 > Status: **実装とfixtureだけ**。pilot・TRAINの実行・seed予約・新規対局・AWSは行っていない。
 > 正式protocolの主指標・結果・判定、既存の正式経路は変えない（opt-inも追加しない）。
-> 初回の対象は **learning engine AABB（`arena-learning-candidate-engine-aabb-v1`）の順位差だけ**。
+> 対象はLearning engine AABBの順位差と、[#620](https://github.com/lisbun/lisjong-arena/issues/620) のRR対Championのpoints差。
+
+費用校正の承認状態・固定条件・ローカルコマンドは[RR points費用校正の実行票（#623）](points-cost-calibration-623.md)を参照。
 
 ## 1. 構成と責任分界
 
@@ -28,7 +30,7 @@ analysis.analyze_correction()        plan・凍結κ（事前に記録したdige
 | 責務 | 所有 |
 | --- | --- |
 | 37カテゴリ・p・V1・単位補正（κ = 1）・V1の特徴定義 | lisjong（`lisjong.draw_correction`） |
-| plan、paired producer、`pre_draw`からの射影、join、rank contrast、κの推定・凍結・適用、分析、置換不変性fixture | Arena（本module `lisjong_arena.draw_correction`） |
+| plan、paired producer、`pre_draw`からの射影、join、対比の集約、κの推定・凍結・適用、分析、置換不変性fixture | Arena（本module `lisjong_arena.draw_correction`） |
 
 Arenaは価値と補正の意味を再定義・再計算しない。lisjongのAPIを呼ぶだけである。
 paired producerは対局を実行する。実際のseedでの実行はpilot計画（別承認）で行う。
@@ -39,10 +41,10 @@ planはcanonical JSONのwrite-once fileで、identityはそのbytesのSHA-256。
 
 | field | 内容 |
 | --- | --- |
-| `protocol_id` / `rules_digest` | learning engine AABBの値（protocol invariant、callerは変えられない） |
+| `protocol_id` / `rules_digest` | Learning順位またはRR points専用の診断identity。どちらもengineの既定ルールのdigestに固定 |
 | `participants` | `candidate` / `incumbent`のbinding: `policy_identity`、`kind`（`constructor` / `loader`）、`factory`（`module:qualname`）、`artifacts`（name → SHA-256、loaderのとき）。両roleは異なる値 |
 | `revisions` | `arena` / `engine` / `lisjong`（40桁） |
-| `value_definition` | lisjongの`v1_definition()` |
+| `value_definition` | 順位はlisjongの`v1_definition()`、pointsはその定義・席単位補正の反転・A−Bの重み・pt単位を記録 |
 | `minimum_blocks` | κ推定の下限（2以上） |
 | `splits` | `TRAIN` / `EVAL`のordered seed list（空でない、重複なし、互いに素） |
 
@@ -123,7 +125,7 @@ planがbindするのはcallerが渡すlabelではなく、実際に使うもの�
 | 半荘row（局recordの`validate_hanchan_row`、AABB layoutの鍵・seat）の`(seed, placement)`列が計画と順序まで一致 | fail closed（欠け・計画外・順序違い・別seed） |
 | 半荘ごとに、captureの局数と局recordの`round_ordinal` 1..nが一致 | fail closed |
 | 各行の`pre_draw`の親・場風が、同じ`round_ordinal`の局recordの値と一致 | fail closed |
-| 各半荘のrankが1..4の並べ替え、roleごとに12 seat-result、R_A + R_B = 60 | fail closed（`block_rank_totals`） |
+| 順位で各半荘のrankが1..4の並べ替え、roleごとに12 seat-result、R_A + R_B = 60 | fail closed（`block_rank_totals`） |
 
 部分的なblockは採用しない。同じseedの一部のplacementだけを持つartifactは、それだけで拒否される。
 
@@ -137,6 +139,26 @@ D'(s) = D(s) − κ X(s)
 
 c_tはlisjong #391の単位補正（κ = 1）。V1はdrawerに+g（向聴）、他家に−g/3で、gも順位も小さいほど良いので、
 Xが正（Bに悪いツモ・Aに良いツモ）ならDも正に寄る。したがってκ ≥ 0。D・X・D'はFractionで厳密に持つ。
+
+### RR対Championのpoints差（#620）
+
+Aは#591のRR（push-dora 1、push-wall 24、fold-dora 1）、Bは `placement-aware-speed-call`。
+`draw_correction.endpoints.rr_points_participants()` は両roleのcatalog constructorを指定するbinding辞書を作る。
+実行時には `ParticipantSource` からfactoryを独立に照合する。points producerは#591と同じ
+`locked_rules()` でengine既定ルールの全fieldを照合し、そのルール値を各半荘のcaptureへ渡す。全6配置のraw結果は
+[既存のpoints仕様](heuristic-candidate-engine-aabb-half.md)の `block_totals` で集約する。
+
+| 量 | 定義 |
+| --- | --- |
+| D | (S_A − S_B)/120 pt。Sは各役12席結果のengine内部整数の合計（1 = 0.1 pt） |
+| X | lisjong V1の各席の単位補正を反転し、(A合計 − B合計)/12。drawerは−g、他席は+g/3向き。各ツモで4席の補正和0を確認する |
+| D′ | D − κ_pt X。κ_ptはこのpairの独立TRAINから凍結したpt/Xで、改善ツモが候補に有利に働いた分を差し引く |
+
+`write_plan`、`read_plan`、`freeze_kappa`、`analyze_correction` には明示的に
+`protocol_id=RR_POINTS_PROTOCOL_ID`（`draw_correction.endpoints`からimport）を渡す。
+`write_plan` の `participants` には上のbinding辞書を渡す。producer/reader/verifyはこのplanを使用し、
+paired manifestと凍結κをplan digest・対象・参加者・値の定義で照合する。省略時は従来の順位経路になる。
+pointsの分析結果には診断protocol_idを記録する。
 
 ## 4. κの推定と凍結（`kappa.py`）
 

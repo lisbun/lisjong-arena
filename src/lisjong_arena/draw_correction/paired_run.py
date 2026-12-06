@@ -40,9 +40,9 @@ import json
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
-from lisjong.draw_correction import v1_definition
 from lisjong_engine.seat import Seat
 
 from lisjong_arena._artifact_io import (
@@ -61,6 +61,7 @@ from lisjong_arena.heuristic_candidate_engine_aabb.kyoku_record import (
     placement_roles,
     validate_hanchan_row,
 )
+from lisjong_arena.heuristic_candidate_engine_aabb.protocol import locked_rules
 from lisjong_arena.heuristic_candidate_engine_aabb.record_store import (
     HanchanCapture,
     build_records,
@@ -85,6 +86,11 @@ from lisjong_arena.lisjong_engine.live_draw_store import (
 )
 
 from . import participants as participant_binding
+from .endpoints import (
+    RR_POINTS_PROTOCOL_ID,
+    require_endpoint_participants,
+    value_definition,
+)
 from .participants import ParticipantBindingError
 from .plan import (
     ROLES,
@@ -136,6 +142,7 @@ class PairedSplit:
     manifest_sha256: str
     capture: LiveDrawArtifact
     rows: tuple[dict, ...]
+    protocol_id: str = PROTOCOL_ID
 
 
 @dataclass(frozen=True)
@@ -219,12 +226,12 @@ def _plan_fields(plan: CorrectionPlan, role: str) -> dict:
     return {
         "participants": dict(plan.participants),
         "plan_sha256": plan.sha256,
-        "protocol_id": PROTOCOL_ID,
+        "protocol_id": plan.protocol_id,
         "revisions": dict(plan.revisions),
         "role": role,
         "rules_digest": RULES_DIGEST,
         "seeds": list(plan.seeds(role)),
-        "value_definition": v1_definition(),
+        "value_definition": value_definition(plan.protocol_id),
     }
 
 
@@ -262,16 +269,19 @@ def produce_paired_split(
     for text, name in ((access, "access"), (retention, "retention")):
         if type(text) is not str or not text.strip():
             raise PairedRunError(f"{name} must be a non-empty string")
-    makers = participant_binding.require_participants(
-        {name: plan.participant(name) for name in ("candidate", "incumbent")},
-        participants,
-    )
+    bindings = dict(plan.participants)
+    require_endpoint_participants(plan.protocol_id, bindings)
+    makers = participant_binding.require_participants(bindings, participants)
     measured = participant_binding.measure_environment()
     if measured != dict(plan.revisions):
         differing = sorted(k for k in measured if measured[k] != plan.revision(k))
         raise ParticipantBindingError(
             f"the execution environment differs from the plan ({differing})"
         )
+
+    capture_hanchan = capture_live_draw_hanchan
+    if plan.protocol_id == RR_POINTS_PROTOCOL_ID:
+        capture_hanchan = partial(capture_live_draw_hanchan, rules=locked_rules())
 
     schedule = _schedule(plan.seeds(role))
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -294,7 +304,9 @@ def produce_paired_split(
             results = _ResultsWriter(staging / RESULTS_FILENAME)
             handles.callback(results.close)
             entries = [
-                _run_hanchan(seed, placement, plan, makers, stream, results)
+                _run_hanchan(
+                    seed, placement, plan, makers, stream, results, capture_hanchan
+                )
                 for seed, placement in schedule
             ]
             capture = stream.finish()
@@ -340,6 +352,7 @@ def _run_hanchan(
     makers: Mapping[str, object],
     stream: LiveDrawCaptureStream,
     results: _ResultsWriter,
+    capture_hanchan,
 ) -> dict:
     """1半荘を実行して追記し、manifestの半荘entryだけを返す（重いobjectを手放す）。"""
     roles = placement_roles(placement)
@@ -350,7 +363,7 @@ def _run_hanchan(
     def count(seat):
         calls[seat] += 1
 
-    completed, captured = capture_live_draw_hanchan(
+    completed, captured = capture_hanchan(
         policies, seed=seed, placement=placement, on_selector_call=count
     )
     counts = tuple(calls[seat] for seat in Seat)
@@ -559,6 +572,7 @@ def read_paired_split(source: Path, plan: CorrectionPlan) -> PairedSplit:
         manifest_sha256=manifest_sha256,
         capture=capture,
         rows=tuple(rows),
+        protocol_id=plan.protocol_id,
     )
 
 
