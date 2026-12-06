@@ -66,6 +66,8 @@ from .call_value_shadow_worker import action_sequence_digest
 from .protocol import locked_rules
 
 SHADOW_VERSION = "all-last-placement-shadow-v1"
+MODULE = "lisjong_arena.heuristic_candidate_engine_aabb.all_last_placement_shadow"
+"""``python -m``で起動する完全修飾名（``__name__``は``-m``起動時に``__main__``になる）。"""
 BASELINE_IDENTITY = (
     "placement-aware-speed-call-riichi-response-v1.push-dora-1.push-wall-24.fold-dora-1"
 )
@@ -1504,11 +1506,15 @@ def verify_gate(output: Path) -> dict[str, object]:
 
 
 def _shard_command(output: Path, wheel: str, ledger: Path) -> Callable[[int], list]:
+    """監督が起動する子processのargv（固定の完全修飾module名と絶対path）。"""
+    output, ledger = output.resolve(), ledger.resolve()
+    wheel = str(Path(wheel).resolve())
+
     def command(index: int) -> list[str]:
         return [
             sys.executable,
             "-m",
-            __name__,
+            MODULE,
             "run-shard",
             "--output",
             str(output),
@@ -1652,6 +1658,7 @@ if __name__ == "__main__":
 
 __all__ = [
     "BASELINE_IDENTITY",
+    "MODULE",
     "ELIGIBLE_SEED_SOURCE",
     "INCUMBENT_IDENTITY",
     "OVERALL_LIMITS",

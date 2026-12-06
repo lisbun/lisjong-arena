@@ -1157,6 +1157,133 @@ class SupervisorTest(unittest.TestCase):
             shadow_module.read_process_usage(2**22 + 12345)
 
 
+_ENTRYPOINT = """
+import json, runpy, subprocess, sys
+from pathlib import Path
+
+output, ledger, wheel, decoy, record = sys.argv[1:6]
+plan = json.loads(Path(output, "plan.json").read_text())
+
+import lisjong_arena._execution_safety as safety
+from lisjong_arena import seed_registry
+from lisjong_arena.heuristic_candidate_engine_aabb import riichi_response_hanchan
+
+# 対局せずに本番の`python -m ... supervise`経路を通すため、環境の検査だけを差し替える
+safety.require_clean_arena_head = lambda: plan["arena_revision"]
+safety.require_merged_arena_revision = lambda revision, **_: revision
+seed_registry.load_ledger = lambda path: json.loads(Path(path).read_text())
+riichi_response_hanchan.local_environment_document = lambda path: {
+    "native": {"wheel_sha256": plan["wheel_sha256"]}
+}
+launched = []
+real = subprocess.Popen
+
+
+class Recording(real):
+    def __init__(self, args, *rest, **options):
+        if isinstance(args, list) and "run-shard" in args:
+            launched.append(list(args))
+            args = list(args)
+            # 子は本物の-m entrypointで起動するが、計画のない出力先を読ませて対局前に止める
+            args[args.index("--output") + 1] = decoy
+        super().__init__(args, *rest, **options)
+
+
+subprocess.Popen = Recording
+module = "lisjong_arena.heuristic_candidate_engine_aabb.all_last_placement_shadow"
+sys.argv = [module, "supervise", "--output", output, "--ledger", ledger, "--wheel", wheel]
+code = 0
+try:
+    runpy.run_module(module, run_name="__main__", alter_sys=True)
+except SystemExit as error:
+    code = error.code
+Path(record).write_text(json.dumps({"code": code, "launched": launched}))
+"""
+
+
+@unittest.skipUnless(Path("/proc/self/stat").exists(), "needs Linux /proc")
+class CliEntrypointTest(unittest.TestCase):
+    """本番CLI（``python -m``の``supervise``）が子processを起動できること（対局なし）."""
+
+    def test_module_constant_is_the_real_module_name(self) -> None:
+        self.assertEqual(shadow_module.MODULE, shadow_module.__spec__.name)
+        command = shadow_module._shard_command(Path("out"), "w.whl", Path("l.json"))
+        argv = command(3)
+        self.assertEqual(argv[1:4], ["-m", shadow_module.MODULE, "run-shard"])
+        self.assertTrue(Path(argv[argv.index("--output") + 1]).is_absolute())
+
+    def test_supervise_entrypoint_launches_run_shard_workers(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ledger = root / "seed-ledger.json"
+            ledger.write_text(
+                json.dumps({"allocations": [shadow_module.ELIGIBLE_SEED_SOURCE]})
+            )
+            wheel = root / "lisjong_native.whl"
+            wheel.write_bytes(b"not a wheel")
+            source = {
+                "allocation_identity": _SOURCE["allocation_identity"],
+                "ledger_revision": "c" * 40,
+                "ledger_sha256": shadow_module._file_sha256(ledger),
+            }
+            output = root / "g1"
+            write_plan(output, _plan(seed_source=source))
+            decoy = root / "decoy"
+            decoy.mkdir()
+            script = root / "entrypoint.py"
+            script.write_text(_ENTRYPOINT)
+            record = root / "record.json"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    str(output),
+                    str(ledger),
+                    str(wheel),
+                    str(decoy),
+                    str(record),
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            result = json.loads(record.read_text())
+            self.assertEqual(result["code"], shadow_module.STOP_EXIT_CODE)
+            self.assertEqual(len(result["launched"]), 2)
+            for index, argv in enumerate(result["launched"]):
+                self.assertEqual(
+                    argv,
+                    [
+                        sys.executable,
+                        "-m",
+                        shadow_module.MODULE,
+                        "run-shard",
+                        "--output",
+                        str(output.resolve()),
+                        "--shard",
+                        str(index),
+                        "--wheel",
+                        str(wheel.resolve()),
+                        "--ledger",
+                        str(ledger.resolve()),
+                    ],
+                )
+                log = (output / f"log-shard-{index:03d}-of-002.txt").read_text()
+                # -m entrypointが解決し、run-shardの引数を受け付けて計画の読込まで進んだ
+                self.assertIn("STOP:", log)
+                self.assertIn("plan.json is missing", log)
+                self.assertNotIn("module specification", log)
+            stop = json.loads((output / "SUPERVISOR-STOP.json").read_text())
+            self.assertIn("exited with 2", stop["reason"])
+            self.assertEqual(stop["residual_shards"], [])
+            self.assertEqual(list(decoy.iterdir()), [])
+
+
 class SeedLedgerTest(unittest.TestCase):
     """#387の固定allocation・split・domain・owner・許可範囲だけを受け付ける."""
 

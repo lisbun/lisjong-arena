@@ -121,19 +121,46 @@ verify      別processで読み戻して検査し、PASSならsummary.jsonとVER
 shadowなし / ありのCPU時間・wallと比を出す。
 
 ```bash
-# <ledger>は seed-registry branchの<ledger-revision>から取り出した src/lisjong_arena/seed-ledger.json
-# 出力先はArenaのcheckoutの外に置く（clean HEADを要求するため）
-A=python -m lisjong_arena.heuristic_candidate_engine_aabb.all_last_placement_shadow
-$A plan --stage G1 --seeds 386000..386003 --shards 4 --parallelism 4 --output <root>/g1 \
-  --ledger <ledger> --ledger-revision <ledger-revision> --wheel <wheel> \
-  --max-cpu-seconds 7200 --max-wall-seconds 3600 --max-output-bytes 20000000 \
-  --max-pair-seconds 600 --max-shard-wall-seconds 6000 \
-  --max-shard-output-bytes 20000000 --max-rss-kib 1572864
-$A supervise --output <root>/g1 --ledger <ledger> --wheel <wheel>
-$A verify --output <root>/g1
-# G2は --stage G2 --gate <root>/g1、Mは --stage M --seeds 386000..386199 --shards 16
-#   --gate <root>/g1 --gate <root>/g2 で同じ手順
+# <ledger>: seed-registry branchの<ledger-revision>（40桁）から取り出した src/lisjong_arena/seed-ledger.json
+#   git show <ledger-revision>:src/lisjong_arena/seed-ledger.json > <ledger>
+# <root>: Arenaのcheckoutの外（clean HEADを要求するため）。<wheel>: pinからbuildしたwheel
+shadow() {
+  python -m lisjong_arena.heuristic_candidate_engine_aabb.all_last_placement_shadow "$@"
+}
+common=(--ledger <ledger> --wheel <wheel>)
+caps=(--max-pair-seconds 600 --max-shard-wall-seconds 6000
+      --max-shard-output-bytes 20000000 --max-rss-kib 1572864)
+
+# G1（386000..386003 × 4席 = 16組、4 shard × 4組）
+shadow plan --stage G1 --seeds 386000..386003 --shards 4 --parallelism 4 \
+  --output <root>/g1 --ledger-revision <ledger-revision> "${common[@]}" "${caps[@]}" \
+  --max-cpu-seconds 7200 --max-wall-seconds 3600 --max-output-bytes 20000000
+timeout --signal=TERM --kill-after=120 4500 shadow supervise --output <root>/g1 "${common[@]}"
+shadow verify --output <root>/g1
+
+# G2（同じ16組、scope all-last）
+shadow plan --stage G2 --seeds 386000..386003 --shards 4 --parallelism 4 \
+  --output <root>/g2 --ledger-revision <ledger-revision> "${common[@]}" "${caps[@]}" \
+  --max-cpu-seconds 5400 --max-wall-seconds 3600 --max-output-bytes 20000000 \
+  --gate <root>/g1
+timeout --signal=TERM --kill-after=120 4500 shadow supervise --output <root>/g2 "${common[@]}"
+shadow verify --output <root>/g2
+
+# M（386000..386199 × 4席 = 800組、16 shard × 50組）
+# <M-cpu> = 108000 − G1・G2のVERIFY-PASSのcpu_seconds − 3600（予備）
+# <M-wall> = 32400 − G1・G2のVERIFY-PASSのwall_seconds − 1800（予備）
+# <M-bytes> = 100000000 − G1・G2のoutput_bytes − 5000000（予備）
+shadow plan --stage M --seeds 386000..386199 --shards 16 --parallelism 4 \
+  --output <root>/m --ledger-revision <ledger-revision> "${common[@]}" "${caps[@]}" \
+  --max-cpu-seconds <M-cpu> --max-wall-seconds <M-wall> --max-output-bytes <M-bytes> \
+  --gate <root>/g1 --gate <root>/g2
+timeout --signal=TERM --kill-after=120 <M-wall + 900> shadow supervise --output <root>/m "${common[@]}"
+shadow verify --output <root>/m
 ```
+
+各段階の後に、`pgrep -af "all_last_placement_shadow run-shard"`が何も出さないこと（残存processなし）を
+確かめて実行記録に残す。`timeout`は監督自身のハング・停止猶予の超過に対する外側の停止手段で、
+監督が止まると子processは`PR_SET_PDEATHSIG`で止まる。
 
 `plan`・`supervise`・`run-shard`は開始前に、clean・merge済みのArena HEADが計画のrevisionであること、
 wheelとinstalled nativeのbyte一致・SOURCE_REVISIONとlisjong pinの一致・wheel SHA-256が計画と同じこと、
@@ -215,6 +242,31 @@ G1・G2は小規模なsmoke gateで、母集団全体の非干渉の証明では
 Mのshardは50組で、平均85秒なら約4,250秒。shardのwall上限6,000秒は1組平均120秒までに相当し、
 #591の最大160秒の組が多数続く場合はSTOPする（結果を採用しない）。経過時間は16 shardを4並列で
 4巡して約4.7時間の見込み。段階の間の待ち時間は全体の経過時間に数えない。
+
+### 実行承認前の確認事項（未実施。対局を伴わない確認だけで行う）
+
+- **範囲**: G1・G2は各386000..386003の16組、Mは386000..386199の800組に固定する。CLIが受け付ける
+  他の範囲・shard数・並列数は承認範囲ではない
+- **段階間の環境一致**: 計画（gate）が結ぶのはArena revision・wheel・seedの出所・候補だけで、
+  実行環境の一致は各段階内のmanifest比較に留まる。G1・G2・Mは同じホスト・同じvenvで、
+  Python・lisjong-engine・CPU割当（`nproc`）・thread設定（`OMP_NUM_THREADS` / `MKL_NUM_THREADS` /
+  `RAYON_NUM_THREADS`）を固定する。各段階の開始前に、これらとkernel・`pip freeze`のSHA-256を
+  記録した環境票を作り、G1の環境票と一致しなければ開始しない。Mの集計を採用する前に、
+  G1・G2・Mの`manifest-*.json`の`environment`が一致することも確かめる
+- **予算に含める工程**: 監督が数えるのは段階ごとの子processのCPU時間、`supervise`の経過時間、
+  保存容量（DONEまで）。`plan`・`verify`・監督自身・段階間の読み戻し・停止猶予は数えないため、
+  Mの上限は全体上限から予備（CPU 1時間・経過30分・5 MB）を引いて決める（上のコマンド）。
+  段階の間の待ち時間は全体の経過時間に数えない
+- **上限の意味**: 上限は計画が固定し、監督が数秒ごとのpollで検査してSTOPする。超過の瞬間に
+  止まる厳密なhard capではなく、poll間隔と停止猶予（最大でSIGTERM後10秒 + SIGKILL）だけ超え得る。
+  監視不能・未完了・STOPした段階は採用しない
+- **残存process**: 監督はSTOP時にprocess groupの残存を確かめて記録する。成功時は上記の`pgrep`で確かめる
+- **作業環境の継続時間**: Mは単一の監督の下で約4.7時間（上限は<M-wall>）続く。AI作業環境の
+  コマンド実行には時間制限（background実行で最大2時間）があり、これが残る限り**Mはそのまま開始しない**
+  （NOT-STARTED）。承認前に、対局を伴わない合成process（例: 監督と同じ起動方法で`sleep`する
+  子processを<M-wall>以上監視する）で、単一の監督がMの経過時間を通して継続できることを確認する。
+  G1・G2はそれぞれ1時間の上限で、この制限内に収まる
+- **smoke gateの範囲**: G1・G2は4 seedのsmoke gateで、母集団全体の非干渉の証明ではない。Mの二重runはしない
 
 ### STOP条件（STOPしたら再試行・条件変更・seed追加をせず、結果を採用せずに報告する）
 
