@@ -580,13 +580,24 @@ def _script_sha256() -> str:
 def publish(output: Path, text: str, deadline: float):
     """Write-once publish: a private temp file, then a no-overwrite hard link.
 
-    Only the temp file this call created is ever removed; an existing ``output`` is never
-    touched.  Any failure leaves no ``output`` behind.
+    Only a temp file this call created (the exclusive open succeeded) is ever removed;
+    an existing temp file or ``output`` is never touched.  Failures before the link leave
+    no ``output``.  If the temp file cannot be removed after the link, ``output`` exists
+    and a ``Stop`` is raised: the run then exits non-zero and the output must not be used.
     """
     temporary = output.with_name(f"{output.name}.partial-{os.getpid()}")
     try:
+        handle = temporary.open("x", encoding="utf-8", newline="\n")
+    except FileExistsError as error:
+        raise Stop(
+            f"temporary file already exists, left untouched: {temporary}"
+        ) from error
+    except (OSError, UnicodeError) as error:
+        raise Stop(f"cannot create the temporary file ({error})") from error
+    owned = True  # the exclusive open succeeded: this file is ours
+    try:
         try:
-            with temporary.open("x", encoding="utf-8", newline="\n") as handle:
+            with handle:
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -597,14 +608,16 @@ def publish(output: Path, text: str, deadline: float):
         except (OSError, UnicodeError) as error:
             raise Stop(f"cannot write the output ({error})") from error
     finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as error:
-            raise Stop(
-                f"cannot remove the temporary file {temporary} ({error})"
-            ) from error
+        if owned:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                raise Stop(
+                    f"output published but the temporary file {temporary} could not be "
+                    f"removed ({error}); do not adopt this run"
+                ) from error
 
 
 def run(

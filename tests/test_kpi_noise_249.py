@@ -424,6 +424,92 @@ class PublishTest(unittest.TestCase):
             self.assertIn("Descriptive only", document["protocol"]["interpretation"])
 
 
+class PublishOwnershipTest(unittest.TestCase):
+    def _names(self, directory):
+        return sorted(p.name for p in Path(directory).iterdir())
+
+    def test_existing_partial_file_is_never_removed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out.json"
+            partial = Path(directory) / f"out.json.partial-{tool.os.getpid()}"
+            partial.write_text("someone else", encoding="utf-8")
+            with self.assertRaises(tool.Stop):
+                tool.publish(out, "{}", time.monotonic() + 60)
+            self.assertEqual(partial.read_text(encoding="utf-8"), "someone else")
+            self.assertFalse(out.exists())
+
+    def test_existing_partial_and_existing_output_are_both_kept(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out.json"
+            out.write_text("keep", encoding="utf-8")
+            partial = Path(directory) / f"out.json.partial-{tool.os.getpid()}"
+            partial.write_text("other", encoding="utf-8")
+            with self.assertRaises(tool.Stop):
+                tool.publish(out, "{}", time.monotonic() + 60)
+            self.assertEqual(out.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(partial.read_text(encoding="utf-8"), "other")
+
+    def test_real_write_failure_removes_only_our_temp_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out.json"
+            with self.assertRaises(tool.Stop):
+                # a lone surrogate cannot be encoded as UTF-8: a genuine write failure
+                tool.publish(out, "\ud800", time.monotonic() + 60)
+            self.assertEqual(self._names(directory), [])
+
+    def test_close_failure_removes_only_our_temp_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out.json"
+            original = Path.open
+
+            class FailingClose:
+                def __init__(self, handle):
+                    self._handle = handle
+
+                def __enter__(self):
+                    return self._handle
+
+                def __exit__(self, *_):
+                    self._handle.close()
+                    raise OSError("close failed")
+
+                def __getattr__(self, name):
+                    return getattr(self._handle, name)
+
+            def opened(path, *args, **kwargs):
+                handle = original(path, *args, **kwargs)
+                return FailingClose(handle) if ".partial-" in path.name else handle
+
+            Path.open = opened
+            try:
+                with self.assertRaises(tool.Stop):
+                    tool.publish(out, "{}", time.monotonic() + 60)
+            finally:
+                Path.open = original
+            self.assertEqual(self._names(directory), [])
+
+    def test_cleanup_failure_after_publish_is_a_stop_and_output_is_not_adoptable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out.json"
+            original = Path.unlink
+
+            def failing(path, *args, **kwargs):
+                if ".partial-" in path.name:
+                    raise OSError("cannot unlink")
+                return original(path, *args, **kwargs)
+
+            Path.unlink = failing
+            try:
+                with self.assertRaises(tool.Stop) as caught:
+                    tool.publish(out, "{}", time.monotonic() + 60)
+            finally:
+                Path.unlink = original
+            self.assertIn("do not adopt", str(caught.exception))
+            self.assertTrue(
+                out.exists()
+            )  # published; the non-zero exit marks it unusable
+
+
 class CostTableTest(unittest.TestCase):
     def _arms(self, classical, wait, valid=(100, 100)):
         def kpis(required, blocks_valid):
