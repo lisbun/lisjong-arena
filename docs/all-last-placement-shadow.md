@@ -43,9 +43,11 @@ shadow    焦点席の判断ごとに:
 - 規則が発動していない判断で行動がRRと異なる
 - 打牌以外の判断で行動が異なる
 - 候補の例外、合法でない行動
-- shadowあり / なしの客観記録の不一致（下記）
-- 集計時の記録の欠落・重複・計画外の(seed, 席)・shadow version / scope / 候補の並びの不一致
-- shard間のmanifestの不一致（Arena revision・環境・上限・seed範囲・scope・候補が、shard固有のfieldを除いて同じでない）、manifestの件数と記録の件数の不一致
+- shadowあり / なしの客観記録の不一致（下記。G1・G2は読み戻しでも再確認する）
+- 件数の不整合: 候補ごとに 0 ≤ 発動 ≤ ゲート到達 ≤ 評価 ≤ 範囲内 ≤ 焦点席の判断、
+  発動 = 発動したが行動が同じ + 分岐（0か1）。scope `all`では範囲内 = 全判断
+- 集計時の記録の欠落・重複・順序違い・計画外の(seed, 席)、別の計画（同じ設定の別runを含む）の記録、
+  完了markerと記録fileの不一致、計画外のfile（STOP・別のshard数や番号・監督のSTOP等）
 
 Arenaは着順・打点・規則の条件を再計算しない。lisjongのanalysisと実際の行動の整合だけを照合する。
 
@@ -66,29 +68,86 @@ Arenaは着順・打点・規則の条件を再計算しない。lisjongのanaly
 複数回の差・候補の個別shadowと同時shadowの一致・評価順の影響なし・欠落/重複/不正行動の拒否を
 固定している。engineを使うtestは`MinimalPolicy`と合成候補だけで行う。
 
-### 保存物（`<output>/`、shardごとにwrite-once）
+### 計画・監督・独立readback
+
+段階（G1 / G2 / M、下記）ごとに、空のdirectoryへ計画を書いてから実行する。
+
+```text
+plan        計画（plan.json）を書く。そのSHA-256がrun identity（同じ設定でもrun_idが違う）
+supervise   全shardを子processで最大parallelism個ずつ実行し、外から上限を強制する
+run-shard   1 shard（superviseが起動する。単独では使わない）
+verify      別processで読み戻して検査し、PASSならsummary.jsonとVERIFY-PASS.jsonを書く
+```
+
+- **計画**（`plan.json`）: 段階、seed範囲、shard数、並列数、段階の上限、seedの出所（下記）、
+  Arena revision（clean・mainにmerge済み）、wheelのSHA-256、候補identity、shadow / 探索空間のversion、
+  gate（前の段階のVERIFY-PASS.jsonのSHA-256）とその使用量。scopeとshadowなしとの比較は段階で決まり、
+  callerは選べない（G1: `all`・比較あり、G2: `all-last`・比較あり、M: `all-last`・比較なし）
+- **gateの結合**: G2の計画はG1の、MはG1・G2の`VERIFY-PASS.json`を要求する。計画を作るときに
+  gateのdirectoryを読み戻して検査し直し、保存済みのsummary・PASSと一致すること、同じArena revision・
+  wheel・seedの出所・候補であること、G2がそのG1の上でPASSしていることを確かめる
+- **累積上限**: 各段階の上限（CPU時間・経過時間・保存容量）は、全体の上限（CPU 30時間・経過9時間・
+  100 MB）からgateの実使用量を引いた残りを超えられない。並列数 × processごとのRSS上限は6 GiB以下、並列数は4以下
+- **shard**: 全(seed, 席)を通し番号でshardへ配る（Mは16 shard × 50組、G1・G2は4 shard × 4組）
+- **監督**（`supervise`）: 子processをprocess groupごとに起動し、監督processが消えたら子も止まる
+  （Linuxの`PR_SET_PDEATHSIG`）。`/proc`から子のCPU時間とpeak RSS（VmHWM）を読み、終了した子は
+  rusageで数える。次のどれかで全shardを止め（SIGTERM、猶予後SIGKILL）、残存processがないことを
+  確かめて`SUPERVISOR-STOP.json`を残す。自動再試行はしない
+  - 段階の累積CPU時間・経過時間・保存容量の超過、子のpeak RSSの超過
+  - 1組の上限（G1・G2は2半荘分）+ 猶予300秒を超えて、子のtiming行が増えない（ハング）
+  - 子のSTOP・異常終了・DONEのない終了
+  - `/proc`を読めない（監視不能はfail closed）
+- 子process（`run-shard`）も、1組・shardの経過時間・RSS・保存容量の上限を内側で検査する（二重の上限）
+- **独立readback**（`verify`）: 計画のSHA-256、監督の完了記録（全shardが終了コード0、段階の上限内）、
+  各shardのmanifest・DONE（各記録fileのSHA-256とbyte数）・各行の計画SHA-256、計画から導いた
+  (seed, 席)の順序と件数（objective・shadow・timingの3列）、件数の整合、G1・G2のshadowあり / なしの
+  一致を突き合わせる。どれかが合わなければSTOPで、summaryを作らない
+
+### 保存物（`<output>/`、段階ごとに別directory、write-once）
 
 | file | 内容 |
 | --- | --- |
-| `manifest-shard-III-of-NNN.json` | seed範囲・shard・scope・上限・候補identity・Arena revision・環境（wheel SHA-256、native SOURCE_REVISION、lisjong / engine / Arenaのprovenance、CPU数、platform、thread設定） |
-| `objective-….jsonl` | 客観記録（上の表）。final pointsは含めない |
+| `plan.json` | 上の計画（正規化JSON） |
+| `manifest-shard-III-of-NNN.json` | 計画SHA-256・run_id・shard・件数・Arena revision・環境（wheel SHA-256、native SOURCE_REVISION、lisjong / engine / Arenaのprovenance、CPU数、platform、thread設定） |
+| `objective-….jsonl` | 客観記録（上の表）と、G1・G2ではshadowなしrunの客観記録。final pointsは含めない |
 | `shadow-….jsonl` | Policy側の観測（候補ごとの段階別件数と最初の分岐） |
-| `timings-….jsonl` | 半荘ごとのwall・CPU時間・peak RSS（shadowなしrunのwallも） |
-| `DONE-….json` / `STOP-….json` | 完了marker / 停止理由 |
-| `summary.json` | 全shardがDONEのときだけ作る候補別集計と時間・容量の集計 |
+| `timings-….jsonl` | 組ごとのshadowなし / ありそれぞれのwall・CPU時間、組のwall、peak RSS |
+| `DONE-….json` / `STOP-….json` | 完了marker（各記録fileのSHA-256とbyte数）/ 停止理由 |
+| `log-….txt` | 子processの標準出力・標準エラー |
+| `SUPERVISOR-DONE.json` / `SUPERVISOR-STOP.json` | 監督の記録（shardごとの終了コード・CPU時間・peak RSS、段階の使用量、停止理由、残存process） |
+| `summary.json` / `VERIFY-PASS.json` | 独立readbackがPASSしたときだけ作る候補別集計・時間集計と、次の段階へ結び付ける要約 |
+
+時間集計は組の数（`pair_count`）と半荘の数（shadowなし・ありそれぞれ）を分け、G1・G2では
+shadowなし / ありのCPU時間・wallと比を出す。
 
 ```bash
-python -m lisjong_arena.heuristic_candidate_engine_aabb.all_last_placement_shadow run \
-  --seeds 386000..386199 --shard 0/16 --output <root>/measure --scope all-last \
-  --ledger <live seed-ledger.json> --wheel <lisjong_native wheel> \
-  --max-wall-seconds 6000 --max-hanchan-seconds 600 \
-  --max-rss-kib 1572864 --max-output-bytes 20000000
-python -m lisjong_arena.heuristic_candidate_engine_aabb.all_last_placement_shadow summarize \
-  --seeds 386000..386199 --shards 16 --output <root>/measure
+# <ledger>は seed-registry branchの<ledger-revision>から取り出した src/lisjong_arena/seed-ledger.json
+# 出力先はArenaのcheckoutの外に置く（clean HEADを要求するため）
+A=python -m lisjong_arena.heuristic_candidate_engine_aabb.all_last_placement_shadow
+$A plan --stage G1 --seeds 386000..386003 --shards 4 --parallelism 4 --output <root>/g1 \
+  --ledger <ledger> --ledger-revision <ledger-revision> --wheel <wheel> \
+  --max-cpu-seconds 7200 --max-wall-seconds 3600 --max-output-bytes 20000000 \
+  --max-pair-seconds 600 --max-shard-wall-seconds 6000 \
+  --max-shard-output-bytes 20000000 --max-rss-kib 1572864
+$A supervise --output <root>/g1 --ledger <ledger> --wheel <wheel>
+$A verify --output <root>/g1
+# G2は --stage G2 --gate <root>/g1、Mは --stage M --seeds 386000..386199 --shards 16
+#   --gate <root>/g1 --gate <root>/g2 で同じ手順
 ```
 
-`run`は開始前に、clean Arena HEAD、wheelとinstalled nativeのbyte一致・SOURCE_REVISIONとlisjong
-pinの一致、全seedがlive ledgerのengine半荘domainでCOMMITTED（使用済み）であることを要求する。
+`plan`・`supervise`・`run-shard`は開始前に、clean・merge済みのArena HEADが計画のrevisionであること、
+wheelとinstalled nativeのbyte一致・SOURCE_REVISIONとlisjong pinの一致・wheel SHA-256が計画と同じこと、
+seedが下記の固定した出所に入ることを要求する。
+
+### seedの出所（固定）
+
+#387で使えるのは、live ledgerのlisjong #384のallocation
+`a299249d70bd7fd097961a664925bb8dc6adcdfea8162f2ea5fe85e8856e2fea`（domain
+`lisjong-engine-project-standard-v1-hanchan-v1`、DEVELOPMENT-SELECT、COMMITTED、owner
+`lisbun/lisjong#384`、`386000..388399`）のうち **386000..386199** だけ（`ELIGIBLE_SEED_SOURCE`・
+`PERMITTED_SEED_RANGE`）。そのallocationがledgerにちょうど1件、固定した内容で存在し、同じdomainの
+他のallocation（COMMITTEDのformal test・OFFLINE-EVAL、RESERVED、RETIREDを含む）がseedと重ならない
+ことを要求する。ledgerのSHA-256と`seed-registry` branchのrevisionを計画に記録する。
 
 ## 2. 発動頻度測定の実行計画（案、未承認）
 
@@ -99,8 +158,8 @@ lisjong #387の測定計画の正本は同Issueのコメントで、ここには
 
 | 項目 | 値 |
 | --- | --- |
-| lisjong | lisjong PR #397 のmain merge commit（Arenaのpinを更新した後の値） |
-| Arena | 本機能のArena PRのmain merge commit（clean HEADを要求） |
+| lisjong | `c0bf758d30696296839d67bad9ad4b95b4385651`（lisjong PR #397のmain merge commit、Arenaのpin） |
+| Arena | 本機能のArena PRのmain merge commit（clean HEAD・mainにmerge済みを要求） |
 | lisjong-engine | Arenaのpin `91af75e3aa11520c3b0543719dc74bb4c517ee06` |
 | native wheel | 上のlisjong revisionからAI作業環境でbuildしたwheel（SHA-256をmanifestへ記録、#591と同じ方式） |
 | ルール | `RuleSet.default()`（`locked_rules()`） |
@@ -116,11 +175,13 @@ lisjong #387の測定計画の正本は同Issueのコメントで、ここには
 
 | 段階 | 対象 | scope | shadowなしとの比較 | 件数 |
 | --- | --- | --- | --- | --- |
-| G1 不変性gate（全判断） | 386000..386003 × 4席 | all | あり | 16組（32半荘） |
-| G2 不変性gate（測定条件） | 386000..386003 × 4席 | all-last | あり | 16組（32半荘） |
-| M 測定 | 386000..386199 × 4席 | all-last | なし | 800半荘 |
+| G1 不変性gate（全判断） | 386000..386003 × 4席 | all | あり | 16組（32半荘）、4 shard × 4組 |
+| G2 不変性gate（測定条件） | 386000..386003 × 4席 | all-last | あり | 16組（32半荘）、4 shard × 4組 |
+| M 測定 | 386000..386199 × 4席 | all-last | なし | 800組（800半荘）、16 shard × 50組 |
 
-G1・G2がどちらもDONEで、不一致がないときだけMへ進む。Mの集計はすべてのshardがDONEになってから1回だけ行う。
+G1 → G2 → Mの順に実行する。G2の計画はG1の、MはG1・G2の独立readback PASSに結び付き、
+読み戻しが合わなければ計画を作れない（上記）。Mの集計はすべてのshardがDONEになってから1回だけ行う。
+G1・G2は小規模なsmoke gateで、母集団全体の非干渉の証明ではない。
 
 ### 候補別の測定項目（記述のみ、判定なし）
 
@@ -128,7 +189,7 @@ G1・G2がどちらもDONEで、不一致がないときだけMへ進む。Mの�
 - ゲート到達・規則発動・実際の行動変更（分岐）の、(seed, 席)数と判断数。発動したが行動が同じ判断数
 - 分岐seed数（分岐を1つ以上含むseedの数）
 - 分岐の内訳: 規則（push / fold）、局（南4局 / 西場以降）、親/子、分岐時の着順、変更の種類
-- 時間・資源: 半荘あたりのwall・CPU時間（平均・最大）、shadowなしrunとの比（G1・G2）、peak RSS、保存容量
+- 時間・資源: 組・半荘あたりのwall・CPU時間（平均・最大）、G1・G2はshadowなし / ありそれぞれと比、peak RSS、保存容量
 
 ### 見積りと上限
 
@@ -141,24 +202,32 @@ G1・G2がどちらもDONEで、不一致がないときだけMへ進む。Mの�
 | G2 | shadowなし約75秒 + オーラスだけshadow約85秒 | 約0.7時間 | 約12分 |
 | M | 約85秒 | 約19時間 | 約5時間 |
 
-| 上限（超えたらSTOP） | 値 |
-| --- | --- |
-| 1半荘（組）のwall | 600秒 |
-| shardのwall | 6,000秒（Mは16 shard × 50組、G1・G2は4 shard × 4組） |
-| 全体のCPU時間 | 30時間 |
-| 全体の経過時間 | 9時間 |
-| processごとのpeak RSS | 1.5 GiB（4並列で6 GiB以下） |
-| 保存容量 | shardごと20 MB、全体100 MB（見込みは全体で約2 MB） |
+| 上限（超えたらSTOP） | 値 | 強制する場所 |
+| --- | --- | --- |
+| 1組のwall | 600秒（G1・G2は進捗の監視で2半荘分の1,200秒 + 猶予300秒） | 子process（組の終了時）・監督（進捗がないとき） |
+| shardのwall | 6,000秒 | 子process |
+| 段階のCPU時間 | G1 7,200秒、G2 5,400秒、M = 全体の残り（最大でも30時間 − G1・G2の実使用量） | 監督 |
+| 段階の経過時間 | G1 3,600秒、G2 3,600秒、M = 全体の残り（最大でも9時間 − G1・G2の実使用量） | 監督 |
+| 全体のCPU時間 / 経過時間 / 保存容量 | 30時間 / 9時間 / 100 MB（段階の上限の和として計画が強制） | 計画 |
+| processごとのpeak RSS | 1.5 GiB（4並列で6 GiB以下） | 子process・監督 |
+| 保存容量 | shardごと20 MB、段階ごと20 MB（M = 全体の残り） | 子process・監督 |
+
+Mのshardは50組で、平均85秒なら約4,250秒。shardのwall上限6,000秒は1組平均120秒までに相当し、
+#591の最大160秒の組が多数続く場合はSTOPする（結果を採用しない）。経過時間は16 shardを4並列で
+4巡して約4.7時間の見込み。段階の間の待ち時間は全体の経過時間に数えない。
 
 ### STOP条件（STOPしたら再試行・条件変更・seed追加をせず、結果を採用せずに報告する）
 
 - G1 / G2での客観記録の不一致
 - `ShadowInvariantError`（発動なしの行動差、打牌以外の差、候補の例外・不正行動）
 - engine・Policyの例外
-- 上限の超過
-- 開始時の検査の失敗（Arena HEADがcleanでない、wheel / revisionの不一致、COMMITTEDでないseed）
-- 集計時の欠落・重複・不整合、STOPしたshardの存在、DONEのないshard
-  （AI作業環境のtask時間切れでshardが途中で終わった場合を含む）
+- 上限の超過、ハング（進捗のない子process）、監視不能（`/proc`を読めない）
+- 開始時の検査の失敗（Arena HEADがclean・merge済みでない、wheel / revisionの不一致、固定した出所に入らないseed）
+- 前の段階の読み戻しの不一致、全体の残り予算に段階の上限が収まらない（計画を作れない＝開始しない）
+- 集計時の欠落・重複・順序違い・別runの記録・DONEとの不一致・計画外のfile、STOPしたshard、
+  監督のSTOP、DONEのないshard（AI作業環境のtask時間切れで監督ごと止まった場合を含む。
+  子processは監督が消えると止まる）
+- 監督の停止後に残存processがある（`residual_shards`が空でない）
 
 ### 報告
 

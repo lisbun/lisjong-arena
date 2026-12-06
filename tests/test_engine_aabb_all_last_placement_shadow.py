@@ -36,17 +36,28 @@ from lisjong_arena.heuristic_candidate_engine_aabb.all_last_placement_shadow imp
     SCOPE_ALL,
     SCOPE_ALL_LAST,
     SHADOW_VERSION,
+    STAGE_G1,
+    STAGE_G2,
+    STAGE_M,
     AllLastPlacementShadow,
     ShadowCandidate,
     ShadowedPolicy,
     ShadowInvariantError,
     collect_records,
+    create_plan,
     default_candidates,
     play_focus_hanchan,
-    require_committed_seeds,
+    read_plan,
+    require_eligible_seeds,
     require_invariant,
     run_shard,
+    shard_tasks,
     summarize,
+    supervise,
+    verify_gate,
+    verify_run,
+    write_plan,
+    write_verification,
 )
 
 _CATEGORIES = {
@@ -447,12 +458,13 @@ class RealCandidateTest(unittest.TestCase):
 
 
 def _record(seed, seat, identities, divergences=()):
+    scoped = 0 if seat == 2 and not divergences else 5
     return {
         "objective": {"seed": seed, "focus_seat": seat},
         "shadow": {
             "candidates": [
                 {
-                    "evaluated_decisions": 3,
+                    "evaluated_decisions": 3 if scoped else 0,
                     "fired_decisions": 1 if identity in divergences else 0,
                     "fired_same_action_decisions": 0,
                     "first_divergence": (
@@ -472,7 +484,7 @@ def _record(seed, seat, identities, divergences=()):
             ],
             "focus_decisions": 50,
             "scope": SCOPE_ALL_LAST,
-            "scoped_decisions": 5 if seat != 2 else 0,
+            "scoped_decisions": scoped,
             "shadow_version": SHADOW_VERSION,
         },
     }
@@ -496,7 +508,7 @@ class SummaryTest(unittest.TestCase):
         )
         self.assertEqual(summary["target_count"], 12)
         self.assertEqual(summary["seed_count"], 3)
-        self.assertEqual(summary["all_last_reached_targets"], 9)
+        self.assertEqual(summary["all_last_reached_targets"], 10)
         a, b = summary["candidates"]
         self.assertEqual((a["divergent_targets"], a["divergent_seed_count"]), (3, 2))
         self.assertEqual((b["divergent_targets"], b["divergent_seed_count"]), (1, 1))
@@ -563,160 +575,680 @@ class InvarianceTest(unittest.TestCase):
         self.assertGreater(shadowed["round_count"], 0)
 
 
-class RunShardTest(unittest.TestCase):
-    LIMITS = {
-        "max_wall_seconds": 1e9,
-        "max_rss_kib": 1 << 40,
-        "max_output_bytes": 1 << 40,
-        "max_hanchan_seconds": 1e9,
+class CountInvariantTest(unittest.TestCase):
+    IDS = ("a",)
+
+    def _records(self):
+        return [_record(10, seat, self.IDS, divergences=("a",)) for seat in range(4)]
+
+    def test_inconsistent_counts_are_rejected(self) -> None:
+        def entry(record):
+            return record["shadow"]["candidates"][0]
+
+        mutations = {
+            "fired above gate": lambda r: entry(r).update(fired_decisions=2),
+            "gate above evaluated": lambda r: entry(r).update(gate_reached_decisions=4),
+            "evaluated above scoped": lambda r: entry(r).update(evaluated_decisions=6),
+            "scoped above focus": lambda r: r["shadow"].update(focus_decisions=4),
+            "fired without split": lambda r: entry(r).update(
+                fired_same_action_decisions=1
+            ),
+            "divergence without fired": lambda r: entry(r).update(
+                fired_decisions=0, gate_reached_decisions=0
+            ),
+            "negative": lambda r: entry(r).update(evaluated_decisions=-1),
+            "not int": lambda r: entry(r).update(evaluated_decisions=1.0),
+        }
+        summarize(self._records(), seeds=(10,), candidate_identities=self.IDS)
+        for name, mutate in mutations.items():
+            records = self._records()
+            mutate(records[1])
+            with self.subTest(name), self.assertRaises(ShadowInvariantError):
+                summarize(records, seeds=(10,), candidate_identities=self.IDS)
+
+    def test_scope_all_requires_every_decision_in_scope(self) -> None:
+        records = self._records()
+        for record in records:
+            record["shadow"]["scope"] = SCOPE_ALL
+        with self.assertRaisesRegex(ShadowInvariantError, "scoped decisions"):
+            summarize(
+                records, seeds=(10,), candidate_identities=self.IDS, scope=SCOPE_ALL
+            )
+
+
+_REVISION = "a" * 40
+_WHEEL = "b" * 64
+_SOURCE = {
+    "allocation_identity": shadow_module.ELIGIBLE_SEED_SOURCE["allocation_identity"],
+    "ledger_revision": "c" * 40,
+    "ledger_sha256": "d" * 64,
+}
+_LIMITS = {
+    "max_cpu_seconds": 3600.0,
+    "max_output_bytes": 1_000_000,
+    "max_pair_seconds": 60.0,
+    "max_rss_kib": 1_048_576,
+    "max_shard_output_bytes": 1_000_000,
+    "max_shard_wall_seconds": 600.0,
+    "max_wall_seconds": 3600.0,
+}
+_IDS = [item.identity for item in default_candidates()]
+
+
+def _plan(stage=STAGE_G1, *, seeds=(386000,), shard_count=2, **overrides):
+    options = {
+        "stage": stage,
+        "seeds": seeds,
+        "shard_count": shard_count,
+        "parallelism": 2,
+        "limits": dict(_LIMITS),
+        "seed_source": dict(_SOURCE),
+        "arena_revision": _REVISION,
+        "wheel_sha256": _WHEEL,
+        "gates": (),
+    }
+    options.update(overrides)
+    return create_plan(**options)
+
+
+def _gate(stage, *, verify_sha256, gates=(), seeds=(386000, 386000), **overrides):
+    document = {
+        "arena_revision": _REVISION,
+        "candidates": list(_IDS),
+        "gates": list(gates),
+        "seed_source": dict(_SOURCE),
+        "seeds": {"count": 1, "first": seeds[0], "last": seeds[1]},
+        "stage": stage,
+        "usage": {"cpu_seconds": 100.0, "output_bytes": 1000, "wall_seconds": 50.0},
+        "verify_sha256": verify_sha256,
+        "wheel_sha256": _WHEEL,
+    }
+    document.update(overrides)
+    return document
+
+
+def _fake_play(seed, seat, *, shadow):
+    return {"completed_match_sha256": f"m{seed}", "focus_seat": seat, "seed": seed}
+
+
+def _binding(plan):
+    return {
+        "arena_revision": plan["arena_revision"],
+        "environment": {"native": {"wheel_sha256": plan["wheel_sha256"]}},
     }
 
-    @staticmethod
-    def _play(seed, seat, *, shadow):
-        if shadow is not None:
-            shadow.observe(_decision(), _decision().legal_actions[0])
-        return {"seed": seed, "focus_seat": seat, "completed_match_sha256": "m"}
 
-    @staticmethod
-    def _collect(output, shard_count):
-        return collect_records(
-            output,
-            shard_count,
-            seeds=(5, 6, 7),
-            scope=SCOPE_ALL,
-            candidate_identities=("a",),
+def _run_all(output, plan, plan_sha256, play=_fake_play):
+    for index in range(plan["shard_count"]):
+        result = run_shard(
+            plan=plan,
+            plan_sha256=plan_sha256,
+            shard_index=index,
+            output=output,
+            play=play,
+            manifest=_binding(plan),
         )
+        if result["status"] != "DONE":
+            return result
+    return result
 
-    def _run(self, output, **overrides):
-        options = {
-            "seeds": (5, 6, 7),
-            "shard": (0, 1),
-            "output": output,
-            "scope": SCOPE_ALL,
-            "compare_unshadowed": True,
-            "candidates": [_candidate("a", differ_at=(0,))],
-            "play": self._play,
-            **self.LIMITS,
+
+def _rebind_done(output, label):
+    """DONEのfile digestを実物へ合わせる（DONEより深い検査を通すためのtest helper）."""
+    from lisjong_arena._artifact_io import canonical_json_text
+
+    path = output / f"DONE-{label}.json"
+    done = json.loads(path.read_text())
+    for name in ("manifest", "objective", "shadow", "timings"):
+        target = output / (
+            f"{name}-{label}.json" if name == "manifest" else f"{name}-{label}.jsonl"
+        )
+        done["files"][name] = {
+            "bytes": target.stat().st_size,
+            "sha256": shadow_module._file_sha256(target),
         }
-        options.update(overrides)
-        return run_shard(**options)
+    path.write_text(canonical_json_text(done))
 
-    def test_shards_collect_and_summarize(self) -> None:
+
+class PlanTest(unittest.TestCase):
+    def test_stage_protocol_is_fixed_by_the_stage(self) -> None:
+        g1 = _plan(STAGE_G1)
+        self.assertEqual((g1["scope"], g1["compare_unshadowed"]), (SCOPE_ALL, True))
+        g2 = _plan(STAGE_G2, gates=[_gate(STAGE_G1, verify_sha256="1" * 64)])
+        self.assertEqual(
+            (g2["scope"], g2["compare_unshadowed"]), (SCOPE_ALL_LAST, True)
+        )
+        m = _plan(
+            STAGE_M,
+            seeds=tuple(range(386000, 386004)),
+            gates=[
+                _gate(STAGE_G1, verify_sha256="1" * 64),
+                _gate(STAGE_G2, verify_sha256="2" * 64, gates=["1" * 64]),
+            ],
+        )
+        self.assertEqual((m["scope"], m["compare_unshadowed"]), (SCOPE_ALL_LAST, False))
+        self.assertEqual(m["gates"], ["1" * 64, "2" * 64])
+        self.assertEqual(m["gate_usage"]["cpu_seconds"], 200.0)
+        self.assertNotEqual(_plan()["run_id"], _plan()["run_id"])
+
+    def test_gates_bind_the_next_stage(self) -> None:
+        g1 = _gate(STAGE_G1, verify_sha256="1" * 64)
+        g2 = _gate(STAGE_G2, verify_sha256="2" * 64, gates=["1" * 64])
+        cases = {
+            "G2 without G1": (STAGE_G2, []),
+            "M without G2": (STAGE_M, [g1]),
+            "M gates out of order": (STAGE_M, [g2, g1]),
+            "G2 not on this G1": (
+                STAGE_M,
+                [g1, _gate(STAGE_G2, verify_sha256="2" * 64, gates=["9" * 64])],
+            ),
+            "other revision": (
+                STAGE_G2,
+                [_gate(STAGE_G1, verify_sha256="1" * 64, arena_revision="e" * 40)],
+            ),
+            "other wheel": (
+                STAGE_G2,
+                [_gate(STAGE_G1, verify_sha256="1" * 64, wheel_sha256="e" * 64)],
+            ),
+            "other seed source": (
+                STAGE_G2,
+                [_gate(STAGE_G1, verify_sha256="1" * 64, seed_source={})],
+            ),
+            "gate seeds outside": (
+                STAGE_G2,
+                [_gate(STAGE_G1, verify_sha256="1" * 64, seeds=(385999, 386000))],
+            ),
+        }
+        for name, (stage, gates) in cases.items():
+            with self.subTest(name), self.assertRaises(ShadowInvariantError):
+                _plan(stage, seeds=tuple(range(386000, 386004)), gates=gates)
+
+    def test_budget_and_memory_caps(self) -> None:
+        heavy = _gate(
+            STAGE_G1,
+            verify_sha256="1" * 64,
+            usage={
+                "cpu_seconds": 30 * 3600 - 100,
+                "output_bytes": 0,
+                "wall_seconds": 0,
+            },
+        )
+        with self.assertRaisesRegex(ShadowInvariantError, "remaining overall"):
+            _plan(STAGE_G2, gates=[heavy])
+        for name, value in (
+            ("max_cpu_seconds", 30 * 3600 + 1),
+            ("max_wall_seconds", 9 * 3600 + 1),
+            ("max_output_bytes", 100_000_001),
+        ):
+            with self.subTest(name), self.assertRaises(ShadowInvariantError):
+                _plan(limits={**_LIMITS, name: value})
+        with self.assertRaisesRegex(ShadowInvariantError, "memory cap"):
+            _plan(parallelism=4, limits={**_LIMITS, "max_rss_kib": 1_572_865})
+        with self.assertRaises(ShadowInvariantError):
+            _plan(parallelism=5)
+        with self.assertRaises(ShadowInvariantError):
+            _plan(limits={**_LIMITS, "extra": 1})
+
+    def test_shard_tasks_follow_the_plan(self) -> None:
+        measure = _plan(
+            STAGE_M,
+            seeds=tuple(range(386000, 386200)),
+            shard_count=16,
+            gates=[
+                _gate(STAGE_G1, verify_sha256="1" * 64),
+                _gate(STAGE_G2, verify_sha256="2" * 64, gates=["1" * 64]),
+            ],
+        )
+        shards = [shard_tasks(measure, index) for index in range(16)]
+        self.assertEqual({len(tasks) for tasks in shards}, {50})
+        self.assertEqual(
+            sorted(pair for tasks in shards for pair in tasks),
+            [(seed, seat) for seed in range(386000, 386200) for seat in range(4)],
+        )
+        gate = _plan(seeds=tuple(range(386000, 386004)), shard_count=4)
+        self.assertEqual({len(shard_tasks(gate, i)) for i in range(4)}, {4})
+        with self.assertRaises(ShadowInvariantError):
+            shard_tasks(gate, 4)
+
+    def test_plan_file_is_write_once_and_canonical(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
-            for index in range(2):
-                result = self._run(output, shard=(index, 2))
-                self.assertEqual(result["status"], "DONE")
-            self.assertEqual(result["completed_tasks"], 4)
-            records = self._collect(output, 2)
-            summary = summarize(
-                records, seeds=(5, 6, 7), candidate_identities=("a",), scope=SCOPE_ALL
-            )
-            self.assertEqual(summary["candidates"][0]["divergent_targets"], 12)
-            self.assertEqual(summary["candidates"][0]["divergent_seed_count"], 3)
-            timings = shadow_module.timing_summary(output, 2)
-            self.assertEqual(timings["hanchan_count"], 12)
-            self.assertGreater(timings["output_bytes"], 0)
-            with self.assertRaisesRegex(ShadowInvariantError, "already exists"):
-                self._run(output, shard=(0, 2))
+            plan = _plan()
+            digest = write_plan(output, plan)
+            self.assertEqual(read_plan(output), (plan, digest))
+            with self.assertRaisesRegex(ShadowInvariantError, "not empty"):
+                write_plan(output, plan)
+            (output / "plan.json").write_text(json.dumps(plan, indent=1))
+            with self.assertRaisesRegex(ShadowInvariantError, "canonical"):
+                read_plan(output)
 
+
+class CollectTest(unittest.TestCase):
+    """同じ設定の別run・別shardの記録、timingの欠落・重複・置換、DONEの不一致."""
+
+    def _runs(self, directory):
+        root = Path(directory)
+        runs = []
+        for name in ("a", "b"):
+            output = root / name
+            plan = _plan(seeds=(386000, 386001))
+            digest = write_plan(output, plan)
+            self.assertEqual(_run_all(output, plan, digest)["status"], "DONE")
+            runs.append((output, plan, digest))
+        return runs
+
+    def test_complete_run_is_collected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            (output, plan, digest), _ = self._runs(directory)
+            collected = collect_records(output, plan, digest)
+            self.assertEqual(
+                [(row["seed"], row["focus_seat"]) for row in collected["timing"]],
+                shard_tasks(plan, 0) + shard_tasks(plan, 1),
+            )
+
+    def test_records_from_another_run_with_the_same_settings(self) -> None:
+        label = "shard-001-of-002"
+        for name in ("shadow", "objective", "timings", "DONE", "manifest"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                (output, plan, digest), (other, _, _) = self._runs(directory)
+                suffix = "json" if name in ("DONE", "manifest") else "jsonl"
+                (output / f"{name}-{label}.{suffix}").write_bytes(
+                    (other / f"{name}-{label}.{suffix}").read_bytes()
+                )
+                with self.assertRaises(ShadowInvariantError):
+                    collect_records(output, plan, digest)
+
+    def test_row_from_another_run_is_rejected_even_with_rebound_done(self) -> None:
+        label = "shard-000-of-002"
+        with tempfile.TemporaryDirectory() as directory:
+            (output, plan, digest), (other, _, _) = self._runs(directory)
+            path = output / f"shadow-{label}.jsonl"
+            lines = path.read_text().splitlines(keepends=True)
+            lines[1] = (
+                (other / f"shadow-{label}.jsonl")
+                .read_text()
+                .splitlines(keepends=True)[1]
+            )
+            path.write_text("".join(lines))
+            with self.assertRaisesRegex(ShadowInvariantError, "differs from DONE"):
+                collect_records(output, plan, digest)
+            _rebind_done(output, label)
+            with self.assertRaisesRegex(ShadowInvariantError, "another plan"):
+                collect_records(output, plan, digest)
+
+    def test_timing_rows_missing_duplicated_or_swapped(self) -> None:
+        label = "shard-000-of-002"
+
+        def missing(lines):
+            return lines[:-1]
+
+        def duplicated(lines):
+            return [*lines, lines[-1]]
+
+        def swapped(lines):
+            return [lines[1], lines[0], *lines[2:]]
+
+        for edit in (missing, duplicated, swapped):
+            with self.subTest(edit.__name__), tempfile.TemporaryDirectory() as root:
+                (output, plan, digest), _ = self._runs(root)
+                path = output / f"timings-{label}.jsonl"
+                lines = path.read_text().splitlines(keepends=True)
+                path.write_text("".join(edit(lines)))
+                with self.assertRaisesRegex(ShadowInvariantError, "differs from DONE"):
+                    collect_records(output, plan, digest)
+                _rebind_done(output, label)
+                with self.assertRaisesRegex(ShadowInvariantError, "timing rows"):
+                    collect_records(output, plan, digest)
+
+    def test_files_outside_the_plan_and_done_mismatch(self) -> None:
+        extras = (
+            "STOP-shard-000-of-002.json",
+            "DONE-shard-002-of-002.json",
+            "objective-shard-000-of-003.jsonl",
+            "SUPERVISOR-STOP.json",
+        )
+        for name in extras:
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                (output, plan, digest), _ = self._runs(directory)
+                (output / name).write_text("{}")
+                with self.assertRaisesRegex(ShadowInvariantError, "outside the plan"):
+                    collect_records(output, plan, digest)
+        with tempfile.TemporaryDirectory() as directory:
+            (output, plan, digest), _ = self._runs(directory)
+            path = output / "DONE-shard-000-of-002.json"
+            done = json.loads(path.read_text())
+            done["completed_tasks"] -= 1
+            path.write_text(json.dumps(done))
+            with self.assertRaisesRegex(ShadowInvariantError, "manifest differs"):
+                collect_records(output, plan, digest)
+        with tempfile.TemporaryDirectory() as directory:
+            (output, plan, digest), _ = self._runs(directory)
+            (output / "DONE-shard-001-of-002.json").unlink()
+            with self.assertRaisesRegex(ShadowInvariantError, "not complete"):
+                collect_records(output, plan, digest)
+
+    def test_manifest_revision_and_wheel_must_match_the_plan(self) -> None:
+        for key, value in (
+            ("arena_revision", "f" * 40),
+            ("environment", {"native": {"wheel_sha256": "f" * 64}}),
+        ):
+            with self.subTest(key), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory)
+                plan = _plan()
+                digest = write_plan(output, plan)
+                for index in range(2):
+                    run_shard(
+                        plan=plan,
+                        plan_sha256=digest,
+                        shard_index=index,
+                        output=output,
+                        play=_fake_play,
+                        manifest={**_binding(plan), key: value},
+                    )
+                with self.assertRaisesRegex(ShadowInvariantError, "revision or wheel"):
+                    collect_records(output, plan, digest)
+
+
+class RunShardTest(unittest.TestCase):
     def test_invariance_mismatch_stops(self) -> None:
         def play(seed, seat, *, shadow):
-            document = self._play(seed, seat, shadow=shadow)
-            if shadow is not None and seed == 6:
+            document = _fake_play(seed, seat, shadow=shadow)
+            if shadow is not None and seat == 1:
                 document["completed_match_sha256"] = "changed"
             return document
 
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
-            result = self._run(output, play=play)
+            plan = _plan(shard_count=1)
+            digest = write_plan(output, plan)
+            result = _run_all(output, plan, digest, play=play)
             self.assertEqual(result["status"], "STOP")
-            self.assertEqual(result["completed_tasks"], 4)
+            self.assertEqual(result["completed_tasks"], 1)
             self.assertIn("INVALID", result["reason"])
-            with self.assertRaisesRegex(ShadowInvariantError, "stopped"):
-                self._collect(output, 1)
+            with self.assertRaisesRegex(ShadowInvariantError, "outside the plan"):
+                collect_records(output, plan, digest)
 
     def test_limits_and_errors_stop(self) -> None:
         def failing(seed, seat, *, shadow):
             raise RuntimeError("engine failure")
 
         cases = (
-            ({"max_output_bytes": 1}, "LIMIT: output"),
-            ({"max_rss_kib": 1}, "LIMIT: peak RSS"),
-            ({"max_hanchan_seconds": -1.0}, "LIMIT: hanchan wall"),
-            ({"max_wall_seconds": -1.0}, "LIMIT: shard wall"),
-            ({"play": failing}, "ERROR"),
+            ({"max_shard_output_bytes": 1}, None, "LIMIT: output"),
+            ({"max_rss_kib": 1}, None, "LIMIT: peak RSS"),
+            ({"max_pair_seconds": 1e-9}, None, "LIMIT: pair wall"),
+            ({"max_shard_wall_seconds": 1e-9}, None, "LIMIT: shard wall"),
+            ({}, failing, "ERROR"),
         )
-        for overrides, reason in cases:
+        for limits, play, reason in cases:
             with self.subTest(reason), tempfile.TemporaryDirectory() as directory:
-                result = self._run(Path(directory), **overrides)
+                output = Path(directory)
+                plan = _plan(shard_count=1, limits={**_LIMITS, **limits})
+                digest = write_plan(output, plan)
+                result = _run_all(output, plan, digest, play=play or _fake_play)
                 self.assertEqual(result["status"], "STOP")
                 self.assertIn(reason, result["reason"])
-                stop = json.loads(
-                    (Path(directory) / "STOP-shard-000-of-001.json").read_text()
+                stop = json.loads((output / "STOP-shard-000-of-001.json").read_text())
+                self.assertEqual(stop["plan_sha256"], digest)
+
+    def test_output_is_write_once_and_candidates_follow_the_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            plan = _plan(shard_count=1)
+            digest = write_plan(output, plan)
+            _run_all(output, plan, digest)
+            with self.assertRaisesRegex(ShadowInvariantError, "already exists"):
+                _run_all(output, plan, digest)
+            with self.assertRaisesRegex(ShadowInvariantError, "candidates differ"):
+                run_shard(
+                    plan=plan,
+                    plan_sha256=digest,
+                    shard_index=0,
+                    output=output,
+                    candidates=[_candidate("a")],
                 )
-                self.assertIn(reason, stop["reason"])
 
-    def test_incomplete_shard_is_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
-            self._run(output, shard=(0, 2))
-            with self.assertRaisesRegex(ShadowInvariantError, "not complete"):
-                self._collect(output, 2)
 
-    def test_shards_from_another_run_are_rejected(self) -> None:
-        cases = (
-            ({"manifest": {"arena_revision": "other"}}, "differs from shard 0"),
-            ({"seeds": (5, 6, 7, 8)}, "differs from the plan"),
-            ({"scope": SCOPE_ALL_LAST}, "differs from the plan"),
+_CHILD = """
+import sys, time
+from pathlib import Path
+from lisjong_arena.heuristic_candidate_engine_aabb import (
+    all_last_placement_shadow as shadow,
+)
+
+output, index, mode = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+if mode == "hang":
+    time.sleep(3600)
+if mode == "fail":
+    raise SystemExit(3)
+if mode == "burn":
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        pass
+plan, digest = shadow.read_plan(output)
+
+
+def play(seed, seat, *, shadow):
+    return {"completed_match_sha256": f"m{seed}", "focus_seat": seat, "seed": seed}
+
+
+binding = {
+    "arena_revision": plan["arena_revision"],
+    "environment": {"native": {"wheel_sha256": plan["wheel_sha256"]}},
+}
+result = shadow.run_shard(
+    plan=plan, plan_sha256=digest, shard_index=index, output=output,
+    play=play, manifest=binding,
+)
+raise SystemExit(0 if result["status"] == "DONE" else 2)
+"""
+
+
+@unittest.skipUnless(Path("/proc/self/stat").exists(), "needs Linux /proc")
+class SupervisorTest(unittest.TestCase):
+    """子processを実際に起動し、外側の上限・停止・残存processの確認を検査する."""
+
+    def setUp(self) -> None:
+        self._directory = tempfile.TemporaryDirectory()
+        self.root = Path(self._directory.name)
+        self.child = self.root / "child.py"
+        self.child.write_text(_CHILD)
+
+    def tearDown(self) -> None:
+        self._directory.cleanup()
+
+    def _supervise(self, modes, *, limits=None, stage=STAGE_G1, gates=(), **options):
+        import sys
+
+        output = self.root / f"run-{stage}"
+        plan = _plan(
+            stage,
+            seeds=(386000, 386001),
+            limits={**_LIMITS, **(limits or {})},
+            gates=gates,
         )
-        for overrides, message in cases:
-            with self.subTest(message), tempfile.TemporaryDirectory() as directory:
-                output = Path(directory)
-                self._run(output, shard=(0, 2), manifest={"arena_revision": "a"})
-                options = {"shard": (1, 2), "manifest": {"arena_revision": "a"}}
-                options.update(overrides)
-                self._run(output, **options)
-                with self.assertRaisesRegex(ShadowInvariantError, message):
-                    self._collect(output, 2)
+        write_plan(output, plan)
 
-    def test_tampered_record_count_is_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
-            self._run(output)
-            path = output / "shadow-shard-000-of-001.jsonl"
-            lines = path.read_text().splitlines(keepends=True)
-            path.write_text("".join(lines[:-1]))
-            with self.assertRaisesRegex(ShadowInvariantError, "record counts"):
-                self._collect(output, 1)
+        def command(index):
+            return [
+                sys.executable,
+                str(self.child),
+                str(output),
+                str(index),
+                modes[index],
+            ]
+
+        options.setdefault("poll_seconds", 0.05)
+        options.setdefault("terminate_grace_seconds", 2.0)
+        return output, supervise(output, command=command, **options)
+
+    def _assert_stopped(self, output, result, reason):
+        self.assertEqual(result["status"], "STOP")
+        self.assertIn(reason, result["reason"])
+        self.assertEqual(result["residual_shards"], [])
+        self.assertTrue((output / "SUPERVISOR-STOP.json").exists())
+        self.assertFalse((output / "SUPERVISOR-DONE.json").exists())
+        with self.assertRaises(ShadowInvariantError):
+            verify_run(output)
+
+    def test_complete_stage_verifies_and_binds_the_next_plan(self) -> None:
+        output, result = self._supervise(["ok", "ok"])
+        self.assertEqual(result["status"], "DONE", result)
+        verify = write_verification(output)
+        summary = json.loads((output / "summary.json").read_text())
+        timings = summary["timings"]
+        self.assertEqual(timings["pair_count"], 8)
+        self.assertEqual(timings["unshadowed_hanchan_count"], 8)
+        self.assertIn("shadowed_to_unshadowed_ratio", timings)
+        self.assertEqual(summary["target_count"], 8)
+        gate = verify_gate(output)
+        self.assertEqual(gate["plan_sha256"], verify["plan_sha256"])
+        with self.assertRaisesRegex(ShadowInvariantError, "already exists"):
+            write_verification(output)
+        g2 = _plan(STAGE_G2, seeds=(386000, 386001), gates=[gate])
+        self.assertEqual(g2["gates"], [gate["verify_sha256"]])
+        (output / "summary.json").write_text("{}")
+        with self.assertRaisesRegex(ShadowInvariantError, "readback differs"):
+            verify_gate(output)
+
+    def test_hung_shard_is_stopped_with_the_others(self) -> None:
+        output, result = self._supervise(
+            ["hang", "hang"],
+            limits={"max_pair_seconds": 0.2},
+            stall_grace_seconds=0.5,
+        )
+        self._assert_stopped(output, result, "no progress")
+
+    def test_failed_shard_stops_every_shard(self) -> None:
+        output, result = self._supervise(["fail", "hang"])
+        self._assert_stopped(output, result, "shard 0 exited with 3")
+
+    def test_stage_cpu_and_output_caps(self) -> None:
+        output, result = self._supervise(
+            ["burn", "burn"], limits={"max_cpu_seconds": 0.5}
+        )
+        self._assert_stopped(output, result, "stage cpu_seconds")
+        output, result = self._supervise(
+            ["hang", "hang"],
+            limits={"max_output_bytes": 10},
+            stage=STAGE_G2,
+            gates=[_gate(STAGE_G1, verify_sha256="1" * 64)],
+        )
+        self._assert_stopped(output, result, "stage output_bytes")
+
+    def test_unreadable_monitor_fails_closed(self) -> None:
+        def unreadable(pid):
+            raise shadow_module.MonitorUnavailableError("no /proc")
+
+        output, result = self._supervise(["hang", "hang"], usage_reader=unreadable)
+        self._assert_stopped(output, result, "MONITOR")
+
+    def test_supervisor_requires_a_fresh_directory(self) -> None:
+        output, result = self._supervise(["ok", "ok"])
+        with self.assertRaisesRegex(ShadowInvariantError, "only plan.json"):
+            supervise(output, command=lambda index: ["true"])
+
+    def test_read_process_usage(self) -> None:
+        import os
+
+        usage = shadow_module.read_process_usage(os.getpid())
+        self.assertGreater(usage["peak_rss_kib"], 0)
+        self.assertGreaterEqual(usage["cpu_seconds"], 0)
+        with self.assertRaises(shadow_module.MonitorUnavailableError):
+            shadow_module.read_process_usage(2**22 + 12345)
 
 
 class SeedLedgerTest(unittest.TestCase):
-    def test_requires_committed_engine_seeds(self) -> None:
+    """#387の固定allocation・split・domain・owner・許可範囲だけを受け付ける."""
+
+    REVISION = "c" * 40
+
+    def _record(self, first, last, **overrides):
         from lisjong_arena import seed_registry
 
-        def record(first, last, state):
-            return {
-                "seed_domain": seed_registry.LISJONG_ENGINE_HANCHAN_SEED_DOMAIN,
-                "seed_membership": {"kind": "range", "first": first, "last": last},
-                "state": state,
-            }
-
-        ledger = {
-            "allocations": [
-                record(100, 199, seed_registry.COMMITTED),
-                record(200, 299, seed_registry.RESERVED),
-            ]
+        record = {
+            "allocation_identity": f"other-{first}",
+            "seed_domain": seed_registry.LISJONG_ENGINE_HANCHAN_SEED_DOMAIN,
+            "seed_membership": {"kind": "range", "first": first, "last": last},
+            "split": "FORMAL-TEST",
+            "state": seed_registry.COMMITTED,
         }
+        record.update(overrides)
+        return record
+
+    def _check(self, allocations, seeds=tuple(range(386000, 386200))):
+        from lisjong_arena import seed_registry
+
+        ledger = {"allocations": allocations}
         original = seed_registry.load_ledger
         seed_registry.load_ledger = lambda path: ledger
         try:
-            require_committed_seeds(range(100, 200), Path("ledger.json"))
-            for seeds in ((199, 200), (300,)):
-                with self.subTest(seeds), self.assertRaises(ShadowInvariantError):
-                    require_committed_seeds(seeds, Path("ledger.json"))
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "seed-ledger.json"
+                path.write_text(json.dumps(ledger))
+                return require_eligible_seeds(
+                    seeds, path, ledger_revision=self.REVISION
+                )
         finally:
             seed_registry.load_ledger = original
+
+    def _fixed(self, **overrides):
+        return {**shadow_module.ELIGIBLE_SEED_SOURCE, **overrides}
+
+    def test_the_fixed_development_allocation_is_accepted(self) -> None:
+        source = self._check([self._fixed(), self._record(390000, 390099)])
+        self.assertEqual(
+            source["allocation_identity"],
+            "a299249d70bd7fd097961a664925bb8dc6adcdfea8162f2ea5fe85e8856e2fea",
+        )
+        self.assertEqual(source["ledger_revision"], self.REVISION)
+        self.assertRegex(source["ledger_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(shadow_module.PERMITTED_SEED_RANGE, (386000, 386199))
+
+    def test_other_used_or_unused_allocations_are_rejected(self) -> None:
+        from lisjong_arena import seed_registry
+
+        overlapping = {
+            "committed formal test": self._record(386150, 386160),
+            "committed offline eval": self._record(
+                386100, 386100, split="OFFLINE-EVAL"
+            ),
+            "reserved": self._record(386000, 386000, state=seed_registry.RESERVED),
+            "retired": self._record(386199, 386199, state=seed_registry.RETIRED),
+        }
+        for name, record in overlapping.items():
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(ShadowInvariantError, "overlap"),
+            ):
+                self._check([self._fixed(), record])
+
+    def test_the_fixed_allocation_must_match_exactly(self) -> None:
+        from lisjong_arena import seed_registry
+
+        cases = {
+            "missing": [],
+            "twice": [self._fixed(), self._fixed()],
+            "split": [self._fixed(split="FORMAL-TEST")],
+            "state": [self._fixed(state=seed_registry.RESERVED)],
+            "domain": [self._fixed(seed_domain="other")],
+            "owner": [self._fixed(owner_issue="lisbun/lisjong#1")],
+            "membership": [
+                self._fixed(
+                    seed_membership={"first": 386000, "kind": "range", "last": 386099}
+                )
+            ],
+        }
+        for name, allocations in cases.items():
+            with self.subTest(name), self.assertRaises(ShadowInvariantError):
+                self._check(allocations)
+
+    def test_seeds_outside_the_permitted_range(self) -> None:
+        for seeds in ((386200,), (385999, 386000), ()):
+            with self.subTest(seeds), self.assertRaises(ShadowInvariantError):
+                self._check([self._fixed()], seeds=seeds)
+        with self.assertRaisesRegex(ShadowInvariantError, "full commit"):
+            self.REVISION = "main"
+            self._check([self._fixed()])
 
 
 class DefaultCandidatesTest(unittest.TestCase):
@@ -738,17 +1270,13 @@ class DefaultCandidatesTest(unittest.TestCase):
 
 
 class ArgumentTest(unittest.TestCase):
-    def test_seed_range_and_shard(self) -> None:
+    def test_seed_range(self) -> None:
         import argparse
 
         self.assertEqual(shadow_module.parse_seed_range("5..7"), (5, 6, 7))
-        self.assertEqual(shadow_module.parse_shard("1/4"), (1, 4))
         for text in ("7..5", "5", "-1..2"):
             with self.subTest(text), self.assertRaises(argparse.ArgumentTypeError):
                 shadow_module.parse_seed_range(text)
-        for text in ("4/4", "1", "0/0"):
-            with self.subTest(text), self.assertRaises(argparse.ArgumentTypeError):
-                shadow_module.parse_shard(text)
 
 
 if __name__ == "__main__":
