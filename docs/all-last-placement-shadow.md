@@ -121,42 +121,48 @@ verify      別processで読み戻して検査し、PASSならsummary.jsonとVER
 shadowなし / ありのCPU時間・wallと比を出す。
 
 ```bash
-# <ledger>: seed-registry branchの<ledger-revision>（40桁）から取り出した src/lisjong_arena/seed-ledger.json
-#   git show <ledger-revision>:src/lisjong_arena/seed-ledger.json > <ledger>
-# <root>: Arenaのcheckoutの外（clean HEADを要求するため）。<wheel>: pinからbuildしたwheel
-shadow() {
-  python -m lisjong_arena.heuristic_candidate_engine_aabb.all_last_placement_shadow "$@"
-}
-common=(--ledger <ledger> --wheel <wheel>)
+set -euo pipefail  # どのコマンドもSTOP・非0なら、その場で後続を実行しない
+# 実行前に次の変数を実行記録の具体値で置き換える
+ledger_revision=...  # seed-registry branchの40桁revision
+ledger=...           # git show "$ledger_revision":src/lisjong_arena/seed-ledger.json > "$ledger"
+wheel=...            # pinからbuildしたwheel
+root=...             # Arenaのcheckoutの外（clean HEADを要求するため）
+shadow_cmd=(python -m lisjong_arena.heuristic_candidate_engine_aabb.all_last_placement_shadow)
+common=(--ledger "$ledger" --wheel "$wheel")
 caps=(--max-pair-seconds 600 --max-shard-wall-seconds 6000
       --max-shard-output-bytes 20000000 --max-rss-kib 1572864)
+stop_after=(timeout --signal=TERM --kill-after=120)
 
 # G1（386000..386003 × 4席 = 16組、4 shard × 4組）
-shadow plan --stage G1 --seeds 386000..386003 --shards 4 --parallelism 4 \
-  --output <root>/g1 --ledger-revision <ledger-revision> "${common[@]}" "${caps[@]}" \
+"${shadow_cmd[@]}" plan --stage G1 --seeds 386000..386003 --shards 4 --parallelism 4 \
+  --output "$root/g1" --ledger-revision "$ledger_revision" "${common[@]}" "${caps[@]}" \
   --max-cpu-seconds 7200 --max-wall-seconds 3600 --max-output-bytes 20000000
-timeout --signal=TERM --kill-after=120 4500 shadow supervise --output <root>/g1 "${common[@]}"
-shadow verify --output <root>/g1
+"${stop_after[@]}" 4500 "${shadow_cmd[@]}" supervise --output "$root/g1" "${common[@]}"
+"${shadow_cmd[@]}" verify --output "$root/g1"
 
 # G2（同じ16組、scope all-last）
-shadow plan --stage G2 --seeds 386000..386003 --shards 4 --parallelism 4 \
-  --output <root>/g2 --ledger-revision <ledger-revision> "${common[@]}" "${caps[@]}" \
+"${shadow_cmd[@]}" plan --stage G2 --seeds 386000..386003 --shards 4 --parallelism 4 \
+  --output "$root/g2" --ledger-revision "$ledger_revision" "${common[@]}" "${caps[@]}" \
   --max-cpu-seconds 5400 --max-wall-seconds 3600 --max-output-bytes 20000000 \
-  --gate <root>/g1
-timeout --signal=TERM --kill-after=120 4500 shadow supervise --output <root>/g2 "${common[@]}"
-shadow verify --output <root>/g2
+  --gate "$root/g1"
+"${stop_after[@]}" 4500 "${shadow_cmd[@]}" supervise --output "$root/g2" "${common[@]}"
+"${shadow_cmd[@]}" verify --output "$root/g2"
 
 # M（386000..386199 × 4席 = 800組、16 shard × 50組）
-# <M-cpu> = 108000 − G1・G2のVERIFY-PASSのcpu_seconds − 3600（予備）
-# <M-wall> = 32400 − G1・G2のVERIFY-PASSのwall_seconds − 1800（予備）
-# <M-bytes> = 100000000 − G1・G2のoutput_bytes − 5000000（予備）
-shadow plan --stage M --seeds 386000..386199 --shards 16 --parallelism 4 \
-  --output <root>/m --ledger-revision <ledger-revision> "${common[@]}" "${caps[@]}" \
-  --max-cpu-seconds <M-cpu> --max-wall-seconds <M-wall> --max-output-bytes <M-bytes> \
-  --gate <root>/g1 --gate <root>/g2
-timeout --signal=TERM --kill-after=120 <M-wall + 900> shadow supervise --output <root>/m "${common[@]}"
-shadow verify --output <root>/m
+# 次の3つは、G1・G2のVERIFY-PASS.jsonのusageから計算し、実行記録に数値で固定する
+m_cpu=...    # 108000 − G1・G2のcpu_seconds − 3600（予備）
+m_wall=...   # 32400 − G1・G2のwall_seconds − 1800（予備）
+m_bytes=...  # 100000000 − G1・G2のoutput_bytes − 5000000（予備）
+"${shadow_cmd[@]}" plan --stage M --seeds 386000..386199 --shards 16 --parallelism 4 \
+  --output "$root/m" --ledger-revision "$ledger_revision" "${common[@]}" "${caps[@]}" \
+  --max-cpu-seconds "$m_cpu" --max-wall-seconds "$m_wall" --max-output-bytes "$m_bytes" \
+  --gate "$root/g1" --gate "$root/g2"
+"${stop_after[@]}" "$((m_wall + 900))" "${shadow_cmd[@]}" supervise --output "$root/m" "${common[@]}"
+"${shadow_cmd[@]}" verify --output "$root/m"
 ```
+
+`timeout`は外部コマンドなのでshell関数を起動できない。コマンドは配列（`shadow_cmd`）で渡す。
+STOP（終了コード2）・`timeout`による停止（124 / 137）・その他の非0では、`set -e`により後続の段階へ進まない。
 
 各段階の後に、`pgrep -af "all_last_placement_shadow run-shard"`が何も出さないこと（残存processなし）を
 確かめて実行記録に残す。`timeout`は監督自身のハング・停止猶予の超過に対する外側の停止手段で、
@@ -266,6 +272,8 @@ Mのshardは50組で、平均85秒なら約4,250秒。shardのwall上限6,000秒
   （NOT-STARTED）。承認前に、対局を伴わない合成process（例: 監督と同じ起動方法で`sleep`する
   子processを<M-wall>以上監視する）で、単一の監督がMの経過時間を通して継続できることを確認する。
   G1・G2はそれぞれ1時間の上限で、この制限内に収まる
+- **実行環境**: G1・G2・Mは、Mまで続けられると確認した同じ環境で、G1から実施する。別の環境で
+  先に行ったG1・G2をMへ流用しない。実行環境の選定は別に判断する
 - **smoke gateの範囲**: G1・G2は4 seedのsmoke gateで、母集団全体の非干渉の証明ではない。Mの二重runはしない
 
 ### STOP条件（STOPしたら再試行・条件変更・seed追加をせず、結果を採用せずに報告する）
