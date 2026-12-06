@@ -6,6 +6,7 @@ paired artifactを「別の実行」として使う。κの規則と分析の算
 """
 
 import dataclasses
+import hashlib
 import json
 import shutil
 import tempfile
@@ -50,8 +51,10 @@ from lisjong_arena.draw_correction.kappa import (
 from lisjong_arena.draw_correction.paired_run import (
     RESULTS_FILENAME,
     PairedRunError,
+    PairedSplitReceipt,
     produce_paired_split,
     read_paired_split,
+    verify_paired_split,
 )
 from lisjong_arena.draw_correction.participants import (
     KIND_CONSTRUCTOR,
@@ -143,14 +146,35 @@ def setUpModule():
     )
     _STATE["plan"] = plan
     _STATE["other_plan"] = other
+    real_capture = paired_run.capture_live_draw_hanchan
+    recorded = {}
+
+    def record(policies, *, seed, placement, on_selector_call):
+        seats = []
+
+        def selector_call(seat):
+            seats.append(seat)
+            on_selector_call(seat)
+
+        result = real_capture(
+            policies, seed=seed, placement=placement, on_selector_call=selector_call
+        )
+        recorded[(seed, placement)] = (result, tuple(seats))
+        return result
+
     for name, target_plan, role, sources in (
         ("train", plan, TRAIN, _SOURCES),
         ("eval", plan, EVAL, _SOURCES),
         ("other_eval", other, EVAL, _SWAPPED_SOURCES),
     ):
         # fixtureの実行環境は、planのダミーrevisionを測ったことにする（testだけのpatch）
-        with _measured():
-            _STATE[name] = produce_paired_split(
+        # EVALの半荘は、後のtestで対局せずに再生するため記録する
+        capture = record if name == "eval" else real_capture
+        with (
+            _measured(),
+            patch.object(paired_run, "capture_live_draw_hanchan", capture),
+        ):
+            _STATE[f"receipt_{name}"] = produce_paired_split(
                 root / name,
                 target_plan,
                 role,
@@ -158,6 +182,9 @@ def setUpModule():
                 access="test-only",
                 retention="test-only",
             )
+        # producerは受領記録だけを返す。中身は明示的に読み戻す
+        _STATE[name] = read_paired_split(root / name, target_plan)
+    _STATE["recorded_eval"] = recorded
     _STATE["frozen"] = freeze_kappa(
         root / "kappa.json", plan_path=root / "plan.json", train_path=root / "train"
     )
@@ -175,6 +202,13 @@ def _copy(name: str) -> Path:
     target = Path(tempfile.mkdtemp(dir=_root())) / name
     shutil.copytree(_root() / name, target)
     return target
+
+
+def _assert_rejected(target, plan, regex=None):
+    """materializeする読込とstream検査の両方が拒否することを確かめる。"""
+    for read in (read_paired_split, verify_paired_split):
+        with unittest.TestCase().assertRaisesRegex(PairedRunError, regex or ""):
+            read(target, plan)
 
 
 class PlanTest(unittest.TestCase):
@@ -260,15 +294,13 @@ class PairedRunTest(unittest.TestCase):
         shutil.copyfile(
             _root() / "other_eval" / RESULTS_FILENAME, target / RESULTS_FILENAME
         )
-        with self.assertRaises(PairedRunError):
-            read_paired_split(target, _STATE["plan"])
+        _assert_rejected(target, _STATE["plan"])
 
     def test_capture_from_another_run_with_the_same_seeds_is_rejected(self):
         target = _copy("eval")
         shutil.rmtree(target / "capture")
         shutil.copytree(_root() / "other_eval" / "capture", target / "capture")
-        with self.assertRaises(PairedRunError):
-            read_paired_split(target, _STATE["plan"])
+        _assert_rejected(target, _STATE["plan"])
 
     def test_consistent_artifact_with_another_participant_is_rejected(self):
         # manifestのdigestまで書き直した「内部では整合した」artifactでも、
@@ -297,12 +329,10 @@ class PairedRunTest(unittest.TestCase):
         manifest_path.write_text(
             paired_run.canonical_json_text(manifest), encoding="utf-8", newline="\n"
         )
-        with self.assertRaisesRegex(PairedRunError, "participant"):
-            read_paired_split(target, _STATE["plan"])
+        _assert_rejected(target, _STATE["plan"], "participant")
 
     def test_artifact_of_another_plan_is_rejected(self):
-        with self.assertRaises(PairedRunError):
-            read_paired_split(_root() / "other_eval", _STATE["plan"])
+        _assert_rejected(_root() / "other_eval", _STATE["plan"])
 
     def test_tampered_manifest_field_is_rejected(self):
         for field, value in (
@@ -320,8 +350,318 @@ class PairedRunTest(unittest.TestCase):
                     encoding="utf-8",
                     newline="\n",
                 )
-                with self.assertRaises(PairedRunError):
-                    read_paired_split(target, _STATE["plan"])
+                _assert_rejected(target, _STATE["plan"])
+
+
+# `231319e`の一括producer（逐次化の前）が同じfixtureから出したbytesのSHA-256（#605）
+_PRE_STREAMING_SHA256 = {
+    "train": {
+        "paired-manifest.json": "1f839bceee1bc5895c13fb374c80b9e2a1e138b06db8b96c0c58878827e7b350",
+        "results.jsonl": "1756f28cb014d674f677f702599097eaa26f23e84fb3ec5aff0995489f563f51",
+        "capture/manifest.json": "6a1fa2a02dca4fd7fd4fa9d75343302488d71c8de8bff4cd2e9aa23e501f7b18",
+        "capture/live-draws.jsonl": "6f5755119d619a1284ee80ffb19dcfdb11f63805a49eb0876a1ab5529c0f51b0",
+    },
+    "eval": {
+        "paired-manifest.json": "a10fc24eacf50ea614f371498544e2532eacb7cad7a600d47aadff9bb922c0d3",
+        "results.jsonl": "dfd76df421b41db27914e44373df5d69ea9ea825921053cbdf3f364760d69c65",
+        "capture/manifest.json": "466aa3ee5ae0031291430747b01010f5ebd3b0dcb748a9d76d8b32f1d2079f16",
+        "capture/live-draws.jsonl": "54e613397c8da10bd5ff74300da5c096c71cd339c8d20c5ca793137679315946",
+    },
+    "other_eval": {
+        "paired-manifest.json": "763a5e1ac004fec14ab246aac9c789e3baefadf028239971b40e719a3a1ada51",
+        "results.jsonl": "b70ec9c9be62b794ece478a6597f8383d096be81151277e5c35d08aa00484a28",
+        "capture/manifest.json": "93246e5092e93d668fb4e66ecc20cdc8e2e7fc5bf8c7b9376efe08e4f0679fbc",
+        "capture/live-draws.jsonl": "f23a6894620ba2421d407e0353e933fb8c7e8f5500547745acd059d70a9ddc4d",
+    },
+}
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_ARTIFACT_FILES = tuple(_PRE_STREAMING_SHA256["eval"])
+
+
+def _plan_of(name):
+    return _STATE["other_plan"] if name == "other_eval" else _STATE["plan"]
+
+
+def _replay_eval(destination, on_call=None):
+    """記録したEVALの半荘を対局せずに再生して、producerを実行する。"""
+    calls = []
+
+    def replay(policies, *, seed, placement, on_selector_call):
+        calls.append((seed, placement))
+        if on_call is not None:
+            on_call(len(calls), destination)
+        result, seats = _STATE["recorded_eval"][(seed, placement)]
+        for seat in seats:
+            on_selector_call(seat)
+        return result
+
+    with _measured(), patch.object(paired_run, "capture_live_draw_hanchan", replay):
+        return produce_paired_split(
+            destination,
+            _STATE["plan"],
+            EVAL,
+            participants=_SOURCES,
+            access="test-only",
+            retention="test-only",
+        )
+
+
+def _drop_capture_rows(target, index):
+    """index番目の半荘のcapture行を全て除き、件数・digestを整合させる（0行の半荘）。"""
+    capture_dir = target / "capture"
+    capture_manifest = json.loads(
+        (capture_dir / "manifest.json").read_text(encoding="utf-8")
+    )
+    entry = capture_manifest["hanchans"][index]
+    key = (entry["seed"], entry["placement"])
+    for item in entry["rounds"]:
+        item["live_draw_count"] = 0
+    lines = (capture_dir / "live-draws.jsonl").read_bytes().splitlines(keepends=True)
+    kept = [
+        line
+        for line in lines
+        if (
+            json.loads(line)["identity"]["seed"],
+            json.loads(line)["identity"]["placement"],
+        )
+        != key
+    ]
+    data = b"".join(kept)
+    (capture_dir / "live-draws.jsonl").write_bytes(data)
+    capture_manifest["payload"].update(
+        bytes=len(data), rows=len(kept), sha256=paired_run.sha256_bytes(data)
+    )
+    capture_bytes = paired_run.canonical_json_text(capture_manifest).encode("utf-8")
+    (capture_dir / "manifest.json").write_bytes(capture_bytes)
+    path = target / paired_run.PAIRED_MANIFEST_FILENAME
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["capture"].update(
+        manifest_sha256=paired_run.sha256_bytes(capture_bytes),
+        payload_sha256=capture_manifest["payload"]["sha256"],
+    )
+    return path, manifest
+
+
+class StreamingProducerTest(unittest.TestCase):
+    """半荘ごとの逐次書き出し（#605）: 保存bytes・受領記録・失敗時の非公開・競合。"""
+
+    def test_artifact_bytes_match_the_pre_streaming_producer(self):
+        for name, files in _PRE_STREAMING_SHA256.items():
+            for relative, expected in files.items():
+                with self.subTest(split=name, file=relative):
+                    data = (_root() / name / relative).read_bytes()
+                    self.assertEqual(hashlib.sha256(data).hexdigest(), expected)
+
+    def test_receipt_is_the_stream_verification_of_the_published_artifact(self):
+        for name in ("train", "eval", "other_eval"):
+            with self.subTest(split=name):
+                receipt = _STATE[f"receipt_{name}"]
+                split = _STATE[name]
+                source = _root() / name
+                self.assertIsInstance(receipt, PairedSplitReceipt)
+                self.assertEqual(receipt, verify_paired_split(source, _plan_of(name)))
+                self.assertEqual(receipt.manifest_sha256, split.manifest_sha256)
+                self.assertEqual(receipt.capture_rows, len(split.capture.records))
+                self.assertEqual(receipt.hanchans, len(split.rows))
+                self.assertEqual(
+                    receipt.results_sha256,
+                    hashlib.sha256(
+                        (source / RESULTS_FILENAME).read_bytes()
+                    ).hexdigest(),
+                )
+
+    def test_replayed_run_writes_the_same_bytes(self):
+        destination = Path(tempfile.mkdtemp(dir=_root())) / "replay"
+        receipt = _replay_eval(destination)
+        self.assertEqual(receipt, _STATE["receipt_eval"])
+        for relative in _ARTIFACT_FILES:
+            with self.subTest(file=relative):
+                self.assertEqual(
+                    (destination / relative).read_bytes(),
+                    (_root() / "eval" / relative).read_bytes(),
+                )
+
+    def test_failure_during_the_run_publishes_nothing(self):
+        parent = Path(tempfile.mkdtemp(dir=_root()))
+
+        def fail(call, destination):
+            if call == 4:
+                raise RuntimeError("hanchan failed")
+
+        with self.assertRaisesRegex(RuntimeError, "hanchan failed"):
+            _replay_eval(parent / "run", fail)
+        self.assertEqual(list(parent.iterdir()), [])
+
+    def test_results_open_failure_closes_the_capture_before_cleanup(self):
+        parent = Path(tempfile.mkdtemp(dir=_root()))
+        seen = []
+
+        class Stream(paired_run.LiveDrawCaptureStream):
+            def close(self):
+                super().close()
+                # (payloadが閉じたか, stagingがまだcleanupされていないか)
+                seen.append((self._payload._stream.closed, self._directory.is_dir()))
+
+        def refuse(path):
+            raise OSError(28, "No space left on device")
+
+        with (
+            patch.object(paired_run, "LiveDrawCaptureStream", Stream),
+            patch.object(paired_run, "_ResultsWriter", refuse),
+        ):
+            with self.assertRaises(OSError) as raised:
+                _replay_eval(parent / "run")
+        self.assertEqual(raised.exception.errno, 28)
+        self.assertEqual(seen, [(True, True)])
+        self.assertEqual(list(parent.iterdir()), [])
+
+    def test_a_close_failure_still_closes_the_other_file_and_publishes_nothing(self):
+        for failing in ("stream", "results"):
+            for during_run in (False, True):
+                with self.subTest(failing=failing, during_run=during_run):
+                    parent = Path(tempfile.mkdtemp(dir=_root()))
+                    closed = {}
+
+                    class Stream(paired_run.LiveDrawCaptureStream):
+                        def close(self, failing=failing):
+                            super().close()
+                            closed["stream"] = (
+                                self._payload._stream.closed,
+                                self._directory.is_dir(),
+                            )
+                            if failing == "stream":
+                                raise OSError("simulated close failure")
+
+                    class Results(paired_run._ResultsWriter):
+                        def __init__(self, path):
+                            super().__init__(path)
+                            self._path = path
+
+                        def close(self, failing=failing):
+                            super().close()
+                            closed["results"] = (
+                                self._stream.closed,
+                                self._path.parent.is_dir(),
+                            )
+                            if failing == "results":
+                                raise OSError("simulated close failure")
+
+                    def fail(call, destination, during_run=during_run):
+                        if during_run and call == 4:
+                            raise RuntimeError("hanchan failed")
+
+                    with (
+                        patch.object(paired_run, "LiveDrawCaptureStream", Stream),
+                        patch.object(paired_run, "_ResultsWriter", Results),
+                    ):
+                        with self.assertRaisesRegex(
+                            OSError, "simulated close failure"
+                        ) as raised:
+                            _replay_eval(parent / "run", fail)
+                    self.assertEqual(
+                        closed, {"stream": (True, True), "results": (True, True)}
+                    )
+                    if during_run:
+                        # 元の失敗は隠さず、例外の連鎖に残る。
+                        self.assertIsInstance(
+                            raised.exception.__context__, RuntimeError
+                        )
+                    self.assertEqual(list(parent.iterdir()), [])
+
+    def test_destination_created_during_the_run_is_not_replaced(self):
+        for name, contents in (("empty", None), ("non_empty", b"existing")):
+            with self.subTest(case=name):
+                parent = Path(tempfile.mkdtemp(dir=_root()))
+
+                def appear(call, destination, contents=contents):
+                    if call == 3:
+                        destination.mkdir()
+                        if contents is not None:
+                            (destination / "keep.txt").write_bytes(contents)
+
+                with self.assertRaises(FileExistsError):
+                    _replay_eval(parent / "run", appear)
+                self.assertEqual([p.name for p in parent.iterdir()], ["run"])
+                files = sorted(p.name for p in (parent / "run").iterdir())
+                if contents is None:
+                    self.assertEqual(files, [])
+                else:
+                    self.assertEqual(files, ["keep.txt"])
+                    self.assertEqual(
+                        (parent / "run" / "keep.txt").read_bytes(), contents
+                    )
+
+    def test_published_artifact_failing_verification_is_reported_and_kept(self):
+        destination = Path(tempfile.mkdtemp(dir=_root())) / "run"
+        real = paired_run.verify_paired_split
+        calls = []
+
+        def verify(source, plan):
+            calls.append(Path(source))
+            if Path(source) == destination:
+                raise PairedRunError("simulated corruption")
+            return real(source, plan)
+
+        with patch.object(paired_run, "verify_paired_split", verify):
+            with self.assertRaisesRegex(
+                PairedRunError, "published paired artifact failed verification"
+            ):
+                _replay_eval(destination)
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(calls[0], destination)
+        self.assertTrue((destination / paired_run.PAIRED_MANIFEST_FILENAME).exists())
+
+    def test_zero_row_hanchans_are_accepted_like_the_old_reader(self):
+        for index in (0, 2, 5):
+            with self.subTest(hanchan=index):
+                target = _copy("eval")
+                path, manifest = _drop_capture_rows(target, index)
+                manifest["hanchans"][index]["capture_rows_sha256"] = _EMPTY_SHA256
+                path.write_text(
+                    paired_run.canonical_json_text(manifest),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                split = read_paired_split(target, _STATE["plan"])
+                receipt = verify_paired_split(target, _STATE["plan"])
+                self.assertEqual(receipt.manifest_sha256, split.manifest_sha256)
+                self.assertEqual(receipt.capture_rows, len(split.capture.records))
+
+    def test_zero_row_hanchan_with_a_stale_digest_is_rejected(self):
+        target = _copy("eval")
+        path, manifest = _drop_capture_rows(target, 2)
+        path.write_text(
+            paired_run.canonical_json_text(manifest), encoding="utf-8", newline="\n"
+        )
+        _assert_rejected(target, _STATE["plan"], "capture rows are not the paired run")
+
+    def test_non_canonical_or_split_result_lines_are_rejected(self):
+        for name, edit in (
+            ("carriage_return", lambda line: line[:-1] + "\r\n"),
+            ("line_separator", lambda line: line[:30] + "\u2028" + line[30:]),
+            ("spaces", lambda line: json.dumps(json.loads(line)) + "\n"),
+        ):
+            with self.subTest(case=name):
+                target = _copy("eval")
+                lines = (
+                    (target / RESULTS_FILENAME)
+                    .read_text(encoding="utf-8")
+                    .splitlines(keepends=True)
+                )
+                lines[1] = edit(lines[1])
+                data = "".join(lines).encode("utf-8")
+                (target / RESULTS_FILENAME).write_bytes(data)
+                path = target / paired_run.PAIRED_MANIFEST_FILENAME
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+                manifest["results"].update(
+                    bytes=len(data), sha256=paired_run.sha256_bytes(data)
+                )
+                path.write_text(
+                    paired_run.canonical_json_text(manifest),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                _assert_rejected(target, _STATE["plan"])
 
 
 class ProjectionTest(unittest.TestCase):

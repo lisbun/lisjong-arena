@@ -53,7 +53,7 @@ _PHASE = {
     "serialized_gzip_bytes": 50,
     "stored_bytes": 200,
     "S": {},
-    "W": {},
+    "W": {"wall_seconds": 6.0},
     "R": {},
 }
 
@@ -206,6 +206,12 @@ class StopAndCleanupTest(unittest.TestCase):
         self.assertIsNotNone(report["probe"])
         self.assertIsNotNone(report["phase2"])
         self.assertEqual(summary["retained_memory"], "MEASURED")
+        # #605: rawの値は余裕もWも含まず、計画の式は別fieldにする
+        item = summary["extrapolation"]["360"]
+        self.assertAlmostEqual(item["serial_wall_seconds_C1"], 1.0 * 360)
+        self.assertEqual(item["planned_wall_status"], "ESTABLISHED")
+        # 2 × 360 × (C1の平均1.0秒 + W 6.0秒 / 保持12半荘)
+        self.assertAlmostEqual(item["planned_wall_seconds_C1"], 2 * 360 * 1.5)
         harness = report["harness"]
         for key in (
             "worker_startup_wall_seconds",
@@ -470,6 +476,47 @@ class SummaryTest(unittest.TestCase):
                 else:
                     self.assertEqual(summary["retained_memory"], "NOT-ESTABLISHED")
                     self.assertIsNone(retained)
+
+
+class PlannedWallTest(unittest.TestCase):
+    """#605: 計画の式の外挿は、完了した報告で段階2のWがある場合だけ確立する。"""
+
+    def report(self, status, phase2):
+        pairs = [
+            {
+                "index": i,
+                cost.C0: _played(),
+                cost.C1: _played(wall_seconds=2.0, live_draw_rows=40),
+            }
+            for i in range(2)
+        ]
+        return {"pairs": pairs, "phase2": phase2, "status": status}
+
+    def test_missing_phase2_or_stopped_run_is_not_established(self):
+        phase2 = dict(_PHASE, hanchans=2)
+        for status, value in (
+            (cost.STATUS_COMPLETED, None),
+            (cost.STATUS_LIMIT, phase2),
+            (cost.STATUS_FAILED, phase2),
+        ):
+            with self.subTest(status=status, phase2=value is not None):
+                item = cost.summarize(self.report(status, value))["extrapolation"][
+                    "360"
+                ]
+                self.assertIsNone(item["planned_wall_seconds_C1"])
+                self.assertEqual(item["planned_wall_status"], "NOT-ESTABLISHED")
+                self.assertAlmostEqual(item["serial_wall_seconds_C1"], 2.0 * 360)
+
+    def test_completed_run_uses_the_planned_formula(self):
+        phase2 = dict(_PHASE, hanchans=2)
+        summary = cost.summarize(self.report(cost.STATUS_COMPLETED, phase2))
+        for hanchans in cost.EXTRAPOLATION_HANCHANS:
+            item = summary["extrapolation"][str(hanchans)]
+            self.assertEqual(item["planned_wall_status"], "ESTABLISHED")
+            self.assertAlmostEqual(
+                item["planned_wall_seconds_C1"],
+                cost.EXTRAPOLATION_SAFETY * hanchans * (2.0 + 6.0 / 2),
+            )
 
 
 class RealEngineSmokeTest(unittest.TestCase):

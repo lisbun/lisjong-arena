@@ -8,7 +8,7 @@ parent（監視thread: 1秒ごとに全processのVmRSS合計・一時disk・wall
          組ごとに同一性digest（CompletedMatch投影・selector回数・Policy選択列・delivery fact）を照合
          最初の1組のあとに、C1の1半荘分で段階2を試し、全体の所要時間を保守的に見積もる
   段階2: C1 workerが保持する24半荘分で S（canonical serialization）、
-         W（write_live_draw_capture。内部でSとstaging / 公開後の2回のreadbackを含む）、
+         W（write_live_draw_capture。内部でS、stagingのstream検査、公開後のreadbackを含む。#605）、
          R（read_live_draw_capture 1回）を測る
 ```
 
@@ -361,7 +361,13 @@ def serialize_write_read(
         "serialized_gzip_bytes": gzip_bytes,
         "stored_bytes": tree_bytes(destination),
         "S": {**s_timing, "hwm_kib_after": s_hwm},
-        "W": {**w_timing, "hwm_kib_after": w_hwm, "includes": ["S", "R", "R"]},
+        "W": {
+            **w_timing,
+            "hwm_kib_after": w_hwm,
+            # #605以降、write_live_draw_captureは公開前にstream検査、公開後に
+            # materializeする読み戻しを行う
+            "includes": ["S", "stream-verify", "R"],
+        },
         "R": {**r_timing, "hwm_kib_after": proc_status_kib("self", "VmHWM")},
     }
 
@@ -849,15 +855,36 @@ def summarize(report: dict) -> dict[str, object]:
     c1_growth = growth[C1]
     established = c1_growth is not None and c1_growth > 0
     summary["retained_memory"] = "MEASURED" if established else "NOT-ESTABLISHED"
+    mean_c1_wall = summary["capture_overhead_wall_seconds"]["total_C1"] / len(pairs)
+    # #605: 計画（#600改訂2a）の式 2 × N × (G1の平均 + W / 保持半荘数)。WはSと
+    # 書き出し後の検査・読み戻しを含むので、S・Rを足さない。完了した報告で段階2の
+    # Wがある場合だけ確立とする
+    w_per_hanchan = None
+    if report.get("status") == STATUS_COMPLETED and phase2 and phase2.get("hanchans"):
+        w_per_hanchan = phase2["W"]["wall_seconds"] / phase2["hanchans"]
     extrapolation = {}
     for hanchans in EXTRAPOLATION_HANCHANS:
         item: dict[str, object] = {
-            "kind": "calculation only; safety factor applied; not a guarantee",
-            "serial_wall_seconds_C1": summary["capture_overhead_wall_seconds"][
-                "total_C1"
-            ]
-            / len(pairs)
-            * hanchans,
+            "kind": (
+                "calculation only; not a guarantee; the safety factor is applied "
+                "to planned_wall_seconds_C1, retained_rss_kib and stored_bytes only"
+            ),
+            "serial_wall_seconds_C1": mean_c1_wall * hanchans,
+            "serial_wall_seconds_C1_note": (
+                "raw: total C1 wall / pairs x N; no safety factor and no phase-2 W"
+            ),
+            "planned_wall_seconds_C1": (
+                EXTRAPOLATION_SAFETY * hanchans * (mean_c1_wall + w_per_hanchan)
+                if w_per_hanchan is not None
+                else None
+            ),
+            "planned_wall_status": (
+                "ESTABLISHED" if w_per_hanchan is not None else "NOT-ESTABLISHED"
+            ),
+            "planned_wall_note": (
+                "safety x N x (mean C1 wall per hanchan + phase-2 W / retained "
+                "hanchans); W includes S and its checks, so S and R are not added"
+            ),
             "retained_rss_kib": (
                 c1_growth * hanchans * EXTRAPOLATION_SAFETY if established else None
             ),
