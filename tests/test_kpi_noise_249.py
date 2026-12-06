@@ -17,6 +17,7 @@ tool = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(tool)
 
 FIRST = 931400
+SCRIPT_SHA = hashlib.sha256(_SCRIPT.read_bytes()).hexdigest()
 BONUS = (50, 10, -10, -30)
 
 
@@ -237,6 +238,11 @@ class StopTest(unittest.TestCase):
             ("OTHER_RON",) * 4,
             ("WIN", "DEAL_IN", "DEAL_IN", "OTHER_RON"),
             ("WIN", "DEAL_IN", "TSUMO_BY_OTHER", "OTHER_RON"),
+            ("WIN",) * 4,
+            ("WIN", "OTHER_RON", "OTHER_RON", "OTHER_RON"),
+            ("WIN", "WIN", "TSUMO_BY_OTHER", "TSUMO_BY_OTHER"),
+            ("WIN", "TSUMO_BY_OTHER", "TSUMO_BY_OTHER", "OTHER_RON"),
+            ("DEAL_IN", "DEAL_IN", "OTHER_RON", "OTHER_RON"),
         ):
             records = dataset()
             records[0]["rounds"][0]["outcomes"] = list(outcomes)
@@ -333,6 +339,153 @@ class StatisticsTest(unittest.TestCase):
             )
 
 
+class PublishTest(unittest.TestCase):
+    def _run(self, directory, out, **overrides):
+        path, digest = write(directory, dataset())
+        return tool.run(
+            path, digest, FIRST, 5, out, overrides.get("script", SCRIPT_SHA)
+        )
+
+    def test_write_failure_leaves_no_output_or_temp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out.json"
+            original = tool.os.fsync
+
+            def fail(_):
+                raise OSError("disk full")
+
+            tool.os.fsync = fail
+            try:
+                with self.assertRaises(tool.Stop):
+                    self._run(directory, out)
+            finally:
+                tool.os.fsync = original
+            self.assertEqual(
+                [p.name for p in Path(directory).iterdir()], ["main.jsonl"]
+            )
+
+    def test_link_failure_leaves_no_output_or_temp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out.json"
+            original = tool.os.link
+
+            def fail(*_):
+                raise OSError("cannot link")
+
+            tool.os.link = fail
+            try:
+                with self.assertRaises(tool.Stop):
+                    self._run(directory, out)
+            finally:
+                tool.os.link = original
+            self.assertEqual(
+                [p.name for p in Path(directory).iterdir()], ["main.jsonl"]
+            )
+
+    def test_output_created_between_check_and_publish_is_kept(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out.json"
+            out.write_text("keep", encoding="utf-8")
+            with self.assertRaises(tool.Stop):
+                tool.publish(out, "{}", time.monotonic() + 60)
+            self.assertEqual(out.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(
+                sorted(p.name for p in Path(directory).iterdir()), ["out.json"]
+            )
+
+    def test_deadline_before_publish_leaves_no_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out.json"
+            with self.assertRaises(tool.Stop):
+                tool.publish(out, "{}", time.monotonic() - 1)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            original = tool.WALL_LIMIT_SECONDS
+            tool.WALL_LIMIT_SECONDS = -1
+            try:
+                with self.assertRaises(tool.Stop):
+                    self._run(directory, out)
+            finally:
+                tool.WALL_LIMIT_SECONDS = original
+            self.assertFalse(out.exists())
+
+    def test_script_hash_mismatch_stops(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out.json"
+            with self.assertRaises(tool.Stop):
+                self._run(directory, out, script="0" * 64)
+            self.assertFalse(out.exists())
+
+    def test_output_records_the_script_hash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out.json"
+            self._run(directory, out)
+            document = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(document["script"]["sha256"], SCRIPT_SHA)
+            self.assertIn("Descriptive only", document["protocol"]["interpretation"])
+
+
+class CostTableTest(unittest.TestCase):
+    def _arms(self, classical, wait, valid=(100, 100)):
+        def kpis(required, blocks_valid):
+            return {
+                kpi: {
+                    "status": "ESTABLISHED" if required else "NOT-ESTABLISHED: zero SD",
+                    "blocks_valid": blocks_valid,
+                    "blocks_total": 100,
+                    "required_blocks": (
+                        {str(d): required for d in tool.EFFECT_GRID[kpi]}
+                        if required
+                        else {}
+                    ),
+                }
+                for kpi in tool.KPIS
+            }
+
+        return {
+            "classical": {"kpis": kpis(classical, valid[0])},
+            "wait": {"kpis": kpis(wait, valid[1])},
+        }
+
+    def test_one_side_not_established_keeps_the_other(self):
+        table = tool.cost_table(self._arms(100, None))
+        entry = table["D"]["1.0"]
+        self.assertEqual(entry["comparisons"]["classical"]["hanchan_if_all_valid"], 500)
+        self.assertIsNone(entry["comparisons"]["wait"]["required_valid_blocks"])
+        self.assertIn("NOT-ESTABLISHED", entry["both_comparisons"]["note"])
+
+    def test_both_valid_uses_the_max_times_nine(self):
+        table = tool.cost_table(self._arms(100, 40))
+        entry = table["D"]["1.0"]["both_comparisons"]
+        self.assertEqual(entry["required_valid_blocks"], 100)
+        self.assertEqual(entry["hanchan_if_all_valid"], 900)
+
+    def test_valid_fraction_gives_a_separate_total_estimate(self):
+        table = tool.cost_table(self._arms(100, 100, valid=(80, 50)))
+        entry = table["tenpai_at_draw"]["0.5"]
+        self.assertEqual(entry["comparisons"]["classical"]["hanchan_if_all_valid"], 500)
+        self.assertEqual(
+            entry["comparisons"]["classical"][
+                "estimated_total_blocks_at_valid_fraction"
+            ],
+            125,
+        )
+        self.assertEqual(
+            entry["comparisons"]["wait"]["estimated_total_blocks_at_valid_fraction"],
+            200,
+        )
+        self.assertEqual(
+            entry["both_comparisons"]["estimated_hanchan_at_valid_fraction"], 1800
+        )
+        self.assertEqual(entry["both_comparisons"]["hanchan_if_all_valid"], 900)
+
+    def test_equal_values_give_exactly_zero_sd(self):
+        deadline = time.monotonic() + 60
+        values = [(i, 0.1 + 0.2) for i in range(7)]
+        result = tool.summarize_kpi("D", values, 7, deadline, random.Random(1))
+        self.assertEqual(result["sd"], 0.0)
+        self.assertEqual(result["status"], "NOT-ESTABLISHED: zero SD")
+
+
 class RunTest(unittest.TestCase):
     def test_end_to_end_and_determinism(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -340,7 +493,7 @@ class RunTest(unittest.TestCase):
             outputs = []
             for name in ("a.json", "b.json"):
                 out = Path(directory) / name
-                summary = tool.run(path, digest, FIRST, 5, out)
+                summary = tool.run(path, digest, FIRST, 5, out, SCRIPT_SHA)
                 outputs.append(json.loads(out.read_text(encoding="utf-8")))
             for document in outputs:
                 document.pop("wall_seconds")
@@ -364,10 +517,16 @@ class RunTest(unittest.TestCase):
                 )
                 zero = kpis["tenpai_at_draw"]["zero_denominator_blocks"]
                 self.assertEqual(zero["either"], 0)
-            both = document["cost"]["D"]["1.0"]
-            expected = max(both["required_blocks"].values())
-            self.assertEqual(both["blocks_both_comparisons"], expected)
-            self.assertEqual(both["hanchan_both_comparisons"], expected * 9)
+            entry = document["cost"]["D"]["1.0"]
+            expected = max(
+                arm["required_valid_blocks"] for arm in entry["comparisons"].values()
+            )
+            self.assertEqual(
+                entry["both_comparisons"]["required_valid_blocks"], expected
+            )
+            self.assertEqual(
+                entry["both_comparisons"]["hanchan_if_all_valid"], expected * 9
+            )
             self.assertEqual(summary["source"]["blocks_per_comparison"], 5)
 
     def test_existing_output_stops_without_overwrite(self):
@@ -376,7 +535,7 @@ class RunTest(unittest.TestCase):
             out = Path(directory) / "out.json"
             out.write_text("keep", encoding="utf-8")
             with self.assertRaises(tool.Stop):
-                tool.run(path, digest, FIRST, 5, out)
+                tool.run(path, digest, FIRST, 5, out, SCRIPT_SHA)
             self.assertEqual(out.read_text(encoding="utf-8"), "keep")
 
     def test_stop_leaves_no_output(self):
@@ -384,11 +543,11 @@ class RunTest(unittest.TestCase):
             path, digest = write(directory, dataset()[:-1])
             out = Path(directory) / "out.json"
             with self.assertRaises(tool.Stop):
-                tool.run(path, digest, FIRST, 5, out)
+                tool.run(path, digest, FIRST, 5, out, SCRIPT_SHA)
             self.assertFalse(out.exists())
             path, _ = write(directory, dataset(), name="other.jsonl")
             with self.assertRaises(tool.Stop):
-                tool.run(path, "0" * 64, FIRST, 5, out)
+                tool.run(path, "0" * 64, FIRST, 5, out, SCRIPT_SHA)
             self.assertFalse(out.exists())
 
     def test_main_returns_nonzero_on_stop(self):
@@ -401,6 +560,8 @@ class RunTest(unittest.TestCase):
                     str(path),
                     "--expected-sha256",
                     "0" * 64,
+                    "--expected-script-sha256",
+                    SCRIPT_SHA,
                     "--first-seed",
                     str(FIRST),
                     "--seeds",

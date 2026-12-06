@@ -25,6 +25,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import sys
 import time
@@ -104,6 +105,8 @@ def load_records(path: Path, expected_sha256: str):
     if size > MAX_INPUT_BYTES:
         raise Stop(f"input is {size} bytes, over the {MAX_INPUT_BYTES} byte limit")
     data = path.read_bytes()
+    if len(data) != size or len(data) > MAX_INPUT_BYTES:
+        raise Stop(f"input read {len(data)} bytes, expected {size}")
     digest = hashlib.sha256(data).hexdigest()
     if digest != expected_sha256.lower():
         raise Stop(f"SHA-256 mismatch: {digest} != {expected_sha256.lower()}")
@@ -141,12 +144,20 @@ def _validate_round(row, where):
         if abortive != SEAT_COUNT:
             raise Stop(f"{where}: abortive draw is not for all seats")
     else:
-        if "WIN" not in outcomes:
-            raise Stop(f"{where}: decided round without a winner")
-        if outcomes.count("DEAL_IN") > 1:
-            raise Stop(f"{where}: more than one dealer-in seat")
-        if "DEAL_IN" in outcomes and "TSUMO_BY_OTHER" in outcomes:
-            raise Stop(f"{where}: ron and tsumo in one round")
+        wins = outcomes.count("WIN")
+        if "DEAL_IN" in outcomes:
+            # ron: 1..3 winners, exactly one dealer-in seat, the others OTHER_RON
+            if (
+                outcomes.count("DEAL_IN") != 1
+                or not 1 <= wins <= SEAT_COUNT - 1
+                or outcomes.count("OTHER_RON") != SEAT_COUNT - 1 - wins
+                or "TSUMO_BY_OTHER" in outcomes
+            ):
+                raise Stop(f"{where}: inconsistent ron round")
+        else:
+            # tsumo: one winner and three TSUMO_BY_OTHER
+            if wins != 1 or outcomes.count("TSUMO_BY_OTHER") != SEAT_COUNT - 1:
+                raise Stop(f"{where}: inconsistent tsumo round")
 
 
 def _validate_record(record, where):
@@ -332,6 +343,8 @@ def chi2_quantile(probability: float, degrees: int) -> float:
 
 def _mean_sd(values):
     count = len(values)
+    if all(value == values[0] for value in values):
+        return values[0], (None if count < 2 else 0.0)
     mean = math.fsum(values) / count
     if count < 2:
         return mean, None
@@ -498,45 +511,119 @@ def analyze(by_key, block_seeds, deadline):
 
 
 def cost_table(per_arm):
-    """Hanchan counts (and an assumed CPU-time figure) for the required block numbers."""
+    """Required blocks and hanchan counts per comparison, and for both together.
+
+    Each comparison is reported on its own; the two-comparison figure needs both.  The
+    hanchan counts assume every generated block is valid.  ``valid_fraction`` (valid
+    blocks / blocks of this source) gives a separate total-block estimate for KPIs that
+    drop blocks with a zero denominator; the grid and formula are not changed by it.
+    """
     table = {}
     for kpi in KPIS:
         table[kpi] = {}
         for delta in EFFECT_GRID[kpi]:
             key = str(delta)
-            needed = {
-                arm: per_arm[arm]["kpis"][kpi].get("required_blocks", {}).get(key)
-                for arm in COMPARISONS
-            }
-            entry = {"required_blocks": needed}
-            if all(value is not None for value in needed.values()):
-                both = max(needed.values())
-                entry["hanchan_one_comparison"] = {
-                    arm: needed[arm] * HANCHAN_PER_BLOCK_ONE for arm in COMPARISONS
+            arms = {}
+            for arm in COMPARISONS:
+                summary = per_arm[arm]["kpis"][kpi]
+                needed = summary.get("required_blocks", {}).get(key)
+                if needed is None:
+                    arms[arm] = {
+                        "required_valid_blocks": None,
+                        "note": "NOT-ESTABLISHED: " + summary["status"],
+                    }
+                    continue
+                fraction = summary["blocks_valid"] / summary["blocks_total"]
+                total = math.ceil(needed / fraction)
+                arms[arm] = {
+                    "required_valid_blocks": needed,
+                    "hanchan_if_all_valid": needed * HANCHAN_PER_BLOCK_ONE,
+                    "assumed_cpu_hours_if_all_valid": needed
+                    * HANCHAN_PER_BLOCK_ONE
+                    * ASSUMED_CPU_SECONDS_PER_HANCHAN
+                    / 3600.0,
+                    "valid_fraction": fraction,
+                    "estimated_total_blocks_at_valid_fraction": total,
+                    "estimated_hanchan_at_valid_fraction": total
+                    * HANCHAN_PER_BLOCK_ONE,
                 }
-                entry["blocks_both_comparisons"] = both
-                entry["hanchan_both_comparisons"] = both * HANCHAN_PER_BLOCK_BOTH
-                entry["assumed_cpu_hours_both"] = (
-                    both
+            entry = {"comparisons": arms}
+            if all(arm["required_valid_blocks"] is not None for arm in arms.values()):
+                both = max(arm["required_valid_blocks"] for arm in arms.values())
+                total = max(
+                    arm["estimated_total_blocks_at_valid_fraction"]
+                    for arm in arms.values()
+                )
+                entry["both_comparisons"] = {
+                    "required_valid_blocks": both,
+                    "hanchan_if_all_valid": both * HANCHAN_PER_BLOCK_BOTH,
+                    "assumed_cpu_hours_if_all_valid": both
                     * HANCHAN_PER_BLOCK_BOTH
                     * ASSUMED_CPU_SECONDS_PER_HANCHAN
-                    / 3600.0
-                )
+                    / 3600.0,
+                    "estimated_total_blocks_at_valid_fraction": total,
+                    "estimated_hanchan_at_valid_fraction": total
+                    * HANCHAN_PER_BLOCK_BOTH,
+                }
             else:
-                entry["note"] = "NOT-ESTABLISHED for at least one comparison"
+                entry["both_comparisons"] = {
+                    "note": "NOT-ESTABLISHED: at least one comparison has no required block count"
+                }
             table[kpi][key] = entry
     return table
 
 
-def run(input_path, expected_sha256, first_seed, seeds, output_path):
+def _script_sha256() -> str:
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+def publish(output: Path, text: str, deadline: float):
+    """Write-once publish: a private temp file, then a no-overwrite hard link.
+
+    Only the temp file this call created is ever removed; an existing ``output`` is never
+    touched.  Any failure leaves no ``output`` behind.
+    """
+    temporary = output.with_name(f"{output.name}.partial-{os.getpid()}")
+    try:
+        try:
+            with temporary.open("x", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            _check_deadline(deadline)
+            os.link(temporary, output)
+        except FileExistsError as error:
+            raise Stop(f"output already exists: {output}") from error
+        except (OSError, UnicodeError) as error:
+            raise Stop(f"cannot write the output ({error})") from error
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise Stop(
+                f"cannot remove the temporary file {temporary} ({error})"
+            ) from error
+
+
+def run(
+    input_path, expected_sha256, first_seed, seeds, output_path, expected_script_sha256
+):
     started = time.monotonic()
     deadline = started + WALL_LIMIT_SECONDS
+    script_sha256 = _script_sha256()
+    if script_sha256 != expected_script_sha256.lower():
+        raise Stop(f"script SHA-256 mismatch: {script_sha256}")
     output = Path(output_path)
     if output.exists():
         raise Stop(f"output already exists: {output}")
     digest, size, records = load_records(Path(input_path), expected_sha256)
+    _check_deadline(deadline)
     by_key, block_seeds = index_records(records, first_seed, seeds)
+    _check_deadline(deadline)
     per_arm = analyze(by_key, block_seeds, deadline)
+    _check_deadline(deadline)
     summary = {
         "source": {
             "path_name": Path(input_path).name,
@@ -546,6 +633,7 @@ def run(input_path, expected_sha256, first_seed, seeds, output_path):
             "seeds": [block_seeds[0], block_seeds[-1]],
             "blocks_per_comparison": len(block_seeds),
         },
+        "script": {"sha256": script_sha256},
         "protocol": {
             "issue": "lisbun/lisjong-arena#615",
             "units": UNIT,
@@ -561,17 +649,24 @@ def run(input_path, expected_sha256, first_seed, seeds, output_path):
                 "rng_seed": BOOTSTRAP_RNG_SEED,
             },
             "blocks_of_the_two_comparisons_share_the_control": True,
+            "interpretation": (
+                "Descriptive only. The chi-square SD interval assumes normally distributed "
+                "block differences and is conditional on the valid blocks; required block "
+                "counts are for assumed true effects (two-sided 5%, power 80%, normal "
+                "approximation), not observed effects; bootstrap intervals and correlations "
+                "are exploratory. Two comparisons share one control per seed."
+            ),
         },
         "comparisons": per_arm,
         "cost": cost_table(per_arm),
         "wall_seconds": time.monotonic() - started,
     }
     try:
-        text = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False)
+        text = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     except ValueError as error:
         raise Stop(f"non-finite value in the summary ({error})") from error
-    with output.open("x", encoding="utf-8") as handle:
-        handle.write(text + "\n")
+    _check_deadline(deadline)
+    publish(output, text, deadline)
     return summary
 
 
@@ -579,6 +674,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", required=True)
     parser.add_argument("--expected-sha256", required=True)
+    parser.add_argument("--expected-script-sha256", required=True)
     parser.add_argument("--first-seed", type=int, required=True)
     parser.add_argument("--seeds", type=int, required=True)
     parser.add_argument("--output", required=True)
@@ -590,8 +686,9 @@ def main(argv=None) -> int:
             arguments.first_seed,
             arguments.seeds,
             arguments.output,
+            arguments.expected_script_sha256,
         )
-    except Stop as stop:
+    except (Stop, OSError, UnicodeError) as stop:
         print(f"STOP: {stop}", file=sys.stderr)
         return 2
     print(f"wrote {arguments.output}")
