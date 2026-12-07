@@ -20,7 +20,7 @@ resume・reuseがないことは#464の文書のとおりで、ここでは繰�
 | 予約 | owner `lisbun/lisjong#285`、protocol `riichi-wait-v2-formal-test-285-v1`、population `riichi-wait-v2-formal-test-285-200-hanchan`、split `TEST200`。`arena_revision`は実行するmerge commit |
 | 使用済み範囲 | #473の一覧に 937000..937199（lisjong#260）、938000..938015（#476）、939000..939399（#475）、940000..940229（RETIRED #503）を加えたもの |
 | Policy / rule | `PlacementAwareSpeedCallPolicy`（Champion）×4、`RuleSet.default()` |
-| runtime | `LISJONG_SHANTEN_BACKEND=rust`、[現行pin](lisjong-native-wheel-current.md)（lisjong `f4cb807`、wheel `2924a3ec…8d1c`）、lisjong-engine `91af75e` |
+| runtime | `LISJONG_SHANTEN_BACKEND=rust`、#598のpin（lisjong `f4cb807`、wheel `2924a3ec…8d1c`。bootstrapが凍結し、Arena #621で現行pinが`c0bf758`へ移った後も変えない）、lisjong-engine `91af75e`。実行するArena revisionはpinが`f4cb807`のもの（実行票で40桁を固定し、prologueが実行時に検査する） |
 | worker | 32固定 |
 
 ## producer identity

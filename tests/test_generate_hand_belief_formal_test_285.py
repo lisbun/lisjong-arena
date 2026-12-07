@@ -625,27 +625,47 @@ class BootstrapTest(unittest.TestCase):
 
 
 class BootstrapPinTest(unittest.TestCase):
-    def test_the_bootstrap_holds_the_current_pins_and_this_generator(self) -> None:
+    """#285 stays on its frozen pins (option 2 in lisjong-arena #621).
+
+    The bootstrap runs from an Arena revision whose pyproject still holds these
+    pins; the prologue checks that at run time, so the current tree may move on.
+    """
+
+    FROZEN = {
+        "FROZEN_LISJONG_REVISION": "f4cb807b317517c4bbdbbc5c47837639163cc585",
+        "FROZEN_ENGINE_REVISION": "91af75e3aa11520c3b0543719dc74bb4c517ee06",
+        "WHEEL_SHA256": (
+            "2924a3ec2c052a549b0a18aa65d3a9119bb8a9f60688a1f2a47a4c6449008d1c"
+        ),
+    }
+
+    def test_the_bootstrap_holds_the_frozen_pins_and_this_generator(self) -> None:
         text = (_ROOT / BOOTSTRAP).read_text(encoding="utf-8")
-        pyproject = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        current = (_ROOT / "docs" / "lisjong-native-wheel-current.md").read_text(
-            encoding="utf-8"
-        )
 
         def value(name):
             return re.search(rf'^{name}="([^"]*)"$', text, re.MULTILINE).group(1)
 
-        self.assertIn(f'lisjong.git@{value("FROZEN_LISJONG_REVISION")}"', pyproject)
-        self.assertIn(
-            f'lisjong-engine.git@{value("FROZEN_ENGINE_REVISION")}"', pyproject
-        )
-        self.assertIn(f"`{value('WHEEL_SHA256')}`", current)
-        self.assertIn(f"`{value('FROZEN_LISJONG_REVISION')}`", current)
+        for name, frozen in self.FROZEN.items():
+            self.assertEqual(value(name), frozen, name)
         self.assertEqual(
             value("GENERATOR"), "scripts/generate_hand_belief_formal_test_285.py"
         )
         self.assertIn(f"REQUIRED_WORKERS={formal.REQUIRED_WORKERS}", text)
         self.assertIn(f"UNIT_COUNT={formal.UNIT_COUNT}", text)
+
+    def test_the_prologue_checks_the_frozen_pins_at_run_time(self) -> None:
+        prologue = (
+            _ROOT / "scripts" / "aws" / "measurement-source-prologue.sh"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            'grep -q "lisjong.git@$FROZEN_LISJONG_REVISION" "$REPO_DIR/pyproject.toml"',
+            prologue,
+        )
+        self.assertIn(
+            'grep -q "lisjong-engine.git@$FROZEN_ENGINE_REVISION" '
+            '"$REPO_DIR/pyproject.toml"',
+            prologue,
+        )
 
 
 if __name__ == "__main__":

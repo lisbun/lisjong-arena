@@ -81,8 +81,12 @@ from .exploration_token import EXPLORATION_TOKEN_IDENTITY, exploration_token
 OUTCOME_SOURCE_SCHEMA = "arena-offense-l0.3-focal-outcome-source-v1"
 OUTCOME_SOURCE_KIND = "focal-outcome-source-record"
 FOCAL_ROTATION_RULE = "lisjong-arena-l0.3-focal-seat-game-ordinal-mod-4-v1"
-PINNED_LISJONG_REVISION = "f4cb807b317517c4bbdbbc5c47837639163cc585"
+PINNED_LISJONG_REVISION = "c0bf758d30696296839d67bad9ad4b95b4385651"
 """このproducerが準拠するlisjong consumer（project pinと一致させる）。
+
+Arena #621でオーラスの着順変化による押し引き候補（lisjong #387）を含む``c0bf758``へ追随した。
+``f4cb807..c0bf758``の``outcome_source.py``は不変。このproducerのschema・wire・
+明示的な拒否は変えない。
 
 Arena #598で通常ツモ補正のV1・p・単位補正（lisjong #391）を含む``f4cb807``へ追随した。
 ``e7156ee..f4cb807``の``outcome_source.py``は不変。このproducerのschema・wire・

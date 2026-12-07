@@ -63,15 +63,15 @@ RECORDED_BACKENDS = (PYTHON_BACKEND, RUST_BACKEND)
 EXECUTION_BACKENDS = (RUST_BACKEND,)
 """Backends that new execution accepts (#531)."""
 
-EXPECTED_LISJONG_REVISION = "f4cb807b317517c4bbdbbc5c47837639163cc585"
-"""lisjong#392 merge on ``main`` (draw-correction V1 / p / unit correction of lisjong#391
+EXPECTED_LISJONG_REVISION = "c0bf758d30696296839d67bad9ad4b95b4385651"
+"""lisjong#397 merge on ``main`` (all-last placement candidates of lisjong#387
 included); the project pin and the wheel build source."""
 
 EXPECTED_WHEEL_FILENAME = "lisjong_native-0.1.0-cp314-cp314-manylinux_2_28_x86_64.whl"
 EXPECTED_WHEEL_SHA256 = (
-    "2924a3ec2c052a549b0a18aa65d3a9119bb8a9f60688a1f2a47a4c6449008d1c"
+    "7f7ed6cdbf728685c92c296808c3b6f339130339022f619602284a5bc0cc0d76"
 )
-"""``lisjong-native-wheel-<revision>`` artifact of lisjong CI run 46147989425
+"""``lisjong-native-wheel-<revision>`` artifact of lisjong CI run 47668879485
 (push to ``main``)."""
 
 EXPECTED_NATIVE_API_VERSION = 3

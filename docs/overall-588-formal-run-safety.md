@@ -149,7 +149,12 @@ the outer bound; this needs its own approval and budget.
   #598 moved the pin to f4cb807b317517c4bbdbbc5c47837639163cc585; the `src`
   difference adds one Heuristic candidate module (lisjong #384), its export and
   the offline `lisjong.draw_correction` module (lisjong #391), so the Champion
-  policies are again unchanged
+  policies are again unchanged.
+  #621 moved the pin to c0bf758d30696296839d67bad9ad4b95b4385651; the `src`
+  difference adds one Heuristic candidate module (lisjong #387) and its export,
+  and lisjong #285's riichi-wait v2 learning modules with two behaviour-preserving
+  refactors (`hand_belief_accuracy.s1_scope_seat`,
+  `riichi_deal_in_estimator.seat_view`), so the Champion policies are unchanged
 - 8 workers; M1/R1 manifest and weights SHA-256 from #583 / #127 (the v2 lock
   re-hashes them before and after the run)
 - the supervisor SHA-256 (in the receipt)
