@@ -100,12 +100,13 @@ def produce(lock, plan, role, env_sha):
         seat_assignments,
         sources,
     )
+    from lisjong_engine.seat import Seat
+
     from lisjong_arena.draw_correction import paired_run
     from lisjong_arena.heuristic_candidate_engine_aabb.record_store import (
         RecordBindings,
         write_kyoku_records,
     )
-    from lisjong_engine.seat import Seat
 
     raw = Path(lock["raw"])
     clock = Path(lock["evidence"]) / "game-clock"
@@ -213,6 +214,7 @@ def verify_split(lock, plan, role, receipt, env_sha):
         seat_assignments,
         verify_schedule,
     )
+
     from lisjong_arena.draw_correction.paired_run import verify_paired_split
     from lisjong_arena.heuristic_candidate_engine_aabb.record_store import (
         RecordBindings,
@@ -334,6 +336,7 @@ def economic_signal(summary, diag, comparable):
 
 def stage(name, lock, receipts):
     from calibration_623_stages import runtime
+
     from lisjong_arena.draw_correction.analysis import analyze_correction
     from lisjong_arena.draw_correction.join import join_paired
     from lisjong_arena.draw_correction.kappa import (
