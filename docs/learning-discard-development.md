@@ -165,7 +165,8 @@ cd /abs/lisjong-learning && cargo build --locked && cargo build --release --lock
 - Aの判断時間には親の比較呼び出しとworkerの往復が入る。合成fixtureでは判断時間の席平均がA・Bとも約35〜115 ms / 判断で、worker CPUは1半荘・1 workerあたり約5〜10 ms。速度の比較に使わない。
 - `parent_disagreement_rate` は親と違う行動を選んだ割合で、行動の良し悪しではない。
 - 合成モデル（Learningの`adapters/synthetic.py`）の結果は配線の確認にだけ使う。
-- workerの`peak_rss_bytes`は上限値（§3）。R0では46〜243 MiBで、起動元の半荘processのpeakとほぼ同じだった。
+- workerの`peak_rss_bytes`は上限値（§3）。R0では46〜243 MiBで、各値はworkerを起動した時点までの起動元
+  （spawn worker）processのpeak（最初の半荘では46 MiB、以降は1つ前の半荘までのpeak）と一致した。
   worker自身のメモリとして読まない。
 
 ## 6. テスト
