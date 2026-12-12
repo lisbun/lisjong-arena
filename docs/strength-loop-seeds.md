@@ -1,5 +1,7 @@
 # Strength Loopのseed予約準備（#480）
 
+> **凍結** — [Project #97](https://github.com/lisbun/lisjong-project/issues/97)に集約。#480 / #481の未達は履歴。予約・live接続・完走を現在の作業にしない。通常のseed authority保護は維持する。
+
 Owner: Arena。[#480](https://github.com/lisbun/lisjong-arena/issues/480)の途中成果。
 `python -m lisjong_arena.strength_loop_seeds`は既存Seed Registryへ渡すS1/S2の予約要求を
 機械生成し、workflow実行後のallocationを照合する。workflow dispatch、対局、commit、

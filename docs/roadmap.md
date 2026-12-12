@@ -2,7 +2,7 @@
 
 ## 目的
 
-`lisjong-arena` は、lisjongのPolicy / agentをconcrete environmentで実行・観測し、そのdecision qualityやgame performanceをcontrolled / reproducibleな条件で比較・評価する基盤である。
+`lisjong-arena` は両AIの実行・観測・比較を担当する。Heuristicと既存Learningはlisjong、新規Learningはlisjong-learningが担当する。既存のlisjong接続は再利用候補で、新たな接続方法は未決。
 
 長期的なtarget trackは次の2つとする。
 
@@ -16,11 +16,11 @@ Execution / Observation Track
              +------------------------------+
              |                              |
              v                              v
-        lisjong Learning              Evaluation Track
+        AI owner / Learning              Evaluation Track
         candidate generation          reproducible comparison
 ```
 
-historical / already-locked Arena Learning implementationはpreservation / referenceとして残せるが、新しいcanonical Learning capabilityは`lisjong`が所有する。
+Arena内の既存学習実装は履歴・参照・固定済み実験用として保持する。
 
 lisjong ecosystem全体のrepository責務と依存方向は[`lisjong-project`](https://github.com/lisbun/lisjong-project)を正本とし、Arena固有の詳細ownershipは[`docs/architecture.md`](architecture.md)を正本とする。
 
@@ -29,7 +29,7 @@ lisjong ecosystem全体のrepository責務と依存方向は[`lisjong-project`](
 ## Roadmap principles
 
 - Execution / ObservationとEvaluationを分離する
-- lisjong Learning semanticsとArena execution / evaluationを分離する
+- AI owner / Learning semanticsとArena execution / evaluationを分離する
 - historical Learning codeがArenaにあることだけでcanonical ownershipを決めない
 - one bounded experiment = one primary research questionを優先する
 - purpose-specific implementation before generic framework
@@ -103,13 +103,13 @@ raw recordはtraining datasetそのものではない。
 ```text
 raw execution / decision record
         |
-        +--> lisjong Learning materialization
+        +--> AI owner / Learning materialization
         +--> offline diagnostic
         `--> viewer / replay consumer
 ```
 
 Arena source recordはplayer-safe observation / action / provenanceを保持し、
-feature / label / dataset semanticsは`lisjong`側でmaterializeする。
+feature / label / dataset semanticsは該当AI側でmaterializeする。
 project-wide canonical `GameRecord`を先に発明しない。
 
 standard RiichiEnv local executionでは、completed same-process inspectionから
@@ -119,9 +119,9 @@ versioned local bundleを作り、strict loaderでcross-process readbackする�
 この能力を理由に、all backend共通record、database、registry、random-access replayへ
 自動拡張しない。
 
-## lisjong Learning interaction
+## Learningとの接続
 
-candidate generationのcanonical ownerは`lisjong`であり、Arenaのtarget trackには含めない。
+候補生成は各AI ownerが担当し、Arenaの実行・評価と分ける。
 
 ```text
 Arena Execution / Observation
@@ -130,7 +130,7 @@ Arena Execution / Observation
 player-safe source record / provenance
         |
         v
-lisjong Learning
+AI owner / Learning
 feature / dataset / teacher / training / model / inference
         |
         v
@@ -141,7 +141,7 @@ Arena Evaluation
 ```
 
 Arenaは、必要なconcrete populationを実行してplayer-safe source evidenceを取得し、
-lisjong側のLearning entry pointをoperationalにhostできる。ただしhost locationは
+該当AIのLearning entry pointをoperationalにhostできる。ただしhost locationは
 feature meaning、dataset split semantics、teacher / label、training objective、
 model artifact、inference contractのownershipを変更しない。
 
@@ -152,7 +152,7 @@ historical / already-locked experimentの再現・完了・referenceとして保
 
 ### Cheap evidence first
 
-高コストevaluationへ進む前に、lisjong側のLearning objectiveに対応したcheap
+高コストevaluationへ進む前に、該当AIのLearning objectiveに対応したcheap
 diagnosticが定義されている場合は利用できる。Arenaはその測定を実行・保持できるが、
 metric definitionやsemantic thresholdのcanonical ownerにはならない。
 
@@ -178,21 +178,21 @@ hand progression
 
 これは永久固定の学習順序ではなく、cheap / interpretableなfailure localizationを
 優先するためのproject principleである。具体的なcurriculum / dataset / objectiveは
-`lisjong`が所有する。
+該当AI ownerが管理する。
 
 ### Learning scaling
 
 large dataset、larger model、HPO、self-play league、distributed training、
 cloud executionを先に固定しない。small bounded experimentで情報価値を確認し、
 measured bottleneckが出た場合だけscaleする。Arenaがcloud executionをhostしても、
-Learning semanticsのownerは`lisjong`のままである。
+学習・推論の意味は各AI ownerが管理する。
 
 ## Track 2 — Evaluation
 
 このtrackはcandidate / Policy performanceのcontrolled evidenceを提供する。
 
 ```text
-lisjong candidate / existing Policy
+AI candidate / existing Policy
         |
         v
 locked evaluation plan
@@ -225,7 +225,7 @@ bounded interpretation
 - external benchmark
 - external competitor orchestration
 
-Evaluationはcandidate generation conditionを所有しない。結果を見てtraining conditionを変える場合は`lisjong`側のnew candidate / new experimentとして扱う。
+Evaluationはcandidate generation conditionを所有しない。結果を見てtraining conditionを変える場合は該当AI側のnew candidate / new experimentとして扱う。
 
 ### Multi-fidelity evaluation
 
@@ -293,7 +293,7 @@ always-on infrastructure、generic scheduler、Kubernetes等を先行要件に�
 Arena Execution / retained source evidence
         |
         v
-lisjong Learning
+AI owner / Learning
 candidate / diagnostic evidence
         |
         v
@@ -324,11 +324,11 @@ historical / transitional Arena implementation
         `--> extract requirements / invariants
                  |
                  v
-           lisjong canonical Learning implementation
+           AI owner implementation
 ```
 
 canonicalization時はsemantics stability、consumer need、runtime dependency、
-model / feature / artifact versioning、compatibility policyを`lisjong`側で明示する。
+model / feature / artifact versioning、compatibility policyを該当AI側で明示する。
 Arenaはexecution / evaluation consumerとして必要なboundaryだけを要求する。
 
 ## HandBelief roadmap interaction
@@ -350,7 +350,7 @@ prediction quality improvementだけでPolicy strength improvementを主張し�
 
 ## Learned Policy roadmap interaction
 
-Learned Policyのcanonical feature / dataset / teacher / trainer / artifact / inferenceは`lisjong`で発展させる。
+新規Learningのfeature / dataset / teacher / trainer / artifact / inferenceはlisjong-learningで開発する。
 
 Arenaは次を担当する。
 
@@ -404,7 +404,9 @@ compute scaleは研究目標ではなく、selected experimentを成立させる
 measured needが出た場合の候補:
 
 - remote strength execution
-- automated Champion–Challenger orchestration
+
+旧Champion–Challengerの自律運用は[Project #97](https://github.com/lisbun/lisjong-project/issues/97)に集約・凍結。以下の自動化案は実装・起動の指示ではない。
+
 - small candidate search
 - self-play generation
 - historical champion league

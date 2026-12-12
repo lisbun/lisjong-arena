@@ -7,7 +7,9 @@ disable-model-invocation: true
 
 Perform a read-only preflight for Arena evaluation $0. Do not start the evaluation.
 
-Read `AGENTS.md` and the governing Issue/protocol, then verify only requirements that are actually specified, including as applicable:
+Use AGENTS.md and the governing Issue/protocol. For Policy strength or change-effect games, verify #439 same-run round records and the full development-input recovery check. For applicable artifact changes check C1 evidence. Verify independent populations, budget, STOP conditions and authorization separately. A PASS grants no execution rights.
+
+Check as applicable:
 - execution target and required merged revision
 - clean-worktree requirement
 - candidate and baseline identity
@@ -20,4 +22,4 @@ Read `AGENTS.md` and the governing Issue/protocol, then verify only requirements
 
 Treat application/protocol-level validation as authoritative. Claude Hooks are only operator-error guards and must not be treated as the research-integrity boundary.
 
-Report `PASS`, `BLOCKED`, or `NOT APPLICABLE` for each relevant item and list any command the user should run next. Do not execute the result-producing command.
+Report `PASS`, `BLOCKED`, or `NOT APPLICABLE` for each relevant item with evidence, gaps and the next authorized step. Do not execute the result-producing command.

@@ -1,5 +1,7 @@
 # Learning family昇格評価：engine AABB（`arena-learning-candidate-engine-aabb-v1`）
 
+> **既存L2a対旧Arm Y限定** — #573 STOP / INVALID後の[#582](https://github.com/lisbun/lisjong-arena/issues/582#issuecomment-6721820386)は完了。L2aがLearning Stable。以下のChampionは当時の役割。新規Learningにそのまま適用しない。bindingと固定契約は維持。
+
 Issue #562（設計lisjong#368、互換確認tool lisjong#369）。凍結済みL2a合成Policyなどの
 Learning候補を、current Learning Champion（#211 Arm Y）とlisjong-engine上の
 全6配置AABBで比べる、Learning family専用のprotocol・participant binding・lock・

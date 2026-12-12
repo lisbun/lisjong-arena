@@ -9,9 +9,9 @@ Protocol identity:
 arena-heuristic-candidate-engine-aabb-half-v1
 ```
 
-> Status: **仕様固定のみ**。実装、seed予約、AWS起動、対局実行、校正、wheel / pin変更、
-> Champion変更は行っていない。本書の仕様を満たす実装と校正が終わり、親#83のgateが
-> 完了するまで、このprotocolによる正式評価は開始しない。旧protocolへの自動fallbackもしない。
+> **現行の適用範囲** — [Project #83](https://github.com/lisbun/lisjong-project/issues/83)は具体的な正式event待ち。#452の仕様固定後、実装・限定校正と#531 Rust-only移行は完了。以下の「現Champion」は当時の比較上の役割を表す。既存のprotocol・family・同一revision・artifactなしの制限、旧lockと判定は変更しない。
+>
+> 棋力によるStable更新等の重要判断に限り、候補固有の適合性、J1 / N9の精度、J2の時計・監視・上限、P3・version gate・局記録・実行承認等を満たして開始する。旧protocolへの暗黙fallbackなし。採用版と同名mainの挙動同一性を差分・固定入力等で示せない場合は、比較対象と主張を限定する。
 >
 > 前提検証（[#472](https://github.com/lisbun/lisjong-arena/issues/472)、2026-10-21）: §12.2の
 > 未確認事項のうちN1〜N6とN8をfixtureと開発用試行で確認した。N7（固定C0のrevision間比較）は、
@@ -774,15 +774,15 @@ AGENTS.md「対局評価の実行前確認」と
 
 ## 12. 未確認・判断待ち・follow-up候補
 
-### 12.1 判断待ち（ユーザー）
+### 12.1 判断の適用範囲（#83）
 
 | # | 事項 | 決める時期 |
 | ---: | --- | --- |
 | J1 | block数Kと、その最小値 | 校正後、lock前 |
 | J2 | runnerのtimeoutとfail-safeの値 | 校正後 |
-| J3 | Python/Rust比較P2の規模（半荘数） | 実装Issue |
-| J4 | 対C0のeventと対現Championのeventを、候補ごとに両方行うか | project #83 / #84のgovernance |
-| J5 | Python/Rustが一致しない場合の正式backend | 不一致が出た時点 |
+| J3 | 旧P2比較規模は旧契約に保存 | Rust必須版は#531のversion gate |
+| J4 | 対C0・対Stableの両方を行う義務は廃止 | 目的に応じ事前固定。長期比較と採用判断の標本は分離 |
+| J5 | Rust必須版にPython fallbackなし | 旧版の再実行は当時の契約 |
 | J6 | 固定C0（lisjong `2a9debe`）を、より新しいrevisionの候補と比べるときの固定方法（N7、§14.6） | 対C0のeventを計画するとき |
 
 ### 12.2 未確認（fixture・調査で確かめる）

@@ -1,5 +1,7 @@
 # RR対Champion・通常ツモpoints補正の独立pilot実行票
 
+> **中止 / NOT-RUN / NOT-LAUNCHED** — [#625](https://github.com/lisbun/lisjong-arena/issues/625) はclosed / not planned。投資見送り。科学的NO-GOではない。[監視等の未解決指摘](https://github.com/lisbun/lisjong-arena/issues/625#issuecomment-7640721165)を保存し、以下の旧準備承認で再開・予約・追加準備を行わない。
+
 計画v1／DEVELOPMENT。準備担当はChatGPT Work、実機担当はClaude Code Local。計画PASSと準備承認を受けた。**現時点はNOT-LAUNCHED。** 科学用実行・実対局・予約は本人の別承認後とする。[判断表](https://github.com/lisbun/lisjong-project/issues/134#issuecomment-7519872372)・[独立レビュー](https://github.com/lisbun/lisjong-arena/issues/625#issuecomment-7519985949)・[子Issue](https://github.com/lisbun/lisjong-arena/issues/625)
 
 ## 実行物を分離する

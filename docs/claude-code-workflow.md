@@ -22,7 +22,7 @@ user-invokedとして実行する。
 | Skill | 引数 | 用途 |
 | --- | --- | --- |
 | `/implement-issue <issue-number>` | Issue番号 | `AGENTS.md`とIssueを読み、branch作成から実装、focused test、commit/push、PR作成・Ready化までを一連で行う |
-| `/self-review <issue-number>` | Issue番号 | 現在のbranch差分をmainと比較して独立review。fileを変更せず、blocking / non-blocking findingのみ報告する |
+| `/self-review <issue-number>` | Issue番号 | mainとの差分を読取専用で自己点検。blockingなしでも独立レビュー・CI・merge可否・Issue完了は別判定 |
 | `/address-review <pr-number>` | PR番号 | 既存PRのblocking review findingを、scopeを広げずに最小限修正しcommit/pushする |
 | `/finalize-pr <pr-number>` | PR番号 | 既存PRの最終pre-review検証（test証跡、Ruff、CI状況、未解決review）を確認し、mergeはしない |
 | `/evaluation-preflight <issue-number-or-protocol>` | Issue番号またはprotocol名 | costlyまたはresult-producingなArena評価実行の前に、protocol要件を read-only で検証する |
@@ -65,6 +65,8 @@ checker自身やworkflowを変更できる。
 
 ### 自律loop sessionの保護path（#479）
 
+[Project #97](https://github.com/lisbun/lisjong-project/issues/97)で旧loop運用は凍結。以下は既存保護の説明で、起動手順ではない。
+
 環境変数`LISJONG_LOOP_SESSION`が空でない値のsessionを自律loopのsessionとして
 扱う。値の内容は見ないため、`0`を設定してもloop sessionになる。loop sessionでは
 次のpathを変更（追加・変更・削除・rename）するcommitを拒否し、`gh pr create`前の
@@ -85,8 +87,7 @@ commit時は`-a`やpathspec指定の有無によらず、stage済みの変更と
 
 ## Hooksが担わないこと
 
-- **merge判定はHooksで静的にblockされない。** merge可否は`AGENTS.md`が
-  定めるユーザーの明示的承認に依存し、自動化されていない。
+- Hooksはmerge可否を保証しない。AGENTS.mdの#106の条件（同一headの必要CIとsemantic review、expected head、個別保留等）を確認する。
 - **research / one-shot evaluationのintegrity保証はHooksの責務ではない。**
   評価protocolのseed固定・duplicate layout・one-shot制約等はapplication /
   protocol code側で強制するものであり、`/evaluation-preflight`が行う確認も

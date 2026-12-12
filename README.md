@@ -19,13 +19,12 @@ player-safe / objective evidence
         +------------------------------+
         |                              |
         v                              v
-lisjong Learning                  Evaluation
+AI owner                          Evaluation
 candidate generation             matchup / seeds / rotation
 feature / dataset / training     metrics / artifact / provenance
 ```
 
-新しいcanonical Learning semantics / feature / dataset / teacher / trainer /
-model / inferenceは`lisjong`が所有します。Arena内の既存Learning実装は、
+[Project #75](https://github.com/lisbun/lisjong-project/issues/75)に沿って両AIの実行・観測・評価を担当します。新規Learningはlisjong-learning、Heuristicと既存Learningはlisjongが担当します。Arena内の既存Learning実装は、
 historical / already-locked experimentのpreservation / referenceとして残せます。
 
 重要な境界は次です。
@@ -68,10 +67,10 @@ Execution / observationはresearch hypothesisやPolicy comparison conclusionを�
 
 Arena内の既存dataset / trainer / model / checkpoint / diagnosticは、historical experimentまたはalready-locked workloadとして保持できます。
 
-新しいcanonical Learning capabilityは`lisjong`が所有します。
+学習と推論の意味は該当AI ownerが管理します。新規接続方式は未決です。
 
 ```text
-lisjong
+AI owner
     feature / dataset / teacher / training / artifact / inference
 
 lisjong-arena
@@ -174,7 +173,7 @@ omniscient game log    提供しない
 - [RiichiLab durable ranked game record](docs/durable-ranked-game-record.md)
 - [RiichiLab bounded server-log corpus](docs/riichilab-corpus.md)
 - [RiichiLab downstream reconstruction qualification](docs/riichilab-downstream-qualification.md)
-
+実戦参加、取得・保持、学習、再配布は個別に確認します。[Project #86](https://github.com/lisbun/lisjong-project/issues/86)の新規取得はHOLDです。新条件の実際の切替・対局終了時刻・帰属・取得負荷・再構築互換性を照合し、旧ログや外部weightに拡張しません。実戦は解決後のpin・profile・Policy・公開条件と個別承認を確認してから開始します。
 runtime participation、corpus acquisition、downstream ML qualificationは別責務です。technical accessibilityだけからML利用・redistribution permissionを推定しません。
 
 ### First-party `lisjong-engine`
@@ -191,7 +190,7 @@ lisjong-arena
 
 ArenaはAABB / ABBB comparisonを、explicitなseed / seat rotation / Policy lifecycle / artifact identity / provenanceで実行します。
 
-single-round comparison例:
+以下は単局の開発比較例です。新規対局・seed利用の許可ではありません。重要な棋力判断は[用途別の評価方針](docs/policy-strength-evaluation.md)と個別計画に従います。
 
 ```powershell
 python -m lisjong_arena.single_round_compare `
@@ -212,15 +211,13 @@ python -m lisjong_arena.single_round_compare `
   --seeds 0:99
 ```
 
-import可能であることはcurated catalog promotionを意味しません。
-`mechanism-riichi-defense`は今後のABBB / `4p-red-single` heuristic比較向けのcurated baselineです。`yakuhai-call`もpredecessor / historical comparatorとして引き続き指定できます。
+既存のexplicit referenceは許可された `lisjong.*` に限定します。任意importや新規Learningへの接続を許可しません。カタログ登録は採用やdefault変更を意味しません。
 
-#423の最新統合候補は`placement-aware-speed-call-kobalab-0004-belief-paijia`で解決できます。
-現Heuristic Championは`placement-aware-speed-call`のままです。
-対応pin・Rust wheel・participant bindingは[現行の組み合わせ](docs/lisjong-native-wheel-current.md)を参照してください。
-候補登録はChampion昇格やdefault更新を意味しません。
+`mechanism-riichi-defense` はABBB単局比較の基準例、`yakuhai-call` は歴史的比較相手です。#423の候補 `placement-aware-speed-call-kobalab-0004-belief-paijia` と実行記録は当時の契約に従います。
 
-恒久的なcomparison ruleは [Policy strength evaluation policy](docs/policy-strength-evaluation.md) を正本とします。[Automated Strength Evaluation](docs/automated-strength-evaluation.md) は既存comparisonを1つのmachine-readable locked runとしてcompositionする仕組みであり、自律的なcandidate生成・Champion promotion loopではありません。
+初期Stableはplacement-aware-speed-callとexact L2a M1+R1、Heuristic DevelopmentはRR、Learning Developmentは未指定です。[採用根拠](https://github.com/lisbun/lisjong/blob/main/docs/policy-status.md)と実際のpin・wheel・participantを照合し、同名mainや稼働版との同一性を仮定しません。
+
+[Automated Strength Evaluation](docs/automated-strength-evaluation.md)は単一の固定runを構成します。Overall指定は廃止、無人loopは凍結しています。
 
 Mortal等のexternal competitorもArena evaluationがorchestrateできますが、そのmodel / protocol semanticsをstable `lisjong` Policy contractへ取り込みません。
 

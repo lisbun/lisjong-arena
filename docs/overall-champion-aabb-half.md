@@ -1,5 +1,7 @@
 # Overall Champion AABB half-game formal protocol v1
 
+> **旧指定制度の固定契約** — [#583 / #588](https://github.com/lisbun/lisjong-arena/issues/588#issuecomment-6886499017)は完了。[Project #69](https://github.com/lisbun/lisjong-project/issues/69)でOverall指定・継承・再確立を廃止。既存の判定・family制限・共有実装と直接比較の証拠を保持する。
+
 Issue #250。`lisjong-project` ADR 0005が定めたOverall Champion determinationを、
 Arena-ownedの再現可能・fail-closed・strict-read可能なformal evaluation protocol
 として実装したもののcontract文書である。
