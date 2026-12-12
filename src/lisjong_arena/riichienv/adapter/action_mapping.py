@@ -224,7 +224,7 @@ def _resolve_call_target(
     """Chi/Pon/Daiminkan/Ronのtargetをinstalled RiichiEnv contractで解決する。
 
     Published RiichiEnv 0.4.8は`Observation.last_discard`をdiscarding player
-    indexとして公開し、0.4.10 / 0.4.11はphysical tile idとして公開する
+    indexとして公開し、0.4.10 / 0.4.11 / 0.4.12はphysical tile idとして公開する
     （0.4.11は#560のpreflightで0.4.10と同じcontractを確認した）。値域から
     推測せず、installed distribution versionで既知contractを選ぶ。未知version
     はfail closedする。
@@ -239,7 +239,7 @@ def _resolve_call_target(
             physical_tile_id,
             allow_kakan=allow_kakan,
         )
-    if _RIICHIENV_VERSION in ("0.4.10", "0.4.11"):
+    if _RIICHIENV_VERSION in ("0.4.10", "0.4.11", "0.4.12"):
         return _resolve_call_target_0_4_10(
             observation,
             actor,
@@ -333,10 +333,18 @@ def _translate_kakan(
     )
 
 
+def _verify_hora_target(action: RiichiEnvAction, expected: Seat) -> None:
+    """0.4.12 supplies the winning action's target. Older observations may omit it."""
+    target = getattr(action, "target", None)
+    if target is not None and (type(target) is not int or target != int(expected)):
+        raise ContextResolutionError("hora target disagrees with the decision context")
+
+
 def _translate_ron(
     action: RiichiEnvAction, observation: Observation, actor: Seat
 ) -> RonAction:
     target = _resolve_call_target(observation, actor, action.tile, allow_kakan=True)
+    _verify_hora_target(action, target)
     winning_tile = tile_from_physical_id(action.tile)
     return RonAction(actor=actor, target=target, winning_tile=winning_tile)
 
@@ -344,6 +352,7 @@ def _translate_ron(
 def _translate_tsumo(
     action: RiichiEnvAction, observation: Observation, actor: Seat
 ) -> TsumoAction:
+    _verify_hora_target(action, actor)
     winning_tile = tile_from_physical_id(action.tile)
     return TsumoAction(actor=actor, winning_tile=winning_tile)
 

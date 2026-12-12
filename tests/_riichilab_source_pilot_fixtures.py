@@ -406,20 +406,10 @@ def riichi_duplicate_tile_tsumo_log() -> list[dict]:
 
 
 def riichi_stale_ron_offer_log() -> list[dict]:
-    """riichi中にRonを2回見送るlog（同じ局で同じ待ち牌が2回捨てられる）。
+    """立直後に9sを見送り、同じ局でもう一度9sが打たれる。
 
-    1回目の見送りはKyoku.steps()がPass stepとして記録し、その
-    observationがRonを含むriichi中のPassであることから、seat 0はその局の
-    以後permanent riichi furitenになる（RiichiEnv 0.4.10の
-    `GameState::_get_claim_actions_for_player`がriichi_declared &&
-    missed_agari_riichiで判定する条件と同じ）。
-
-    `RiichiEnv.apply_event()`駆動のforward stateはこのfuriten遷移を
-    raw MJAI streamから再現しないため、2回目の見送りでもRonをlegalとして
-    提示し続ける。Kyoku.steps()はこの2回目をpermanent furiten済みとして
-    正しく無視するため、対応するreplay authorityがexact prefixに存在しない
-    （`GameUnsupportedReason.REPLAY_DECISION_ALIGNMENT_FAILED`という
-    fail-closed症状を引き起こしていた）。
+    0.4.10のapply_eventでは2枚目にもロンを誤提示した。0.4.12では
+    Kyoku.stepsと同じく、1枚目の見逃しで局終了までフリテンになる。
     """
     return [
         start_game(),
@@ -614,11 +604,18 @@ _KAKAN_NEUTRAL_1 = [
 ]
 
 
-def kakan_log(*, with_chankan_ron: bool) -> list[dict]:
-    """kakanを含むlog。`with_chankan_ron`で槍槓ronの有無を切り替える。"""
+def kakan_log(*, with_chankan_ron: bool, consecutive: bool = False) -> list[dict]:
+    """連続槓では白の大明槓直後、嶺上の3sを加槓する。"""
+    hand = list(_KAKAN_HAND_0)
+    if consecutive:
+        hand[2:5] = ["P"] * 3
+    discard = "P" if consecutive else "5p"
     events = [
         start_game(),
-        start_kyoku([_KAKAN_HAND_0, _KAKAN_NEUTRAL_1, NEUTRAL_2, _KAKAN_HAND_3]),
+        start_kyoku(
+            [hand, _KAKAN_NEUTRAL_1, NEUTRAL_2, _KAKAN_HAND_3],
+            dora_marker="8s" if consecutive else "9p",
+        ),
         tsumo(0, "9p"),
         dahai(0, "9p", tsumogiri=True),
         tsumo(1, "3s"),
@@ -629,15 +626,19 @@ def kakan_log(*, with_chankan_ron: bool) -> list[dict]:
         dahai(1, "9p", tsumogiri=True),
         tsumo(2, "9p"),
         dahai(2, "9p", tsumogiri=True),
-        tsumo(3, "5p"),
-        dahai(3, "5p", tsumogiri=True),
-        tsumo(0, "3s"),
-        kakan(0, "3s", ["3s", "3s", "3s"]),
+        tsumo(3, discard),
+        dahai(3, discard, tsumogiri=True),
     ]
+    if consecutive:
+        events.append(daiminkan(0, 3, "P", ["P"] * 3))
+    events.extend([tsumo(0, "3s"), kakan(0, "3s", ["3s"] * 3)])
     if with_chankan_ron:
         events.append(hora(3, 0, "3s"))
     else:
-        events.extend([dora("1s"), tsumo(0, "9p"), dahai(0, "9p", tsumogiri=True)])
+        events.extend([dora("1s"), tsumo(0, "9p")])
+        if consecutive:
+            events.append(dora("2s"))
+        events.append(dahai(0, "9p", tsumogiri=True))
         events.append(RYUKYOKU)
     events.extend(END_EVENTS)
     return events

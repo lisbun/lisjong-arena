@@ -181,6 +181,8 @@ triggerだけを示すviewを渡す。PolicyInput用の全河・公開履歴は�
 | 6 | 別seatの過去の河と現在の打牌が同じreplay physical IDになる | MJAI公開打牌者とengineの河・`last_discard`を照合し、call-target mappingへ現在のtriggerだけを渡す。照合不能なら`call_target_provenance_mismatch`でunresolvedにする |
 | 7 | `Kyoku.steps()`のreplay simulationはriichi中にRonを辞退したPassで`missed_agari_riichi`を更新するが、raw MJAIを`apply_event()`でforwardするstateは同じinferenceを再現せず、同局の後続discardで既にillegalなRonを提示し得る | `Kyoku.steps()`自身が記録したPass observationがRonをlegalに含み、かつそのseatが既にriichi中だった場合だけ、そのprefix以後をpermanent riichi furitenとして記録する。後続の`apply_event()` observationに残るRonはこのexact replay authorityに基づくstale offerとして除外する。timing / absence / teacher choiceからfuritenを推測しない |
 
+上表は当時の版での制約を含む。[0.4.12の確認結果](riichienv-compatibility.md#0412-preflight-628)では、通常の複数ロンは各和了者のstepがあり、加槓への見逃しも応答として復元できる。立直後のロン見逃し以降に同じ待ちが出た合成例では、forward側も2回目のロンを提示しない。旧版の補正を使った件数を新版に当てはめない。
+
 Issue #233のArena-generated bounded sample（各mode seed 245・246）では、
 `4p-red-single`が2 game / live 130 / hybrid 130 / exact choice 115 /
 forced 15 / unresolved 0、`4p-red-half`が2 game / live 1,215 /

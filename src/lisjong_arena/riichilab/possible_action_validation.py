@@ -165,6 +165,15 @@ def _semantic_identity(source: Mapping) -> tuple:
     if not isinstance(action_type, str):
         raise _IdentityProjectionError("action is missing a string type")
 
+    # Only a nine-terminals declaration is selectable. Four-kan and other
+    # round-end events cannot authorize a player action. Keep legacy minimal shapes.
+    if (
+        action_type == "ryukyoku"
+        and "reason" in source
+        and source["reason"] != "kyushu_kyuhai"
+    ):
+        raise _IdentityProjectionError("unexpected reason for selectable ryukyoku")
+
     if action_type in _TYPE_ONLY_TYPES:
         return (action_type,)
 

@@ -2,13 +2,15 @@
 
 The call / kan / ron and seed checks were introduced for 0.4.10 (#228) and
 re-run unchanged on 0.4.11 (#560). They inspect upstream decisions without
-passing call candidates through Arena's target resolver.
+passing call candidates through Arena's target resolver. #628 freezes the
+rare single-round situations separately from actual RNG characterization.
 """
 
 import importlib.metadata
 import random
 import unittest
 
+from _riichienv_walls import fixture_wall
 from riichienv import (
     Action,
     ActionType,
@@ -31,7 +33,7 @@ _CALL_PRIORITY = (
 
 def _seek_legal_action(seed: int, target: ActionType):
     env = RiichiEnv(seed=seed, game_mode="4p-red-single")
-    observations = env.reset()
+    observations = env.reset(wall=fixture_wall(seed))
     for _ in range(200):
         chosen = {}
         for player_id, observation in observations.items():
@@ -58,7 +60,7 @@ def _seek_legal_action(seed: int, target: ActionType):
 
 class RiichiEnvCompatibilityTest(unittest.TestCase):
     def test_runtime_identity_and_observation_serialization(self) -> None:
-        self.assertEqual(importlib.metadata.version("riichienv"), "0.4.11")
+        self.assertEqual(importlib.metadata.version("riichienv"), "0.4.12")
         env = RiichiEnv(seed=7, game_mode="4p-red-single")
         observation = env.reset()[0]
         self.assertIsInstance(observation, Observation)
@@ -106,8 +108,16 @@ class RiichiEnvCompatibilityTest(unittest.TestCase):
                     first_obs[0].serialize_to_base64(),
                     second_obs[0].serialize_to_base64(),
                 )
-                first.reset(seed=12345)
+                self.assertEqual(
+                    first.game_mode,
+                    {"4p-red-single": 0, "4p-red-east": 1, "4p-red-half": 2}[mode],
+                )
+                first.reset()
                 self.assertNotEqual(first.wall, second.wall)
+                first.reset(seed=12345)
+                self.assertEqual(first.wall, second.wall)
+                self.assertEqual(first.hands, second.hands)
+                self.assertEqual(first.dora_indicators, second.dora_indicators)
 
     def test_call_kan_and_ron_candidates_use_physical_tiles(self) -> None:
         for seed, kind in (
@@ -150,7 +160,7 @@ class RiichiEnvCompatibilityTest(unittest.TestCase):
         )
 
         env = RiichiEnv(seed=10, game_mode="4p-red-single")
-        observations = env.reset()
+        observations = env.reset(wall=fixture_wall(10))
         rng = random.Random(10)
         for _ in range(200):
             ron = next(
@@ -166,6 +176,8 @@ class RiichiEnvCompatibilityTest(unittest.TestCase):
                 player_id, observation, action = ron
                 self.assertEqual(action.actor, player_id)
                 self.assertEqual(action.tile, observation.last_discard)
+                self.assertNotEqual(action.target, player_id)
+                self.assertEqual(observation.discards[action.target][-1], action.tile)
                 break
             observations = env.step(
                 {
@@ -206,8 +218,7 @@ class ExhaustiveDrawDeltasTest(unittest.TestCase):
     riichi deposits in ``ryukyoku.deltas`` on an all-four-tenpai exhaustive draw
     (the #364 / smly/RiichiEnv#247 pattern on 0.4.10).
 
-    Seed 3 with this tenpai-seeking play reaches that pattern at E4 honba 3
-    (riichi by seats 0, 3 and 2). The seed is diagnostic only.
+    The rare three-riichi case uses an explicit synthetic deal independent of RNG.
     """
 
     def test_every_draw_conserves_points_with_accepted_riichi(self) -> None:
@@ -223,7 +234,6 @@ class ExhaustiveDrawDeltasTest(unittest.TestCase):
             )
 
         checked = 0
-        all_tenpai_with_riichi = 0
         start = None
         reachers: list[int] = []
         draw = None
@@ -239,12 +249,6 @@ class ExhaustiveDrawDeltasTest(unittest.TestCase):
                     ]
                     self.assertEqual(event["scores"], expected)
                     checked += 1
-                    if (
-                        draw["reason"] == "exhaustive_draw"
-                        and len(reachers) == 3
-                        and draw["deltas"] == [0, 0, 0, 0]
-                    ):
-                        all_tenpai_with_riichi += 1
                 start, reachers, draw = event, [], None
             elif kind == "reach_accepted":
                 reachers.append(event["actor"])
@@ -254,4 +258,51 @@ class ExhaustiveDrawDeltasTest(unittest.TestCase):
                 draw = None
 
         self.assertGreater(checked, 0)
-        self.assertGreaterEqual(all_tenpai_with_riichi, 1)
+
+    def test_all_tenpai_with_three_accepted_riichi(self) -> None:
+        # Each seat starts with 123456789m 123p and a different singleton wind.
+        wall = [
+            4 * kind + seat
+            for block in range(3)
+            for seat in range(4)
+            for kind in range(4 * block, 4 * block + 4)
+        ]
+        wall.extend(4 * (27 + seat) for seat in range(4))
+        wall.extend(sorted(set(range(136)) - set(wall)))
+        env = RiichiEnv(seed=3, game_mode="4p-red-east")
+        observations = env.reset(wall=wall)
+        for _ in range(300):
+            chosen = {}
+            for pid, obs in observations.items():
+                legal = obs.legal_actions()
+                if not legal:
+                    continue
+                riichi = next(
+                    (a for a in legal if a.action_type == ActionType.RIICHI), None
+                )
+                if pid < 3 and riichi is not None:
+                    chosen[pid] = riichi
+                else:
+                    chosen[pid] = next(
+                        a
+                        for a in legal
+                        if a.action_type == ActionType.PASS
+                        or (
+                            a.action_type == ActionType.DISCARD
+                            and a.tile == obs.drawn_tile
+                        )
+                    )
+            observations = env.step(chosen)
+            if any(e["type"] == "ryukyoku" for e in env.mjai_log):
+                break
+        log = env.mjai_log
+        self.assertEqual(
+            [e["actor"] for e in log if e["type"] == "reach_accepted"], [0, 1, 2]
+        )
+        (draw,) = [e for e in log if e["type"] == "ryukyoku"]
+        self.assertEqual(draw["reason"], "exhaustive_draw")
+        self.assertEqual(draw["deltas"], [0, 0, 0, 0])
+        self.assertEqual(
+            [e for e in log if e["type"] == "start_kyoku"][1]["scores"],
+            [24000] * 3 + [25000],
+        )
