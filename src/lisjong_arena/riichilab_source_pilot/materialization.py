@@ -1908,6 +1908,13 @@ def _observed_internal_action(view, external, mjai: dict, seat: Seat):
         internal = translate_external_action(action, view, seat)
     except Exception as error:
         raise _RowUnresolved(RowUnresolvedReason.TEACHER_ACTION_UNMAPPABLE) from error
+    # select_action_from_mjai can match hora by family alone.
+    if (
+        isinstance(internal, (RonAction, TsumoAction))
+        and "pai" in mjai
+        and mjai["pai"] != tile_to_mjai(internal.winning_tile)
+    ):
+        raise _RowUnresolved(RowUnresolvedReason.TEACHER_ACTION_UNMAPPABLE)
     if isinstance(internal, DiscardAction):
         tsumogiri = mjai.get("tsumogiri")
         if type(tsumogiri) is not bool:

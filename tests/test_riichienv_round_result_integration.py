@@ -1,7 +1,7 @@
-"""``RoundResultCollector``の実RiichiEnv 0.4.10 semantics fixture test。
+"""``RoundResultCollector``の実RiichiEnv semantics fixture test。
 
-Issue #207のPreflightで実測した次のRiichiEnv 0.4.8の挙動を、0.4.10固定seedの
-小さい対局として固定する。
+Issue #207のPreflightで実測した次のRiichiEnv 0.4.8の挙動を、固定seedの
+対局と合成牌山で確認する。
 
 - 非最終局のterminal eventと次局の``start_kyoku``が同じ``env.step()``内で
   まとめて届くこと
@@ -21,6 +21,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from _riichienv_walls import fixture_wall
 from lisjong.policies import MinimalPolicy
 from lisjong.policy_contract import Seat
 from riichienv import ActionType, RiichiEnv
@@ -47,13 +48,15 @@ def _greedy_win_action(observation, rng: random.Random):
     return rng.choice(observation.legal_actions())
 
 
-def _play(seed: int, game_mode: str, *, max_steps: int = 3000):
+def _play(
+    seed: int, game_mode: str, *, max_steps: int = 3000, wall: list[int] | None = None
+):
     env = RiichiEnv(seed=seed, game_mode=game_mode)
     rng = random.Random(seed)
     collector = RoundResultCollector()
     packed_terminal_steps = 0
 
-    observations = env.reset()
+    observations = env.reset() if wall is None else env.reset(wall=wall)
     cursor = 0
     collector.on_new_events(env.mjai_log[cursor:], cursor, env)
     cursor = len(env.mjai_log)
@@ -121,15 +124,24 @@ class RoundResultRiichiEnvSemanticsTest(unittest.TestCase):
         ``env.step()``で届くため、``env.win_results``からのbackend-computed
         scoringをcaptureできない。それでも局そのものは失われない。
         """
-        rounds, _env, packed = _play(20260911, "4p-red-half")
-
+        # 同じ和了を単局の最終局と半荘の冒頭で発生させる。半荘の
+        # 最終局が偶然和了になるかどうかには依存しない。
+        single, _, _ = _play(10, "4p-red-single", wall=fixture_wall(10))
+        rounds, _env, packed = _play(10, "4p-red-half", wall=fixture_wall(10))
+        self.assertEqual(len(single), 1)
+        self.assertTrue(single[0].wins)
+        self.assertTrue(single[0].win_scoring_available)
+        self.assertTrue(rounds[0].wins)
+        self.assertEqual(
+            [win.winner_seat for win in rounds[0].wins],
+            [win.winner_seat for win in single[0].wins],
+        )
         self.assertGreater(packed, 0)
         self.assertEqual(packed, len(rounds) - 1)
         for round_result in rounds[:-1]:
             for win in round_result.wins:
                 self.assertIsNone(win.scoring)
         self.assertTrue(rounds[-1].win_scoring_available)
-        self.assertTrue(rounds[-1].wins)
 
 
 def _fixture_provenance() -> SingleRoundExecutionProvenance:

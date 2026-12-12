@@ -598,17 +598,24 @@ class MaterializationCoverageTests(unittest.TestCase):
         )
         self.assertFalse(riichi_ambiguous)
 
-    def test_riichi_stale_ron_offer_after_permanent_furiten_is_exact_forced_pass(self):
-        """riichi中にRonを2回見送っても、2回目はexact forced Pass rowになる。
-
-        1回目の見送りはKyoku.steps()がRon付きのriichi Pass observationとして
-        記録し、seat 0はその局で以後permanent riichi furitenになる。
-        `RiichiEnv.apply_event()`駆動のforward stateはこの遷移を独立に再現
-        しないため、2回目の見送りでも(誤って)Ronをlegalとして提示し続ける。
-        Kyoku.steps()自身の記録済みPass observationだけを根拠に、この既知の
-        stale Ron提示だけを取り除き、gameをfail closedにしない。
-        """
-        result = materialize(riichi_stale_ron_offer_log())
+    def test_permanent_riichi_furiten_removes_the_second_ron_offer(self):
+        """0.4.12 tracks the missed ron in both apply_event and Kyoku.steps."""
+        log = riichi_stale_ron_offer_log()
+        env = RiichiEnv(game_mode=GAME_MODE)
+        offers = []
+        for event in log:
+            env.apply_event(event)
+            if event["type"] == "dahai" and event["pai"] == "9s":
+                offers.append(
+                    any(
+                        a.action_type == ActionType.RON
+                        for pid, obs in env.get_observations().items()
+                        if pid == 0
+                        for a in obs.legal_actions()
+                    )
+                )
+        self.assertEqual(offers, [True, False])
+        result = materialize(log)
         self.assertTrue(result.supported, result.unsupported_reason)
         self.assertEqual(result.unresolved_reasons, ())
         pass_choice_rows = [
@@ -621,10 +628,8 @@ class MaterializationCoverageTests(unittest.TestCase):
         # 1回目の見送りはRon/Passの本物のchoice rowとしてexact materializeされる。
         self.assertEqual(len(pass_choice_rows), 1)
         self.assertEqual(pass_choice_rows[0].legal_action_count, 2)
-        # 2回目の見送り(stale Ron提示)はforced row(legal actionが1つ)として
-        # 消費され、REPLAY_DECISION_ALIGNMENT_FAILEDでgame全体をfail closed
-        # にしない。
-        self.assertEqual(result.forced_rows, 2)
+        # 2枚目では応答自体が発生しない。強制Passを1件余分に数えない。
+        self.assertEqual(result.forced_rows, 1)
 
     def test_call_families_are_materialized(self):
         for name, log, family in (
@@ -654,8 +659,8 @@ class MaterializationCoverageTests(unittest.TestCase):
             for action in replay_pon.observation.legal_actions()
             if action.action_type == ActionType.PON
         )
-        self.assertIsNone(raw_pon.actor)
-        self.assertEqual(len(raw_pon.consume_tiles), 3)
+        self.assertEqual(raw_pon.actor, replay_pon.seat)
+        self.assertEqual(len(raw_pon.consume_tiles), 2)
         result = materialize(log)
         row = next(row for row in result.rows if row.teacher_action_family == "pon")
         canonical = decode_action(row.teacher_action_index, actor=Seat(row.actor_seat))
@@ -722,6 +727,18 @@ class MaterializationCoverageTests(unittest.TestCase):
         self.assertIn(
             "ron", [row.teacher_action_family for row in materialize(ron_log()).rows]
         )
+
+    def test_hora_tile_must_match_the_win_when_present(self):
+        for log, family in ((ron_log(), "ron"), (tsumo_win_log(), "tsumo")):
+            with self.subTest(family=family):
+                event = next(e for e in log if e["type"] == "hora")
+                event["pai"] = "8s"
+                result = materialize(log)
+                self.assertNotIn(family, [r.teacher_action_family for r in result.rows])
+                self.assertIn(
+                    (RowUnresolvedReason.TEACHER_ACTION_UNMAPPABLE.value, 1),
+                    result.unresolved_reasons,
+                )
 
     def test_game_uuid_is_checked_before_replay(self):
         events = ron_log()
@@ -990,6 +1007,28 @@ class MaterializationCoverageTests(unittest.TestCase):
         result = materialize(events)
         self.assertTrue(result.supported, result.unsupported_reason)
         self.assertTrue(any(r.actor_seat == 3 and r.implicit_pass for r in result.rows))
+
+    def test_consecutive_kan_response_precedes_pending_dora(self):
+        responses = []
+        for win in (True, False):
+            with self.subTest(win=win):
+                events = kakan_log(with_chankan_ron=win, consecutive=True)
+                index = next(i for i, e in enumerate(events) if e["type"] == "kakan")
+                by_prefix, _ = materialization_module._replay_decisions(events)
+                response = by_prefix[(0, 3, index)]
+                self.assertEqual(
+                    response.action_type, ActionType.RON if win else ActionType.PASS
+                )
+                self.assertEqual(len(response.observation.dora_indicators), 1)
+                result = materialize(events)
+                self.assertTrue(result.supported, result.unsupported_reason)
+                row = next(r for r in reversed(result.rows) if r.actor_seat == 3)
+                self.assertEqual(row.teacher_action_family, "ron" if win else "pass")
+                self.assertEqual(row.implicit_pass, not win)
+                responses.append((row.feature_payload, row.legal_mask_payload))
+        # Only the decline branch reveals the pending dora. Neither response
+        # may see it, or use the outcome to determine which actions were legal.
+        self.assertEqual(responses[0], responses[1])
 
     def test_chankan_pass_cannot_be_attributed_to_another_seat(self):
         log = kakan_log(with_chankan_ron=False)
