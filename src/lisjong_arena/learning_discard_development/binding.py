@@ -4,10 +4,11 @@
 LearningSource
   root    lisjong-learningのclean checkout（top-level）。HEAD == commit、未追跡・変更なし。
           ``adapters/`` はHEADのtreeで通常fileだけ（symlink・submodule・``__init__.py``
-          なし）、ignored file（``__pycache__`` 等）・assume-unchanged / skip-worktreeなし
+          なし）。disk上の全fileがHEADのblobとbyte単位で一致（gitのstatusに頼らない。
+          ``__pycache__`` 等の余分なfileも拒否）
   import  ``adapters.host`` の1 moduleだけ。INTERFACE_VERSIONとsummary schemaを照合する。
-          bytecodeを書かず、読み込んだ ``adapters.*`` がすべて束縛したsource fileであることを
-          確かめる
+          bytecodeを書かず外部のpycache prefixも使わず、読み込んだ ``adapters.*`` がすべて
+          束縛したsource fileであることを確かめる
   worker  Rust worker binaryのSHA-256
   model   モデルbytesのSHA-256（形式の検査はLearning側の ``WorkerPolicy`` が行う）
 ```
@@ -128,30 +129,55 @@ def _checkout_identity(source: LearningSource) -> dict[str, str]:
         )
     if _git(root, "cat-file", "-t", "HEAD:" + _PACKAGE) != "tree":
         raise LearningBindingError("learning adapters must be a directory at HEAD")
-    entries = [
-        line.split("\t", 1)
-        for line in _git(root, "ls-tree", "-r", "HEAD", "--", _PACKAGE).splitlines()
-    ]
-    if not entries or any(
-        meta.split(" ")[0] not in _REGULAR_MODES or path == _PACKAGE + "/__init__.py"
-        for meta, path in entries
-    ):
-        raise LearningBindingError(
-            "learning adapters must hold regular files only and no __init__.py"
-        )
-    flags = _git(root, "ls-files", "-v", "--", _PACKAGE).splitlines()
-    if any(not line.startswith("H ") for line in flags):
-        raise LearningBindingError(
-            "learning adapters has assume-unchanged or skip-worktree entries"
-        )
-    ignored = "--ignored=matching"
-    if _git(
-        root, "status", "--porcelain", ignored, "--untracked-files=all", "--", _PACKAGE
-    ):
-        raise LearningBindingError(
-            "learning adapters has ignored files (e.g. __pycache__); remove them"
-        )
+    _require_adapters_bytes(root)
     return {"adapters_tree": _git(root, "rev-parse", "HEAD:adapters"), "commit": head}
+
+
+def _git_blob_id(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _require_adapters_bytes(root: Path) -> None:
+    """``adapters/`` のdisk上の全fileが、HEADのtreeの通常fileとbyte単位で一致すること。
+
+    gitの ``status`` に頼らない（checkout側のfilter・index flagで隠せないように）。
+    余分なfile（``__pycache__`` 等）・symlink・``__init__.py`` を拒否する。
+    """
+    tree = {}
+    for record in _git(root, "ls-tree", "-r", "-z", "HEAD", "--", _PACKAGE).split("\0"):
+        if not record:
+            continue
+        meta, path = record.split("\t", 1)
+        mode, kind, blob = meta.split(" ")
+        if (
+            mode not in _REGULAR_MODES
+            or kind != "blob"
+            or not _HEX40.fullmatch(blob)
+            or path == _PACKAGE + "/__init__.py"
+        ):
+            raise LearningBindingError(
+                "learning adapters must hold regular files only and no __init__.py"
+            )
+        tree[path] = blob
+    package = root / _PACKAGE
+    if not tree or package.is_symlink() or not package.is_dir():
+        raise LearningBindingError("learning adapters must be a directory of files")
+    found = {}
+    for directory, names, files in os.walk(package):
+        for name in [*names, *files]:
+            path = Path(directory) / name
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                raise LearningBindingError(
+                    f"learning adapters has a non-regular {name}"
+                )
+        for name in files:
+            path = Path(directory) / name
+            found[path.relative_to(root).as_posix()] = _git_blob_id(path.read_bytes())
+    if found != tree:
+        raise LearningBindingError(
+            "learning adapters files on disk differ from the commit "
+            "(edited, extra or missing files such as __pycache__)"
+        )
 
 
 def _loaded_submodules() -> dict[str, ModuleType]:
@@ -189,8 +215,9 @@ def _import_interface(source: LearningSource) -> ModuleType:
         sys.modules[_PACKAGE] = importlib.util.module_from_spec(spec)
     elif list(getattr(existing, "__path__", ())) != [str(package)]:
         raise LearningBindingError("another 'adapters' package is already imported")
-    previous = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True  # 束縛したcheckoutへ __pycache__ を書かない
+    previous = sys.dont_write_bytecode, sys.pycache_prefix
+    # 束縛したcheckoutへ __pycache__ を書かず、外部のpycache prefixからも読まない
+    sys.dont_write_bytecode, sys.pycache_prefix = True, None
     try:
         host = importlib.import_module(INTERFACE_MODULE)
     except ImportError as error:
@@ -198,7 +225,7 @@ def _import_interface(source: LearningSource) -> ModuleType:
             f"cannot import {INTERFACE_MODULE}: {error}"
         ) from None
     finally:
-        sys.dont_write_bytecode = previous
+        sys.dont_write_bytecode, sys.pycache_prefix = previous
     _require_bound_sources(package)
     if (
         getattr(host, "INTERFACE_VERSION", None) != INTERFACE_VERSION

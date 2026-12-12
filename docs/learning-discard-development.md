@@ -18,9 +18,9 @@ operatorが指定したclean checkoutをexact commitで束縛し、公開interfa
 | 項目 | 束縛・検査 |
 | --- | --- |
 | checkout | `git rev-parse --show-toplevel` がroot、`HEAD` == 指定commit（40-hex）、`git status --porcelain --untracked-files=all` が空 |
-| `adapters/` | HEADのtreeで通常fileだけ（symlink・submodule・`__init__.py` なし）、assume-unchanged / skip-worktreeなし、ignored file（`__pycache__`・`*.pyc` 等）なし。Learningの試験は `python -B` で実行しておく |
+| `adapters/` | HEADのtreeで通常fileだけ（symlink・submodule・`__init__.py` なし）。disk上の全fileを読み、gitのblob idがHEADと一致し、余分なfile（`__pycache__` 等）がないことをArenaが直接確かめる（gitのstatus・filter・index flagに頼らない）。Learningの試験は `python -B` で実行しておく |
 | git | 呼び出し側の `GIT_*` 環境変数を外し、`core.fsmonitor=false`・`core.untrackedCache=false` で実行する |
-| interface | `adapters.host` だけをimportする（`adapters` は名前空間package。Arenaが`ModuleSpec`でroot直下の`adapters/`に固定し、他所の同名package・残った`adapters.*`があれば拒否）。bytecodeを書かず、読み込んだ`adapters.*`がすべて`adapters/<name>.py`のsourceから来たことを確かめる。`INTERFACE_VERSION == "lisjong-learning-host-v1"`、`SUMMARY_SCHEMA == "lisjong-learning-discard-decision-summary-v1"` |
+| interface | `adapters.host` だけをimportする（`adapters` は名前空間package。Arenaが`ModuleSpec`でroot直下の`adapters/`に固定し、他所の同名package・残った`adapters.*`があれば拒否）。bytecodeを書かず外部のpycache prefixも使わず、読み込んだ`adapters.*`がすべて`adapters/<name>.py`のsourceから来たことを確かめる。`INTERFACE_VERSION == "lisjong-learning-host-v1"`、`SUMMARY_SCHEMA == "lisjong-learning-discard-decision-summary-v1"` |
 | worker | Rust worker binaryのSHA-256 |
 | model | モデルbytesのSHA-256（形式・版の検査はLearning側の`WorkerPolicy`が行う） |
 | identity | `{adapters_tree, commit, interface, model_sha256, parent_policy, worker_sha256}`。`adapters_tree` は `git rev-parse HEAD:adapters` |
@@ -113,7 +113,7 @@ python -m lisjong_arena.learning_discard_development verify --output /abs/out/r0
 
 `tests/test_learning_discard_development.py`（Rust worker・Learning checkoutなしで動く）:
 
-- binding: exact checkoutの束縛、commit・top-level・worker・未追跡・変更のdrift、interface版、他所の`adapters`、sourceの型、ignored file（`__pycache__`）、assume-unchanged / skip-worktree、symlink・`__init__.py`、残った`adapters.*`、bytecodeを書かないこと、呼び出し側の`GIT_DIR`
+- binding: exact checkoutの束縛、commit・top-level・worker・未追跡・変更のdrift、interface版、他所の`adapters`、sourceの型、余分なfile（`__pycache__`）、assume-unchanged / skip-worktree、clean filterで隠した変更、外部のpycache prefix、symlink・`__init__.py`、残った`adapters.*`、bytecodeを書かないこと、呼び出し側の`GIT_DIR`
 - 1半荘: 実engine・試験用seed（20260824）で、席ごとの新しいworker、正常終了、呼び出し数とanalysisの一致、失敗時の全workerのabort、spawn入口の環境がplanと一致、半荘中のworker差し替えでSTOP
 - run / verify: 18半荘（scripted）の公開と再導出、JSON各fileと`raw/`の改ざん、別runの`raw/`の混入、別identityを返す半荘でSTOP、失敗時に何も公開しないこと、seed規則、planの束縛、環境の束縛失敗、CLIのSTOP
 

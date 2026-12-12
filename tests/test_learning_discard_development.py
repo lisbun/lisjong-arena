@@ -6,8 +6,10 @@ spawn workerで#513のscript半荘を返す ``fake_play*`` だけを使う。実
 """
 
 import hashlib
+import importlib.util
 import json
 import os
+import py_compile
 import shutil
 import sys
 import tempfile
@@ -130,7 +132,7 @@ class BindingTests(_Isolated):
         cache = root / "adapters" / "__pycache__"
         cache.mkdir()
         (cache / "host.cpython-314.pyc").write_bytes(b"not the commit")
-        with self.assertRaisesRegex(LearningBindingError, "ignored"):
+        with self.assertRaisesRegex(LearningBindingError, "differ from the commit"):
             binding.bind_learning(source)
         shutil.rmtree(cache)
         with mock.patch.object(sys, "dont_write_bytecode", False):
@@ -154,7 +156,7 @@ class BindingTests(_Isolated):
             host.write_text(host.read_text() + "ORIGIN = 'not the commit'\n")
             with (
                 self.subTest(flag),
-                self.assertRaisesRegex(LearningBindingError, "skip-worktree"),
+                self.assertRaisesRegex(LearningBindingError, "differ from the commit"),
             ):
                 binding.bind_learning(source)
             fx.git(
@@ -176,6 +178,40 @@ class BindingTests(_Isolated):
                 _forget_adapters()
                 with self.assertRaisesRegex(LearningBindingError, "regular files"):
                     binding.bind_learning(replace(other, commit=commit))
+
+    def test_a_pycache_prefix_outside_the_checkout_is_not_read(self):
+        source = fx.make_checkout(self.tmp)
+        host = Path(source.root) / "adapters" / "host.py"
+        evil = self.tmp / "evil.py"
+        evil.write_text(host.read_text() + "ORIGIN = 'not the commit'\n")
+        prefix = str(self.tmp / "prefix")
+        with mock.patch.object(sys, "pycache_prefix", prefix):
+            py_compile.compile(
+                str(evil),
+                cfile=importlib.util.cache_from_source(str(host)),
+                dfile=str(host),
+                invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+            )
+            bound = binding.bind_learning(source)
+            self.assertEqual(sys.pycache_prefix, prefix)
+        self.assertFalse(hasattr(bound.host, "ORIGIN"))
+
+    def test_a_clean_filter_cannot_hide_an_edited_file(self):
+        source = fx.make_checkout(self.tmp)
+        root = Path(source.root)
+        host = root / "adapters" / "host.py"
+        original = self.tmp / "original-host.py"
+        original.write_bytes(host.read_bytes())
+        (root / ".git" / "info").mkdir(exist_ok=True)
+        (root / ".git" / "info" / "attributes").write_text(
+            "adapters/*.py filter=mask\n"
+        )
+        fx.git(root, "config", "filter.mask.clean", f"cat {original}")
+        host.write_text(host.read_text() + "ORIGIN = 'not the commit'\n")
+        fx.git(root, "add", "adapters/host.py")  # indexにはfilter後（元のbytes）が入る
+        self.assertEqual(fx.git(root, "status", "--porcelain"), "")  # gitは隠される
+        with self.assertRaisesRegex(LearningBindingError, "differ from the commit"):
+            binding.bind_learning(source)
 
     def test_git_ignores_the_callers_repository_variables(self):
         source = fx.make_checkout(self.tmp)
