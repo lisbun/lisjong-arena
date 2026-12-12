@@ -9,7 +9,7 @@
 Current Arena dependency:
 
 ```text
-riichienv == 0.4.11
+riichienv == 0.4.12
 ```
 
 このversion identityはevaluation / training artifactのprovenanceと合わせて扱う。RiichiEnvをupgradeした場合、本書に記録したobserved behaviorを新versionへ機械的に持ち越さない。
@@ -154,6 +154,16 @@ Upgrade gateの各項目の結果は次のとおり。
 `ryukyoku.deltas`の意味の変化: 0.4.11では、全員聴牌の荒牌流局でも`deltas`が`reach_accepted`済みの供託を含まず、局ごとの保存則がそのまま成り立つ。`focal_outcome_source`はこの局を保存則違反としてrejectしなくなる。`aabb_kyoku_diagnostic`は#364既知署名を許容せず、通常経路で処理する。どちらも0.4.10で生成した過去記録の読み込みのため、既存の扱いを残す。`durable_local_game_record`は`deltas`をそのまま保存するので、0.4.11以降の記録では値が正しくなる。
 
 RiichiLab serverが0.4.11で稼働しているかは、#560の時点ではriichi.devへ接続できず確認していない。live RiichiLab rankedは再実行していない。
+
+## 0.4.12 preflight (#628)
+
+[上流リリース](https://github.com/smly/RiichiEnv/releases/tag/v0.4.12)（`d899f5a`）と[RiichiLab告知](https://github.com/smly/RiichiEnv/discussions/286)を参照。検査結果は [#628](https://github.com/lisbun/lisjong-arena/issues/628) と対応PRに記録する。
+
+- 山の生成は対局seedと局番号の組に基づく。旧版と同じ数値seedを与えても同じ対局とは限らない。同一版・同一modeでfresh instance同士を比較する。上流の明示的なresetは初回の山に戻るようになったが、Arenaのone-shot契約を維持する。0.4.10等の固定済み実験は旧版を要求し続ける。
+- 通常のsingle / east / halfは新しい乱数列で検査する。旧版の稀な鳴き・和了などを再現する単局テストに限り、当時の合成牌山を `reset(wall=...)` に渡す。これはテスト専用であり、実行経路への山指定機能の追加や評価seedの再割当は行わない。
+- `last_discard` は物理牌ID。和了の `target` がある場合はロンの相手・ツモの自席と照合する。九種九牌の候補に理由があれば `kyushu_kyuhai` だけを許容する。四槓流局 `suukansanra` は局終了で、選択可能な九種九牌と区別する。旧形式の省略は引き続き許容する。
+- 牌譜側では `start_game.game_uuid` がある場合に入力IDと照合する。複数の `hora` と、個別の和了イベントを欠く三家和流局 `sanchaho` を区別する。後者と暗槓への応答は、この復元経路では対局単位で理由を付けて拒否する。加槓へのロン・見逃しは応答時点の観測を使い、将来のドラを含めない。
+- 検査は合成例と既存テストに限る。実際のRiichiLab接続・新ログの利用条件や取得・実学習・既存botへの展開は別に判断する。
 
 ## Relationship to other work
 

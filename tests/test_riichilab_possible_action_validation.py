@@ -397,6 +397,22 @@ class ValidateAgainstPossibleActionsTest(unittest.TestCase):
 
         validate_against_possible_actions(response, [{"type": "ryukyoku"}])
 
+    def test_0412_abortive_draw_and_hora_targets(self) -> None:
+        nine = {"type": "ryukyoku", "actor": 2, "reason": "kyushu_kyuhai"}
+        validate_against_possible_actions(
+            nine, [{"type": "ryukyoku", "reason": "kyushu_kyuhai"}]
+        )
+        for reason in ("suukansanra", "suukansansen", None):
+            with self.assertRaises(PossibleActionsValidationError):
+                validate_against_possible_actions(
+                    nine, [nine, {"type": "ryukyoku", "reason": reason}]
+                )
+        for target in (1, 2):
+            win = {"type": "hora", "actor": 2, "target": target, "pai": "7p"}
+            validate_against_possible_actions(win, [{"type": "hora", "target": target}])
+            with self.assertRaises(PossibleActionsValidationError):
+                validate_against_possible_actions(win, [{"type": "hora", "target": 3}])
+
     def test_rejects_zero_matches(self) -> None:
         with self.assertRaises(PossibleActionsValidationError):
             validate_against_possible_actions({"type": "none", "actor": 0}, [])

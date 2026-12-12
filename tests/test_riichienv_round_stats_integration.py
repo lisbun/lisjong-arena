@@ -1,8 +1,8 @@
-"""``RoundStatsCollector``の実RiichiEnv 0.4.10 semantics fixture test。
+"""``RoundStatsCollector``の実RiichiEnv 0.4.12 semantics fixture test。
 
 Issue #61のPreflightで実測したRiichiEnv 0.4.8の実際の
 ``mjai_log``event / ``env.win_results`` / ``HandEvaluator.is_tenpai()``の
-挙動を、固定seedの小さい対局として固定する。dispatch / aggregation logic自体
+挙動を、合成牌山（旧seedを識別子として使用）の小さい対局として固定する。dispatch / aggregation logic自体
 の検証は``tests/test_riichienv_round_stats.py``が担うため、ここではRiichiEnv
 自身のsemanticsが静かに変わらないことだけを確認する。
 
@@ -16,6 +16,7 @@ Issue #61のPreflightで実測したRiichiEnv 0.4.8の実際の
 import random
 import unittest
 
+from _riichienv_walls import fixture_wall
 from riichienv import ActionType, RiichiEnv
 
 from lisjong_arena.riichienv.round_stats import RoundStatsCollector
@@ -57,13 +58,13 @@ def _greedy_win_and_call_action(observation, rng: random.Random):
     return rng.choice(actions)
 
 
-def _play(seed: int, action_selector, *, max_steps: int = 300):
+def _play(seed: int, action_selector, *, fixed_wall=False, max_steps: int = 300):
     """``LocalGameRunner``を経由せず、実RiichiEnvと``RoundStatsCollector``だけを進める。"""
     rng = random.Random(seed)
     env = RiichiEnv(seed=seed, game_mode="4p-red-single")
     collector = RoundStatsCollector()
 
-    observations = env.reset()
+    observations = env.reset(wall=fixture_wall(seed)) if fixed_wall else env.reset()
     next_sequence = 0
 
     def process_new_events() -> None:
@@ -93,7 +94,7 @@ class RonFixtureTest(unittest.TestCase):
     """seed=10, random policy: normal ron, no honba / no riichi stick confound。"""
 
     def test_ron_win_points_and_deal_in_match_pure_hand_value(self) -> None:
-        stats, env = _play(10, _random_action)
+        stats, env = _play(10, _random_action, fixed_wall=True)
 
         self.assertTrue(stats[2].won)
         self.assertEqual(stats[2].win_points, 1000)
@@ -121,7 +122,7 @@ class TsumoFixtureTest(unittest.TestCase):
     """
 
     def test_non_dealer_tsumo_win_points_excludes_riichi_stick_pickup(self) -> None:
-        stats, env = _play(54, _random_action)
+        stats, env = _play(54, _random_action, fixed_wall=True)
         hora_event = next(e for e in env.mjai_log if e.get("type") == "hora")
 
         self.assertTrue(stats[1].won)
@@ -137,7 +138,7 @@ class DealerTsumoFixtureTest(unittest.TestCase):
     """seed=2065, greedy policy: dealerがtsumo和了する場合の3人払いを確認する。"""
 
     def test_dealer_tsumo_win_points_is_three_ko_payments(self) -> None:
-        stats, _env = _play(2065, _greedy_win_action)
+        stats, _env = _play(2065, _greedy_win_action, fixed_wall=True)
 
         self.assertTrue(stats[0].won)
         self.assertEqual(stats[0].win_points, 1500)
@@ -147,7 +148,7 @@ class ExhaustiveDrawFixtureTest(unittest.TestCase):
     """seed=18, random policy: 通常荒牌流局でtenpai/notenが混在する例。"""
 
     def test_exhaustive_draw_tenpai_matches_noten_penalty_split(self) -> None:
-        stats, env = _play(18, _random_action)
+        stats, env = _play(18, _random_action, fixed_wall=True)
 
         self.assertTrue(all(seat_stats.exhaustive_draw for seat_stats in stats))
         end_scores = env.scores()
@@ -164,7 +165,7 @@ class AbortiveDrawFixtureTest(unittest.TestCase):
     """seed=1131, random policy: kyushu_kyuhai(九種九牌)はexhaustive_drawではない。"""
 
     def test_kyushu_kyuhai_is_excluded_from_exhaustive_draw(self) -> None:
-        stats, _env = _play(1131, _random_action)
+        stats, _env = _play(1131, _random_action, fixed_wall=True)
 
         self.assertFalse(any(seat_stats.exhaustive_draw for seat_stats in stats))
         self.assertTrue(
@@ -186,7 +187,7 @@ class MultiRonFixtureTest(unittest.TestCase):
     """
 
     def test_multi_ron_deal_in_loss_is_summed_and_counted_once(self) -> None:
-        stats, env = _play(631429, _greedy_win_and_call_action)
+        stats, env = _play(631429, _greedy_win_and_call_action, fixed_wall=True)
 
         hora_events = [e for e in env.mjai_log if e.get("type") == "hora"]
         self.assertEqual(len(hora_events), 2)

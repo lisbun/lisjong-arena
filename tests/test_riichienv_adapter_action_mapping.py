@@ -22,6 +22,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from _riichienv_walls import fixture_wall
 from lisjong.policy_contract import (
     AnkanAction,
     ChiAction,
@@ -43,6 +44,7 @@ from riichienv import Action as RiichiEnvAction
 from riichienv import ActionType, Meld, MeldType, Observation, RiichiEnv
 
 import lisjong_arena.riichienv.adapter.action_mapping as action_mapping
+from lisjong_arena.riichienv.adapter import translate_external_action
 from lisjong_arena.riichienv.adapter.action_mapping import (
     ActorMismatchError,
     ContextResolutionError,
@@ -304,7 +306,7 @@ class RiichiConversionTest(unittest.TestCase):
 
 
 class CallTargetVersionCompatibilityTest(unittest.TestCase):
-    """RiichiEnv 0.4.8 / 0.4.10 / 0.4.11 の last_discard semantic drift を固定する。"""
+    """RiichiEnv 0.4.8 / 0.4.10 / 0.4.11 / 0.4.12 の last_discard semantic drift を固定する。"""
 
     def test_0_4_8_treats_last_discard_as_player_index(self) -> None:
         action = make_action(
@@ -322,7 +324,7 @@ class CallTargetVersionCompatibilityTest(unittest.TestCase):
 
         self.assertEqual(mapping.candidates[0].target, Seat.SEAT_3)
 
-    def test_0_4_10_and_0_4_11_treat_last_discard_as_physical_tile_id(self) -> None:
+    def test_known_physical_tile_versions_resolve_last_discard(self) -> None:
         action = make_action(
             ActionType.PON, tile=119, consume_tiles=[116, 117], actor=2
         )
@@ -333,12 +335,27 @@ class CallTargetVersionCompatibilityTest(unittest.TestCase):
             last_discard=119,
         )
 
-        for version in ("0.4.10", "0.4.11"):
+        for version in ("0.4.10", "0.4.11", "0.4.12"):
             with self.subTest(version=version):
                 with mock.patch.object(action_mapping, "_RIICHIENV_VERSION", version):
                     mapping = _build_mapping(obs)
 
                 self.assertEqual(mapping.candidates[0].target, Seat.SEAT_3)
+
+    def test_conflicting_hora_target_rejected(self) -> None:
+        for kind, expected in [(ActionType.RON, 3), (ActionType.TSUMO, 2)]:
+            action = make_action(kind, tile=119, actor=2)
+            obs = make_observation(
+                player_id=2,
+                legal_actions=[action],
+                discards=[[], [], [], [119]],
+                last_discard=119,
+            )
+            action.target = 1
+            with self.assertRaises(ContextResolutionError):
+                translate_external_action(action, obs, Seat(2))
+            action.target = expected
+            translate_external_action(action, obs, Seat(2))
 
     def test_0_4_8_rejects_physical_tile_shaped_last_discard(self) -> None:
         obs = make_observation(
@@ -1406,9 +1423,10 @@ class InformationBoundaryTest(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
-def _advance_preferring(env: RiichiEnv, action_type: ActionType, max_steps: int):
+def _advance_preferring(case: int, action_type: ActionType, max_steps: int):
     """各decisionでaction_typeを優先しつつ、最初にaction_typeを選べたstepで停止する。"""
-    obs_map = env.reset()
+    env = RiichiEnv(seed=case)
+    obs_map = env.reset(wall=fixture_wall(case))
     for step in range(max_steps):
         if not obs_map or env.done():
             break
@@ -1490,11 +1508,10 @@ def _find_across_seeds(seeds, action_type: ActionType, max_steps: int):
 
 
 class LiveRiichiEnvRegressionTest(unittest.TestCase):
-    """#27で実測したRiichiEnv 0.4.8局面をseed固定で再現し、変換をregression化する。"""
+    """#27で実測したRiichiEnv 0.4.8局面を固定の合成牌山で再現し、変換をregression化する。"""
 
     def test_chi_seed1_step1(self) -> None:
-        env = RiichiEnv(seed=1)
-        (pid, obs), _ = _advance_preferring(env, ActionType.CHI, 5)
+        (pid, obs), _ = _advance_preferring(1, ActionType.CHI, 5)
         mapping = _build_mapping(obs)
 
         self.assertTrue(any(isinstance(c, ChiAction) for c in mapping.candidates))
@@ -1503,8 +1520,7 @@ class LiveRiichiEnvRegressionTest(unittest.TestCase):
         self.assertEqual(resolved.action_type, ActionType.CHI)
 
     def test_pon_seed1_step19(self) -> None:
-        env = RiichiEnv(seed=1)
-        (pid, obs), _ = _advance_preferring(env, ActionType.PON, 25)
+        (pid, obs), _ = _advance_preferring(1, ActionType.PON, 25)
         mapping = _build_mapping(obs)
 
         pon = next(c for c in mapping.candidates if isinstance(c, PonAction))
@@ -1512,8 +1528,7 @@ class LiveRiichiEnvRegressionTest(unittest.TestCase):
         self.assertEqual(resolved.action_type, ActionType.PON)
 
     def test_kakan_seed2_step46(self) -> None:
-        env = RiichiEnv(seed=2)
-        (pid, obs), _ = _advance_preferring(env, ActionType.KAKAN, 60)
+        (pid, obs), _ = _advance_preferring(2, ActionType.KAKAN, 60)
         mapping = _build_mapping(obs)
 
         kakan = next(c for c in mapping.candidates if isinstance(c, KakanAction))
@@ -1521,8 +1536,7 @@ class LiveRiichiEnvRegressionTest(unittest.TestCase):
         self.assertEqual(resolved.action_type, ActionType.KAKAN)
 
     def test_daiminkan_seed5_step48(self) -> None:
-        env = RiichiEnv(seed=5)
-        (pid, obs), _ = _advance_preferring(env, ActionType.DAIMINKAN, 60)
+        (pid, obs), _ = _advance_preferring(5, ActionType.DAIMINKAN, 60)
         mapping = _build_mapping(obs)
 
         daiminkan = next(
@@ -1532,8 +1546,7 @@ class LiveRiichiEnvRegressionTest(unittest.TestCase):
         self.assertEqual(resolved.action_type, ActionType.DAIMINKAN)
 
     def test_ankan_seed18_step4(self) -> None:
-        env = RiichiEnv(seed=18)
-        (pid, obs), _ = _advance_preferring(env, ActionType.ANKAN, 10)
+        (pid, obs), _ = _advance_preferring(18, ActionType.ANKAN, 10)
         mapping = _build_mapping(obs)
 
         ankan = next(c for c in mapping.candidates if isinstance(c, AnkanAction))
@@ -1541,8 +1554,7 @@ class LiveRiichiEnvRegressionTest(unittest.TestCase):
         self.assertEqual(resolved.action_type, ActionType.ANKAN)
 
     def test_riichi_seed19_step19(self) -> None:
-        env = RiichiEnv(seed=19)
-        (pid, obs), _ = _advance_preferring(env, ActionType.RIICHI, 25)
+        (pid, obs), _ = _advance_preferring(19, ActionType.RIICHI, 25)
         mapping = _build_mapping(obs)
 
         riichi = next(c for c in mapping.candidates if isinstance(c, RiichiAction))
@@ -1561,8 +1573,7 @@ class LiveRiichiEnvRegressionTest(unittest.TestCase):
         self.assertEqual(resolved.action_type, ActionType.RON)
 
     def test_tsumo_seed14_step82(self) -> None:
-        env = RiichiEnv(seed=14)
-        (pid, obs), _ = _advance_preferring(env, ActionType.TSUMO, 90)
+        (pid, obs), _ = _advance_preferring(14, ActionType.TSUMO, 90)
         mapping = _build_mapping(obs)
 
         tsumo = next(c for c in mapping.candidates if isinstance(c, TsumoAction))
@@ -1570,8 +1581,7 @@ class LiveRiichiEnvRegressionTest(unittest.TestCase):
         self.assertEqual(resolved.action_type, ActionType.TSUMO)
 
     def test_kyuushu_kyuuhai_seed228_step3(self) -> None:
-        env = RiichiEnv(seed=228)
-        (pid, obs), _ = _advance_preferring(env, ActionType.KYUSHU_KYUHAI, 10)
+        (pid, obs), _ = _advance_preferring(228, ActionType.KYUSHU_KYUHAI, 10)
         mapping = _build_mapping(obs)
 
         kyuushu = next(
@@ -1584,7 +1594,7 @@ class LiveRiichiEnvRegressionTest(unittest.TestCase):
         # lisbun/lisjong#27の[AI-REVIEW]対応実測で確認したkakan chankan局面(seed=677)を
         # 再現し、RonAction.targetがkakan行為者へ解決されることを固定する。
         env = RiichiEnv(seed=677)
-        obs_map = env.reset()
+        obs_map = env.reset(wall=fixture_wall(677))
         kakan_actor = None
         chankan_observation = None
         for _ in range(200):
@@ -1613,6 +1623,19 @@ class LiveRiichiEnvRegressionTest(unittest.TestCase):
                     break
         self.assertIsNotNone(chankan_observation, "chankan scenario did not reproduce")
 
+        self.assertIsNone(chankan_observation.drawn_tile)
+        restored = Observation.deserialize_from_base64(
+            chankan_observation.serialize_to_base64()
+        )
+        self.assertIsNone(restored.drawn_tile)
+        self.assertEqual(
+            [
+                a.target
+                for a in restored.legal_actions()
+                if a.action_type == ActionType.RON
+            ],
+            [kakan_actor_seen],
+        )
         mapping = _build_mapping(chankan_observation)
         ron_candidates = [c for c in mapping.candidates if isinstance(c, RonAction)]
         self.assertEqual(len(ron_candidates), 1)

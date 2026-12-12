@@ -1,4 +1,4 @@
-"""Gate 0 — RiichiEnv 0.4.10 hybrid replay -> exact DecisionContext.
+"""Gate 0 — RiichiEnv hybrid replay -> exact DecisionContext.
 
 Kyoku.steps() identifies decision opportunities and implicit Pass. Its optional
 Action.actor and malformed call consume fields never define the teacher action.
@@ -319,6 +319,9 @@ class GameUnsupportedReason(Enum):
     UNRECOGNIZED_EVENT_TYPE = "unrecognized_event_type"
     REPLAY_ENGINE_REJECTED_EVENT = "replay_engine_rejected_event"
     MALFORMED_EVENT = "malformed_event"
+    GAME_UUID_MISMATCH = "game_uuid_mismatch"
+    TRIPLE_RON_DRAW = "triple_ron_draw_without_individual_hora"
+    ANKAN_RESPONSE = "unsupported_ankan_response"
     AMBIGUOUS_ACTION_ATTRIBUTION = "ambiguous_action_attribution"
     DECISION_OPPORTUNITY_WITHOUT_ACTION = "decision_opportunity_without_action"
     OBSERVED_ACTION_NOT_IN_EXACT_LEGAL_SET = "observed_action_not_in_exact_legal_set"
@@ -480,6 +483,7 @@ class _ReplayAction:
     actor: int
     tile: int | None
     consume_tiles: tuple[int, ...]
+    target: int | None = None
 
 
 class _ReplayObservation:
@@ -759,6 +763,7 @@ def _repair_discard_identity(raw, legal_actions) -> tuple:
                 actor=raw.player_id if action.actor is None else action.actor,
                 tile=tile,
                 consume_tiles=tuple(action.consume_tiles),
+                target=getattr(action, "target", None),
             )
         )
     return tuple(repaired_hand), drawn_repaired, tuple(repaired), ambiguous
@@ -968,6 +973,9 @@ def _prefix_for_step(
         triggers = {"tsumo", "reach", "chi", "pon", "daiminkan"}
     for index in range(end - 1, start - 1, -1):
         event = events[index]
+        if response and event.get("type") == "ankan":
+            # A kokushi claim/pass cannot use an earlier discard as its trigger.
+            raise _GameUnsupported(GameUnsupportedReason.ANKAN_RESPONSE)
         if event.get("type") in triggers and (
             event.get("actor") != seat if response else event.get("actor") == seat
         ):
@@ -1057,9 +1065,8 @@ def _replay_decisions(
                                 break
                             teacher_index = index
                             break
-                        # RiichiEnv 0.4.10 emits only the first Hule winner.
-                        # A later sibling is separately checked against the same
-                        # apply_event pre-response snapshot.
+                        # Multiple winners share the same pre-response prefix.
+                        # Never align across an unrelated action.
                         previous = events[cursor]
                         if not (
                             event["type"] == "hora"
@@ -1306,6 +1313,17 @@ def _materialize_game(
 ) -> GameMaterialization:
     for event in events:
         _validate_replay_event(event)
+        # Compare a supplied ID before either replay stream. Never feed it to PolicyInput.
+        if (
+            event["type"] == "start_game"
+            and "game_uuid" in event
+            and event["game_uuid"] != game_id
+        ):
+            raise _GameUnsupported(GameUnsupportedReason.GAME_UUID_MISMATCH)
+        # v0.4.12 emits three RON steps for one Tenhou draw. This materializer
+        # requires one exact teacher event per winner. Never manufacture passes.
+        if event["type"] == "ryukyoku" and event.get("reason") == "sanchaho":
+            raise _GameUnsupported(GameUnsupportedReason.TRIPLE_RON_DRAW)
     replay_by_prefix, replay_by_teacher = _replay_decisions(events)
     riichi_furiten_confirmed_from = _confirmed_permanent_riichi_furiten(
         replay_by_prefix
@@ -1480,10 +1498,7 @@ def _materialize_game(
             if actor is not None and int(actor) not in open_decisions:
                 # replay seamがそのseatへdecision opportunityを一度も
                 # 提示していないのに、recordにはそのseatのactionがある。
-                # 観測済みteacher actionをsilentに捨てない。実測では
-                # `RiichiEnv.apply_event()` / `observe_event()`のどちらも
-                # kakanに対する槍槓(chankan)のron response windowを
-                # 再構成しないため、槍槓を含むgameはここでfail closedする。
+                # 観測済みteacher actionをsilentに捨てない。
                 raise _GameUnsupported(
                     GameUnsupportedReason.OBSERVED_ACTION_WITHOUT_DECISION_OPPORTUNITY
                 )
@@ -1887,6 +1902,7 @@ def _observed_internal_action(view, external, mjai: dict, seat: Seat):
         actor=int(seat) if external.actor is None else external.actor,
         tile=external.tile,
         consume_tiles=tuple(external.consume_tiles),
+        target=getattr(external, "target", None),
     )
     try:
         internal = translate_external_action(action, view, seat)

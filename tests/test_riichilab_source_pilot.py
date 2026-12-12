@@ -723,6 +723,36 @@ class MaterializationCoverageTests(unittest.TestCase):
             "ron", [row.teacher_action_family for row in materialize(ron_log()).rows]
         )
 
+    def test_game_uuid_is_checked_before_replay(self):
+        events = ron_log()
+        game_id = "00000000-0000-4000-8000-000000000001"
+        events[0]["game_uuid"] = game_id
+        result = materialize(events, game_id=game_id)
+        self.assertTrue(result.supported, result.unsupported_reason)
+        self.assertEqual(result.rows, materialize(ron_log(), game_id=game_id).rows)
+        mismatch = materialize(events, game_id="different")
+        self.assertIs(
+            mismatch.unsupported_reason, GameUnsupportedReason.GAME_UUID_MISMATCH
+        )
+        self.assertEqual(mismatch.rows, ())
+
+    def test_triple_ron_draw_cannot_become_three_passes(self):
+        events = multi_ron_log()
+        events[4:6] = [{"type": "ryukyoku", "reason": "sanchaho", "deltas": [0] * 4}]
+        result = materialize(events)
+        self.assertIs(result.unsupported_reason, GameUnsupportedReason.TRIPLE_RON_DRAW)
+        self.assertEqual(result.rows, ())
+
+    def test_ankan_response_cannot_attach_to_earlier_discard(self):
+        events = [{"type": "dahai", "actor": 0}, {"type": "ankan", "actor": 1}]
+        for kind in (
+            materialization_module.ActionType.RON,
+            materialization_module.ActionType.PASS,
+        ):
+            with self.assertRaises(materialization_module._GameUnsupported) as caught:
+                materialization_module._prefix_for_step(events, 0, 2, kind, 2)
+            self.assertIs(caught.exception.reason, GameUnsupportedReason.ANKAN_RESPONSE)
+
     def test_multi_ron_materializes_every_winner_from_the_same_prefix(self):
         result = materialize(multi_ron_log())
         self.assertTrue(result.supported)
@@ -947,16 +977,46 @@ class MaterializationCoverageTests(unittest.TestCase):
         self.assertEqual(ron.feature_payload, variant_ron.feature_payload)
         self.assertEqual(ron.legal_mask_payload, variant_ron.legal_mask_payload)
 
-    def test_chankan_pass_is_not_inferred_without_replay_step(self):
+    def test_chankan_pass_uses_the_actual_kan_response(self):
+        events = kakan_log(with_chankan_ron=False)
+        index = next(i for i, event in enumerate(events) if event["type"] == "kakan")
+        by_prefix, _ = materialization_module._replay_decisions(events)
+        response = by_prefix[(0, 3, index)]
+        self.assertEqual(response.action_type, materialization_module.ActionType.PASS)
+        self.assertIn(
+            materialization_module.ActionType.RON,
+            [a.action_type for a in response.observation.legal_actions()],
+        )
+        result = materialize(events)
+        self.assertTrue(result.supported, result.unsupported_reason)
+        self.assertTrue(any(r.actor_seat == 3 and r.implicit_pass for r in result.rows))
+
+    def test_chankan_pass_cannot_be_attributed_to_another_seat(self):
         log = kakan_log(with_chankan_ron=False)
         kakan_index = next(i for i, event in enumerate(log) if event["type"] == "kakan")
-        log.insert(kakan_index + 1, {"type": "none", "actor": 3})
+        log.insert(kakan_index + 1, {"type": "none", "actor": 2})
         result = materialize(log)
         self.assertFalse(result.supported)
-        self.assertIs(
+        self.assertEqual(result.rows, ())
+        self.assertIn(
             result.unsupported_reason,
-            GameUnsupportedReason.REPLAY_DECISION_ALIGNMENT_FAILED,
+            {
+                GameUnsupportedReason.REPLAY_DECISION_ALIGNMENT_FAILED,
+                GameUnsupportedReason.OBSERVED_ACTION_WITHOUT_DECISION_OPPORTUNITY,
+            },
         )
+
+    def test_current_kyuushu_reason_matches_only_the_declaring_seat(self):
+        log = kyuushu_log()
+        log[3]["reason"] = "kyushu_kyuhai"
+        result = materialize(log)
+        self.assertTrue(result.supported, result.unsupported_reason)
+        self.assertEqual(
+            [(r.actor_seat, r.teacher_action_family) for r in result.rows],
+            [(0, "kyuushu_kyuuhai")],
+        )
+        log[3]["actor"] = 1
+        self.assertFalse(materialize(log).supported)
 
     def test_kyuushu_exact_legal_candidate_is_materialized(self):
         result = materialize(kyuushu_log())
