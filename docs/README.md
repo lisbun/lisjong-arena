@@ -23,10 +23,9 @@ repository READMEは入口に留め、本ページで「いま正本として読
 | [Claude Code workflow](claude-code-workflow.md) | repository development workflow |
 | [評価artifactのbinding確認表](evaluation-artifact-binding-checklist.md) | 評価artifactのwrite / read / join / verify / lock経路を変えるPRのnegative fixture確認表（project#137 C1） |
 | [Testing policy](testing.md) | current test placement, CI coverage, and consolidation gate |
-| [Strength Loop seed preparation](strength-loop-seeds.md) | S1/S2予約要求とlive allocation照合。正式seedは残量確認のみ |
 | [Rust-only consumer compatibility](rust-only-consumer-compatibility.md) | D3: 保存物の読取・再集計と旧Policy再実行の境界、Rust-only移行の順序 |
 
-ここへ載ることは、Arenaがstable AI semanticsのownerになることを意味しない。`PolicyInput`、Policy behavior、HandBelief、value / risk、production Policy等のstable AI-side semanticsは、該当する場合 `lisjong` がownerである。
+既存のPolicyInputなどはlisjongが所有する。新規Learningはlisjong-learningが学習・推論の意味を持つ。Arenaは両AIの実行・比較を担う。
 
 ## 2. Current execution / acquisition operator docs
 
@@ -46,20 +45,26 @@ repository READMEは入口に留め、本ページで「いま正本として読
 - [RiichiLab bounded server-log corpus](riichilab-corpus.md)
 - [RiichiLab downstream reconstruction qualification](riichilab-downstream-qualification.md)
 - [RiichiLab source pilot](riichilab-source-pilot.md)
+### 評価契約と実施記録
 
+以下の実行票・計画の「次の手順」は当時の契約。完了・中止・新規実行の可否は各Issueの現行判断に従う。
+
+- [#625 実行票](points-pilot-625.md)は戦略上中止（NOT-RUN）。[Project #134](https://github.com/lisbun/lisjong-project/issues/134)の調査は完了。補正効果・採算は未測定。
+- [旧loopのseed設計](strength-loop-seeds.md)・[guard](strength-loop-guard.md)は凍結済みの参考資料。運用の準備・予約を開始しない。
+- [lisjong #285のformal test](hand-belief-formal-test-285.md)は実装済み・未実行。凍結条件は変更しない。
 ### Bounded evaluation contracts pending execution
 
 - [Progression development evaluation](progression-development-evaluation.md) — Issue #252のfeasibility gate + paired passive-x3 development screen（real executionはmerge後のoperator作業）
-- [Overall Champion AABB half-game formal protocol v1](overall-champion-aabb-half.md) — Issue #250のcross-family Overall determination protocol / lock / bundle verification（actual 400-hanchan formal runはmerge後のoperator作業）
+- [旧Overall AABB v1](overall-champion-aabb-half.md) — [#583 / #588](https://github.com/lisbun/lisjong-arena/issues/588#issuecomment-6886499017) 完了。400半荘の直接証拠は保存、指定制度は廃止。
 - [#423 最新候補対ChampionのRust実行入口](heuristic-candidate-423.md) — event固有のallocation・wheel/revision lock・親/worker証跡と操作手順
 - [AABB半荘比較の局単位診断（#432）](aabb-kyoku-diagnostic-432.md) — #423の400半荘を決定的に再生し、局単位の客観的結果と差の内訳を記述分析する診断ツール（正式評価・判定は変更しない）
-- [Heuristic candidate AABB half-game protocol v1](heuristic-candidate-aabb-half.md) — Issue #375のfamily-internal candidate評価（uma/oka final score primary）/ AWS executor（actual 400-hanchan runはmerge後のoperator作業）
-- [Heuristic candidate engine AABB half-game protocol v1 — 仕様](heuristic-candidate-engine-aabb-half.md) — Issue #452（parent lisjong-project#83）のlisjong-engine版family-internal評価のprotocol・bridge検証・局単位記録の仕様固定（実装・校正・実行は未着手）
+- [旧Heuristic AABB v1](heuristic-candidate-aabb-half.md) — #375の実施済み採用根拠。旧protocolのまま保存。
+- [Heuristic engine AABB v1](heuristic-candidate-engine-aabb-half.md) — 実装・限定校正済み。新規正式eventは[Project #83](https://github.com/lisbun/lisjong-project/issues/83)の条件を個別確認。
 - [L0.3 outcome-Q paired-strength protocol v1](l03-paired-strength-385.md) — Issue #385（parent lisjong-project#79 Step F）のoutcome-Q vs canonical-first paired focal-seat評価のpre-execution lock（Step G実行はlock後のoperator作業）
 - [Pure-offense benchmark v1](pure-offense-benchmark.md) — Issue #389のfocal vs passive tsumogiri x3 offense benchmark（局収支・形式聴牌速度・和了速度のdescriptive profile + paired comparison。calibration実行はmerge後のoperator作業）
 - [Rust向聴数backend：AWS workerへのopt-in導入と検証](rust-shanten-backend-400.md) — Issue #400（親lisjong#216）のwheel導入・fail-closed・worker検査・同値性/性能測定とAWS実行計画
 - [Champion 2botのR5 Rust版でのAWS試運転](aws-riichilab-rust-434.md) — 30分試運転、wheel転送・権限、停止・回収、時間評価の限界
-- [現行のlisjong pin・Rust wheelの組み合わせ](lisjong-native-wheel-current.md) — Issue #434：lisjong `51e832e`（#233）とR5対応wheel（API_VERSION 3）。過去の#423 / #409の固定記録は別文書に保持
+- [lisjong pinとwheelの記録](lisjong-native-wheel-current.md) — 実際の実行revision・pin・wheel・gateを再照合する。
 - [同点数牌paijia候補の開発比較: 実行前計画](paijia-tie-screen-520.md) — Issue #520（親lisjong-project#84、候補lisjong#330）。B自己対局8半荘での変更頻度gateと、通過時だけの32 seeds × 6配置の開発screen（DEVELOPMENT、実行は別承認）
 - [凍結paijia候補の混成相手focal比較: 実行前計画](focal-mixed-recheck-522.md) — Issue #522（親lisjong-project#84、候補lisjong#330、前段#520）。新規32 seeds × 4 rotation × A/Bの256半荘を固定相手3者と1回だけ比べる開発再確認（DEVELOPMENT、実行は別承認）
 - [単独副露者genbutsu候補のshadow変更頻度・時間gate: 実行前計画](single-open-genbutsu-activation-524.md) — Issue #524（親lisjong-project#84、候補lisjong#343）。B自己対局8半荘で、Aを通常・trace実行の両方でshadow採点する変更頻度gate（DEVELOPMENT、実行は別承認。192半荘screenは後続Issue）
@@ -70,9 +75,9 @@ repository READMEは入口に留め、本ページで「いま正本として読
 - [pon-first-pass-branch-v1：P1 pilot](pon-first-pass-branch-553.md) — Issue #553（設計lisjong#362、wrapper lisjong#363）。門前の最初のPonだけPassへ替え、以後はChampionへ戻すD armで、成立 / ロン取消の分母つき記録・対の分散・1 seedの費用・データ品質を測り、本学習の配分（将来のTEST分岐見込み500以上）を判定するplan・観測・strict verify（DEVELOPMENT、実行は後続の実行Issue）
 - [pon-first-pass-source-v1：P1学習のTRAIN / TEST source](pon-first-pass-source-556.md) — Issue #556（設計lisjong#365、consumer lisjong#366）。40-seedブロック×3のTRAIN / TEST生成、TESTの凍結artifact束縛、ブロック3時間・session 4時間と累積14時間の開始条件（seed数は縮めない）、Δの統計を持たないsummary（DEVELOPMENT、実行は後続の実行Issue）
 - [L2a合成Policyの動作確認](l2a-runtime-smoke-507.md) — Issue #507（親lisjong#318）。凍結したL2a 1席 + C0 3席の16半荘で、完走・全判断の合法・推論時間・RSSを記録する（強さの比較はしない）
-- [リーチ下1向聴の押し引き候補の半荘開発比較](engine-aabb-evaluation.md#14-リーチ下1向聴の押し引き候補の半荘開発比較591) — Issue #591（候補lisjong#377、東1局の確認lisjong#379）。固定候補と現Heuristic Championのengine AABB、K = 500・stage分割実行・事前固定の判定規則（DEVELOPMENT。正式評価・昇格の根拠ではない）
+- [RRの開発比較](engine-aabb-evaluation.md#14-リーチ下1向聴の押し引き候補の半荘開発比較591) — [#591](https://github.com/lisbun/lisjong-arena/issues/591#issuecomment-6898904723) は500 blocks、INCONCLUSIVE-DEVELOPMENT。RRは開発版。
 - [#387候補の6候補同時shadow（発動頻度測定）](all-last-placement-shadow.md) — lisjong #387。RRの基準runの上で6候補を同時に評価し、ゲート到達・規則発動・実際の行動変更と最初の分岐を候補ごとに数える。shadowあり / なしの客観記録の一致検査と、既使用development seedでの測定計画（未承認）
-- [Learning family昇格評価：engine AABB](learning-candidate-engine-aabb.md) — Issue #562（設計lisjong#368）。L2a合成Policy対Learning Champion Arm Yのengine全6配置・K = 100・平均最終順位のprotocol・3 artifact binding・lock・result・strict verify・局記録（実装のみ。準備gateと正式実行は別Issue）
+- [既存Learning engine AABB](learning-candidate-engine-aabb.md) — 旧Arm Y対L2a。#573 STOP / INVALID、[#582](https://github.com/lisbun/lisjong-arena/issues/582#issuecomment-6721820386) 600/600 VALID、L2aがLearning Stable。
 - [通常ツモ補正の射影・join・κ・置換不変性fixture](draw-correction.md) — Issue #598（設計lisjong#390、API lisjong#391、capture #596）。learning engine AABBの順位差だけを対象に、`pre_draw`の射影・半荘結果とのjoin・D / Xのcontrast・κの推定とwrite-once凍結・split検査・補正の分析（r・paired block bootstrap）と、pのgateである未公開牌の置換不変性fixture（実装のみ。pilotは別承認）
 - [#245 待ち確率推定器の正式test](riichi-wait-formal-245.md) — Issue #447（owner lisjong#245）の予約済み新規seed 932000..932099の生成・`select`・`test`をAWS 1台で実行する経路（actual runはmerge後のoperator作業）
 - [聴牌PUSH/FOLDの対比較source producerとpilot](tenpai-push-fold-source-476.md) — Issue #476（owner lisjong#254）。lisjong#288のwire契約どおりに押す／降りるの局の結果を対で記録する経路と、16半荘pilotの固定値（pilotの実行はmerge後のoperator作業）

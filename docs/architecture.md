@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`lisjong-arena` は、lisjongのPolicy / agentをconcrete environmentで実行・観測し、そのcandidate / Policyをcontrolled / reproducibleな条件で比較・評価するrepositoryである。canonicalなLearning / Learned Policy capabilityは`lisjong`が所有する。
+`lisjong-arena` はHeuristicとLearningを実行・観測・比較する。既存の接続先はlisjongとengine。新規Learningの接続方式は未決であり、両AIのconsumerという責務は新規経路の動作保証ではない。
 
 project-wideなrepository responsibilityとdependency directionは[`lisjong-project`](https://github.com/lisbun/lisjong-project)の[`docs/architecture.md`](https://github.com/lisbun/lisjong-project/blob/main/docs/architecture.md)を正本とする。本書は、その方針を`lisjong-arena`内部の責務・依存方向・promotion boundaryへ具体化するrepository-local architectureの正本である。
 
@@ -22,7 +22,7 @@ objective / player-safe evidence
         +------------------------------+
         |                              |
         v                              v
-lisjong Learning                 Arena Evaluation
+AI owner                         Arena Evaluation
 builds the candidate             measures the candidate
 ```
 
@@ -41,7 +41,7 @@ Arena Evaluation
 
 Arenaにはhistorical / already-locked experiment-local ML implementationが残り得る。これは移行期間のphysical placement / evidence preservationであり、新しいcanonical responsibilityではない。
 
-既存のArena AWS execution surfaceがconcrete training workloadをhostすることもできるが、training semantics / executable entry pointのownerは`lisjong`である。hosting locationからsemantic ownershipを推論しない。
+既存のArena AWS execution surfaceがconcrete training workloadをhostすることもできるが、training semantics / executable entry pointのownerは該当AI側である。hosting locationからsemantic ownershipを推論しない。
 
 ## Module placement and shared infrastructure
 
@@ -122,7 +122,7 @@ neutral layerはexperiment packageをimportしない。purpose-specific module�
 新規または新たにstable/shared化するcodeは、原則として次の方向を守る。
 
 ```text
-            lisjong
+            AI owner
        AI / Learning semantics
           ^              ^
           |              |
@@ -135,7 +135,7 @@ Execution / Observation  Evaluation
 - Shared Arena Infrastructureはhistorical Phase / Stage packageへ依存しない。
 - Execution / Observationはtraining objective、research hypothesis、AABB / ABBB semantics、strength statisticsへ依存しない。
 - core Evaluationは特定experimentのtrainer / checkpoint内部実装へ依存しない。
-- canonical feature / dataset / teacher / trainer / model / inference semanticsは`lisjong`をconsumeする。
+- feature / dataset / teacher / trainer / model / inferenceの意味は各AI ownerの契約に従う。
 - historical / transitional experiment packageはpreservation対象であり、新規shared codeのdependency ownerにはしない。
 - **new stable/shared codeはhelper再利用だけを理由にhistorical experiment packageをimportしない。**
 
@@ -153,7 +153,7 @@ B. responsibility-neutral reusable infrastructure
    -> EXTRACT when bounded and justified
 
 C. stable AI/domain semantics
-   -> canonical owner is lisjong
+   -> respective AI owner
 
 D. truly dead / superseded code
    -> separate evidence-backed cleanup only
@@ -179,9 +179,7 @@ splitは、例えば次のpressureが複数同時に具体化した場合だけ�
 - 一責務に明確に独立したdistribution / lifecycle contractが成立する
 - historical / transitional packageのpreservation burdenがtarget responsibilityのrelease / dependency lifecycleをmaterially阻害する
 
-将来検討する場合も、LearningをArena内の別repositoryへ切り出す前提にはしない。
-canonical Learning ownerは`lisjong`のまま、Arena内部のExecution / Evaluation seamを
-boundedに評価する。
+Arena内部のExecution / Evaluation分割とAIの開発先を区別する。新規Learningの開発先はlisjong-learning。既存コードは一括移管しない。
 
 ## Execution / Observation
 
@@ -378,12 +376,12 @@ existing Arena implementation
     = historical / reference / transitional
 
 new canonical feature / dataset / teacher / trainer / model / inference
-    = lisjong
+    = lisjong-learning
 ```
 
 ### Purpose-specific before generic
 
-historical / transitional implementationもgeneric ML platformへ拡張しない。新しい共通Learning capabilityが必要なら、concrete use caseから`lisjong`側で設計する。
+既存実装を汎用ML基盤へ拡張しない。共通機能は具体的なconsumerが必要になった時点で各AI ownerと検討する。
 
 次をArenaのdefault non-goalとする。
 
@@ -404,7 +402,7 @@ player-safe observation + legal / applied action
 versioned reusable source record
         |
         v
-lisjong materialization / training
+AI owner: materialization / training
 
 omniscient / privileged truth
         |
@@ -416,11 +414,11 @@ reusable source recordのcanonical representationをencode済みfeature tensor�
 
 ### Stable semantics reuse
 
-shanten、ukeire、HandBelief、value / risk、feature / action vocabulary、teacher / label等のcanonical AI / Learning semanticsは`lisjong`をconsumeする。Arena都合で同じ意味契約を別定義しない。
+shanten、ukeire、HandBelief、value / risk、feature / action vocabulary、teacher / label等のcanonical AI / Learning semanticsは各AI ownerの契約を使う。Arena都合で同じ意味契約を別定義しない。
 
 ## Evaluation
 
-Execution / Observationまたは`lisjong`が生成したcandidateをconsumerとして利用し、Policy / game performanceを再現可能な条件で比較する。
+Execution / Observationまたは各AI ownerが生成したcandidateをconsumerとして利用し、Policy / game performanceを再現可能な条件で比較する。
 
 主な責務:
 
@@ -437,7 +435,7 @@ Execution / Observationまたは`lisjong`が生成したcandidateをconsumerと�
 - external benchmark protocol
 - external competitor orchestration
 
-Evaluationはcandidateを生成するLearning / research conditionを暗黙に変更しない。結果を見てtraining seed / feature / threshold / datasetを変更した場合は`lisjong`側のnew candidate / new experimentとして扱う。
+Evaluationはcandidateを生成するLearning / research conditionを暗黙に変更しない。結果を見てtraining seed / feature / threshold / datasetを変更した場合は該当AI側のnew candidate / new experimentとして扱う。
 
 portable automationでは、既存ABBB execution / artifact / aggregationを再実装せず、
 machine-readable specから1回のlocked orchestrationとしてcompositionする。このlayerは
@@ -450,8 +448,8 @@ ABBB primitives
 Automated Strength Evaluation
     -> one locked orchestration run
 
-future Strength Loop
-    -> project-level scheduling / promotion decision outside Arena
+historical Strength Loop (frozen)
+    -> no scheduling or automatic adoption authority
 ```
 
 ```text
@@ -464,7 +462,7 @@ INVALID
 
 ## AI / Learning semantics ownership
 
-以下は`lisjong`がcanonical ownerである。
+[Project #75](https://github.com/lisbun/lisjong-project/issues/75)・ADR 0012に従い、以下の意味は該当AI owner（Heuristic・既存Learningはlisjong、新規Learningはlisjong-learning）が管理する。以降のlisjong固有の型・契約は既存経路を指す。
 
 - `Policy`
 - `DecisionContext` / `PolicyInput`
@@ -497,7 +495,7 @@ result / retained evidence
         `--> extract reusable requirement / invariant
                  |
                  v
-           lisjong owner review
+           AI owner review
                  |
                  v
         canonical Learning contract
@@ -534,14 +532,14 @@ Objective execution
 
 Learning / experiment diagnostic
   metric definition / semantic threshold
-        -> lisjong
+        -> respective AI owner
 
   Arena-executed measurement / provenance
         -> Arena Execution / Evaluation as applicable
 
 Policy-internal analysis semantics
   shanten / ukeire / value / risk / selection reason
-        -> lisjong
+        -> respective AI owner
 ```
 
 Arenaはlisjong-produced `DecisionTrace` / `AnalysisTrace`等をtransport / persistenceしてよいが、payload semanticsを再定義しない。
@@ -657,14 +655,14 @@ historical Arena experimentのdataset / checkpoint identityはそのまま保持
 
 | Responsibility | Contract owner | Typical physical owner |
 | --- | --- | --- |
-| Policy / AI strategy | lisjong | lisjong |
+| Policy / AI strategy | 該当AI owner | lisjong / lisjong-learning |
 | `DecisionContext` / `PolicyInput` semantics | lisjong | lisjong |
 | `InternalAction` semantics | lisjong | lisjong |
-| shanten / ukeire / HandBelief / risk / value semantics | lisjong | lisjong |
-| model-facing feature / action vocabulary | lisjong | lisjong |
-| Learning dataset / teacher / label semantics | lisjong | lisjong |
-| model / training objective / trainer | lisjong | lisjong |
-| Learned Policy / learned estimator inference | lisjong | lisjong |
+| shanten / ukeire / HandBelief / risk / value semantics | 該当AI owner | lisjong / lisjong-learning |
+| model-facing feature / action vocabulary | 該当AI owner | lisjong / lisjong-learning |
+| Learning dataset / teacher / label semantics | 該当AI owner | lisjong / lisjong-learning |
+| model / training objective / trainer | 該当AI owner | lisjong / lisjong-learning |
+| Learned Policy / learned estimator inference | 該当AI owner | lisjong / lisjong-learning |
 | game rules / progression | lisjong-engine | lisjong-engine |
 | environment integration / runner / client | Arena Execution | lisjong-arena |
 | objective trace / raw execution observation | Arena Execution | lisjong-arena |
@@ -677,12 +675,12 @@ historical Arena experimentのdataset / checkpoint identityはそのまま保持
 | external benchmark orchestration | Arena Evaluation | lisjong-arena |
 | reusable paired-evaluation mechanics | Arena Evaluation | lisjong-arena |
 
-`contract owner != execution host`を明示する。Arena AWS surfaceが`lisjong`のtraining entry pointを実行しても、training semanticsのownerは変わらない。
+実行場所と契約の所有を分ける。Arenaがtraining entry pointをhostしても意味は各AI owner、観測schemaはproducer、population来歴は各実行ownerが管理する。
 
 ## Dependency direction
 
 project-wide architectureに従い、少なくとも次を維持する。
-
+以下は既存経路。新規Learningの接続ではpublic interface、allowlist、exact binding、合法手・情報境界とprivate情報の保護を維持する。任意importやcredential共有を許さず、公開CIの権限変更は別判断とする。
 ```text
 lisjong-arena -> lisjong
 lisjong-arena -> lisjong-engine
@@ -691,7 +689,7 @@ lisjong -X-> lisjong-arena
 lisjong-engine -X-> lisjong-arena
 ```
 
-Arenaがexecution / evaluationのためにlisjong AI / Learning semanticsをconsumeすることは許容する。historical experiment packageが残っていても、lisjong Learning pathがArena package / checkpoint / evaluatorへ依存する構造は作らない。
+両AIの契約を利用する。既存実装を理由にAI coreからArena package / checkpoint / evaluatorへの逆依存・循環依存を作らない。
 
 cross-repository source artifactはowner / version / provenanceを明示し、artifact経由のhidden reverse dependencyを作らない。
 

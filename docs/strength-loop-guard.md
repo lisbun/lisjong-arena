@@ -1,5 +1,7 @@
 # Strength Loop開始前guard（project #100の準備）
 
+> **凍結** — [Project #97](https://github.com/lisbun/lisjong-project/issues/97)に集約。以下の設計・未達事項は再検討用の履歴であり、controller接続や無人運用を開始しない。既存の安全検査は維持する。
+
 実装owner: Arena。横断条件: [project #100](https://github.com/lisbun/lisjong-project/issues/100)、
 権限: [ADR 0011](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0011-autonomous-strength-loop.md)。
 

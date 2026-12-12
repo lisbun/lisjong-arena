@@ -1,5 +1,7 @@
 # Automated Strength Evaluation v0
 
+> 単一のlock済み評価用。以下のfuture Strength Loopは[Project #97](https://github.com/lisbun/lisjong-project/issues/97)で凍結。自動実行や自動昇格の許可を与えない。
+
 ## Purpose
 
 Automated Strength Evaluation v0 composes the existing first-party ABBB

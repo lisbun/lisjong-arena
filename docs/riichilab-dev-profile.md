@@ -2,7 +2,9 @@
 
 `lisjong-dev` is the development RiichiLab execution identity owned by Arena.
 
-## Current Policy mapping
+A profile is an execution namespace. Neither Stable nor Development designates a live deployment. Before ranked participation, verify the installed pins, profile, resolved Policy and configuration, protocol compatibility, publication terms and explicit authorization. A pinned consumer such as Play can resolve the same name differently. See [Project #84](https://github.com/lisbun/lisjong-project/issues/84).
+
+## Policy mapping at this revision
 
 As of Issue #402, the RiichiLab serving mappings are:
 
@@ -18,7 +20,7 @@ runtime namespace   lisjong-baseline
 Policy              PlacementAwareSpeedCallPolicy
 ```
 
-`lisjong-dev` and `lisjong-baseline` therefore run the same current Heuristic Champion while keeping separate credentials and runtime namespaces. Production profile `lisjong` remains on `MinimalPolicy`.
+The two profiles select the same Policy class with separate credentials and runtime namespaces. Production profile `lisjong` maps to `MinimalPolicy`. Verify the actual deployed revision separately.
 
 The `lisjong-dev` profile is shared by the first-party validation and ranked entry points, so both use the same current Policy mapping:
 
@@ -60,7 +62,7 @@ The durable record is the information visible to lisjong during the game. It is 
 
 ## Interpretation boundary
 
-The selected Policy is the current Heuristic Champion. Binding it to the two RiichiLab profiles is a serving/configuration change; a live RiichiLab run does not by itself establish:
+This configuration does not identify an exact Stable build. A live run does not by itself establish:
 
 - hanchan superiority,
 - RiichiLab superiority,
