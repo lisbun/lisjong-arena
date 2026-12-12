@@ -5,6 +5,7 @@
 - ``fake_play*``: spawn worker内で#513のscript半荘（実対局ではない）と合成analysisを返す
 """
 
+import dataclasses
 import hashlib
 import os
 import subprocess
@@ -220,6 +221,17 @@ def fake_play_drifted(task):
         played.peak_rss_kib,
         policy_analysis=played.policy_analysis,
     )
+
+
+NATIVE = {"native": {"wheel_sha256": "0" * 64}}
+"""``local_environment_document`` の差し替え値（親processのpatchとspawn workerで同じ）。"""
+
+
+def fake_play_bound(task):
+    # Reports the environment the real spawn entry would: NATIVE + the rebound identity.
+    played = _played(task)
+    learning = binding.bind_learning(binding.parse_source(task.source)).identity
+    return dataclasses.replace(played, environment={**NATIVE, "learning": learning})
 
 
 def ledger_with(seeds):

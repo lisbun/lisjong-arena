@@ -89,6 +89,11 @@ Policy内部の推定（モデルの出力・特徴量など）は局recordへ�
 pinからbuildし、新規venvへ導入する。pathはすべて絶対path。
 
 ```bash
+python -m lisjong_arena.learning_discard_development plan \
+  --learning-root /abs/lisjong-learning --learning-commit <40-hex> \
+  --worker /abs/lisjong-learning/target/release/lisjong-learning --model /abs/model.txt \
+  --seed 472000 --wheel /abs/lisjong_native-….whl \
+  --timeout-seconds 300 --wall-seconds 1800 --score-timeout-seconds 5.0 > plan-preview.json
 python -m lisjong_arena.learning_discard_development run \
   --learning-root /abs/lisjong-learning --learning-commit <40-hex> \
   --worker /abs/lisjong-learning/target/release/lisjong-learning --model /abs/model.txt \
@@ -97,6 +102,10 @@ python -m lisjong_arena.learning_discard_development run \
   --output /abs/out/r0
 python -m lisjong_arena.learning_discard_development verify --output /abs/out/r0
 ```
+
+`plan` は対局せず、seed規則・Arena clean HEAD・環境とLearningの束縛を確かめてplanを標準出力へ出す
+（何も書かない）。実行前にその `plan_digest` をIssueへ記録し、`run` が同じ入力から作る `plan.json` の
+`plan_digest` と一致することを確かめる。
 
 失敗時（record・保存物の検査失敗を含む）は `STOP: <理由>` を出してexit 2。半荘のtimeoutではspawn workerが
 止められ、Rust workerは入力の終了で終わる。外側の上限は `timeout -s INT <秒>`（またはsystemd-runの
@@ -115,7 +124,7 @@ python -m lisjong_arena.learning_discard_development verify --output /abs/out/r0
 
 - binding: exact checkoutの束縛、commit・top-level・worker・未追跡・変更のdrift、interface版、他所の`adapters`、sourceの型、余分なfile（`__pycache__`）、assume-unchanged / skip-worktree、clean filterで隠した変更、外部のpycache prefix、symlink・`__init__.py`、残った`adapters.*`、bytecodeを書かないこと、呼び出し側の`GIT_DIR`
 - 1半荘: 実engine・試験用seed（20260824）で、席ごとの新しいworker、正常終了、呼び出し数とanalysisの一致、失敗時の全workerのabort、spawn入口の環境がplanと一致、半荘中のworker差し替えでSTOP
-- run / verify: 18半荘（scripted）の公開と再導出、JSON各fileと`raw/`の改ざん、別runの`raw/`の混入、別identityを返す半荘でSTOP、失敗時に何も公開しないこと、seed規則、planの束縛、環境の束縛失敗、CLIのSTOP
+- run / verify: 18半荘（scripted）の公開と再導出、JSON各fileと`raw/`の改ざん、別runの`raw/`の混入、別identityを返す半荘でSTOP、失敗時に何も公開しないこと、seed規則、planの束縛、`plan` が対局せずに出すplanと`run`のplanの一致、環境の束縛失敗、CLIのSTOP
 
 実Rust workerでの1半荘はopt-in（`LISJONG_LEARNING_ROOT`・`LISJONG_LEARNING_WORKER`・
 `LISJONG_LEARNING_MODEL` を指定したときだけ）。CIでは動かない。

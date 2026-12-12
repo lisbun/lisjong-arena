@@ -7,6 +7,7 @@ spawn workerで#513のscript半荘を返す ``fake_play*`` だけを使う。実
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import py_compile
@@ -572,6 +573,49 @@ class RunTests(_Isolated):
             runner.build_summary(
                 plan, replace(records, producer_revision="d" * 40), analysis
             )
+
+    def test_plan_command_prints_the_plan_that_run_uses(self):
+        source = fx.make_checkout(self.tmp)
+        arguments = [
+            "--learning-root", source.root,
+            "--learning-commit", source.commit,
+            "--worker", source.worker,
+            "--model", source.model,
+            "--seed", "472004",
+            "--wheel", "w.whl",
+            "--timeout-seconds", "60",
+            "--wall-seconds", "600",
+            "--score-timeout-seconds", "5.0",
+        ]  # fmt: skip
+        with (
+            mock.patch.object(
+                runner, "local_environment_document", return_value=fx.NATIVE
+            ),
+            mock.patch.object(
+                runner, "require_clean_arena_head", return_value="c" * 40
+            ),
+        ):
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(cli.main(["plan", *arguments]), 0)
+            printed = json.loads(out.getvalue())
+            self.assertEqual(printed, runner.parse_plan(printed))
+            self.assertFalse((self.tmp / "out").exists())  # planは何も書かない
+            summary = self.run_development(
+                self.tmp / "out",
+                source=source,
+                seeds=[472_004],
+                wheel_path="w.whl",
+                environment=None,
+                arena_revision=None,
+                play=fx.fake_play_bound,
+            )
+        self.assertEqual(summary["plan_digest"], printed["plan_digest"])
+        saved = json.loads((self.tmp / "out" / "plan.json").read_text())
+        self.assertEqual(saved, printed)
+        records = read_kyoku_records(
+            self.tmp / "out" / "raw", event_facts_required=True
+        )
+        self.assertEqual(records.producer_revision, "c" * 40)
 
     def test_cli_reports_a_stop(self):
         with mock.patch("sys.stderr"):

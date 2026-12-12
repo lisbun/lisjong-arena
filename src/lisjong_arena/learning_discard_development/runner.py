@@ -1,6 +1,7 @@
 """新規Learning discard-v1の半荘実行と開発比較（#630）。強さの結果・正式評価ではない。
 
 ```text
+plan    対局せずにplanを作る（runは同じ入力から同じplan_digestのplanを作る）
 run     seedごとにAABBの6配置を、1半荘ずつspawn workerで実行する
           A  Learning ``WorkerPolicy``（親 placement-aware-speed-call、親との比較あり）
           B  placement-aware-speed-call
@@ -611,8 +612,7 @@ def build_summary(plan: dict, records, analysis: dict) -> dict[str, object]:
 # ---------------------------------------------------------------------------
 
 
-def run_development(
-    output_dir: str | Path,
+def prepare_plan(
     *,
     source: LearningSource,
     seeds: Sequence[int],
@@ -621,18 +621,13 @@ def run_development(
     wall_seconds: int,
     score_timeout_seconds: float,
     ledger_path: str | Path = seed_registry.DEFAULT_LEDGER_PATH,
-    play: Callable[[LearningTask], PlayedHanchan] = play_learning_hanchan,
     environment: dict | None = None,
     arena_revision: str | None = None,
-    on_hanchan: Callable[[int, int], None] | None = None,
 ) -> dict[str, object]:
-    """seedごとの6配置を実行し、全部そろったときだけ新しいdirectoryへ公開する。"""
-    started = time.monotonic()
-    output = Path(output_dir)
-    if output.exists() or output.is_symlink():
-        raise FileExistsError(f"refusing to overwrite: {output}")
-    if not output.parent.is_dir():
-        raise LearningDevelopmentError("the output parent directory must exist")
+    """seed規則・Arena clean HEAD・実行環境とLearningの束縛を確かめてplanを作る（対局しない）。
+
+    ``run`` は同じ入力から同じplanを作る（``plan_digest`` が一致する）。
+    """
     try:
         ledger = seed_registry.load_ledger(ledger_path)
     except seed_registry.SeedRegistryError as error:
@@ -666,6 +661,43 @@ def run_development(
         wall_seconds=wall_seconds,
         score_timeout_seconds=score_timeout_seconds,
     )
+    return plan
+
+
+def run_development(
+    output_dir: str | Path,
+    *,
+    source: LearningSource,
+    seeds: Sequence[int],
+    wheel_path: str,
+    timeout_seconds: int,
+    wall_seconds: int,
+    score_timeout_seconds: float,
+    ledger_path: str | Path = seed_registry.DEFAULT_LEDGER_PATH,
+    play: Callable[[LearningTask], PlayedHanchan] = play_learning_hanchan,
+    environment: dict | None = None,
+    arena_revision: str | None = None,
+    on_hanchan: Callable[[int, int], None] | None = None,
+) -> dict[str, object]:
+    """seedごとの6配置を実行し、全部そろったときだけ新しいdirectoryへ公開する。"""
+    started = time.monotonic()
+    output = Path(output_dir)
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f"refusing to overwrite: {output}")
+    if not output.parent.is_dir():
+        raise LearningDevelopmentError("the output parent directory must exist")
+    plan = prepare_plan(
+        source=source,
+        seeds=seeds,
+        wheel_path=wheel_path,
+        timeout_seconds=timeout_seconds,
+        wall_seconds=wall_seconds,
+        score_timeout_seconds=score_timeout_seconds,
+        ledger_path=ledger_path,
+        environment=environment,
+        arena_revision=arena_revision,
+    )
+    environment, arena_revision = plan["environment"], plan["arena_revision"]
     tasks = [
         LearningTask(
             seed=item["seed"],
@@ -772,6 +804,7 @@ __all__ = [
     "parse_plan",
     "play_learning_hanchan",
     "play_task",
+    "prepare_plan",
     "require_development_seeds",
     "run_development",
     "verify_development",
