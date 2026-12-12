@@ -78,6 +78,7 @@ repository READMEは入口に留め、本ページで「いま正本として読
 - [RRの開発比較](engine-aabb-evaluation.md#14-リーチ下1向聴の押し引き候補の半荘開発比較591) — [#591](https://github.com/lisbun/lisjong-arena/issues/591#issuecomment-6898904723) は500 blocks、INCONCLUSIVE-DEVELOPMENT。RRは開発版。
 - [#387候補の6候補同時shadow（発動頻度測定）](all-last-placement-shadow.md) — lisjong #387。RRの基準runの上で6候補を同時に評価し、ゲート到達・規則発動・実際の行動変更と最初の分岐を候補ごとに数える。shadowあり / なしの客観記録の一致検査と、既使用development seedでの測定計画（未承認）
 - [既存Learning engine AABB](learning-candidate-engine-aabb.md) — 旧Arm Y対L2a。#573 STOP / INVALID、[#582](https://github.com/lisbun/lisjong-arena/issues/582#issuecomment-6721820386) 600/600 VALID、L2aがLearning Stable。
+- [新規Learning discard-v1の半荘実行と開発比較](learning-discard-development.md) — Issue #630（lisjong-learning #1）。clean checkoutのexact commit・公開interface `adapters.host`・worker / モデルのSHA-256を束縛し、AABB 6配置で局単位record・Learningの判断内訳を保存する（DEVELOPMENT、強さの結果ではない。実行は別承認）
 - [通常ツモ補正の射影・join・κ・置換不変性fixture](draw-correction.md) — Issue #598（設計lisjong#390、API lisjong#391、capture #596）。learning engine AABBの順位差だけを対象に、`pre_draw`の射影・半荘結果とのjoin・D / Xのcontrast・κの推定とwrite-once凍結・split検査・補正の分析（r・paired block bootstrap）と、pのgateである未公開牌の置換不変性fixture（実装のみ。pilotは別承認）
 - [#245 待ち確率推定器の正式test](riichi-wait-formal-245.md) — Issue #447（owner lisjong#245）の予約済み新規seed 932000..932099の生成・`select`・`test`をAWS 1台で実行する経路（actual runはmerge後のoperator作業）
 - [聴牌PUSH/FOLDの対比較source producerとpilot](tenpai-push-fold-source-476.md) — Issue #476（owner lisjong#254）。lisjong#288のwire契約どおりに押す／降りるの局の結果を対で記録する経路と、16半荘pilotの固定値（pilotの実行はmerge後のoperator作業）
