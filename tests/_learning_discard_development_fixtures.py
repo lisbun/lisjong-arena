@@ -102,6 +102,7 @@ def make_checkout(parent: Path, *, name="learning", version=binding.INTERFACE_VE
     root = parent / name
     (root / "adapters").mkdir(parents=True)
     (root / "adapters" / "host.py").write_text(FAKE_HOST.format(version=version))
+    (root / ".gitignore").write_text("**/__pycache__/\n*.pyc\n")  # 実repoと同じ
     git(root, "init", "-q")
     git(root, "add", "-A")
     git(root, "commit", "-q", "-m", "fake learning")
@@ -204,6 +205,21 @@ def fake_play_failure(task):
 def fake_play_inconsistent(task):
     # Learning summary disagrees with the recorded Policy call count of one A seat.
     return _played(task, summaries=[summary(count + 1) for count in COUNTS])
+
+
+def fake_play_drifted(task):
+    # The second hanchan reports another worker binary than the plan bound.
+    played = _played(task)
+    if (task.seed, task.placement) != (SEEDS[0], 1):
+        return played
+    learning = {**ENVIRONMENT["learning"], "worker_sha256": "f" * 64}
+    return PlayedHanchan(
+        played.capture,
+        {**ENVIRONMENT, "learning": learning},
+        played.worker_pid,
+        played.peak_rss_kib,
+        policy_analysis=played.policy_analysis,
+    )
 
 
 def ledger_with(seeds):

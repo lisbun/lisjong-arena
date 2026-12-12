@@ -18,13 +18,16 @@ operatorが指定したclean checkoutをexact commitで束縛し、公開interfa
 | 項目 | 束縛・検査 |
 | --- | --- |
 | checkout | `git rev-parse --show-toplevel` がroot、`HEAD` == 指定commit（40-hex）、`git status --porcelain --untracked-files=all` が空 |
-| interface | `adapters.host` だけをimportする（`adapters` は名前空間package。Arenaが`ModuleSpec`でroot直下の`adapters/`に固定し、他所の同名packageが既に読まれていれば拒否）。`INTERFACE_VERSION == "lisjong-learning-host-v1"`、`SUMMARY_SCHEMA == "lisjong-learning-discard-decision-summary-v1"` |
+| `adapters/` | HEADのtreeで通常fileだけ（symlink・submodule・`__init__.py` なし）、assume-unchanged / skip-worktreeなし、ignored file（`__pycache__`・`*.pyc` 等）なし。Learningの試験は `python -B` で実行しておく |
+| git | 呼び出し側の `GIT_*` 環境変数を外し、`core.fsmonitor=false`・`core.untrackedCache=false` で実行する |
+| interface | `adapters.host` だけをimportする（`adapters` は名前空間package。Arenaが`ModuleSpec`でroot直下の`adapters/`に固定し、他所の同名package・残った`adapters.*`があれば拒否）。bytecodeを書かず、読み込んだ`adapters.*`がすべて`adapters/<name>.py`のsourceから来たことを確かめる。`INTERFACE_VERSION == "lisjong-learning-host-v1"`、`SUMMARY_SCHEMA == "lisjong-learning-discard-decision-summary-v1"` |
 | worker | Rust worker binaryのSHA-256 |
 | model | モデルbytesのSHA-256（形式・版の検査はLearning側の`WorkerPolicy`が行う） |
 | identity | `{adapters_tree, commit, interface, model_sha256, parent_policy, worker_sha256}`。`adapters_tree` は `git rev-parse HEAD:adapters` |
 
-identityは計画作成時と、spawn workerの各半荘の開始時に同じ関数で作り直し、完全一致を要求する
-（実行中のcheckout・worker・モデルの差し替えはSTOP）。任意のmodule・path・factory・callableは
+identityは計画作成時と、spawn workerの各半荘の開始時・終了時に同じ関数で作り直し、完全一致を要求する
+（実行中のcheckout・worker・モデルの差し替えはSTOP。半荘中に差し替えて終了前に戻した場合は検出しない。
+実行環境はoperatorが管理する）。任意のmodule・path・factory・callableは
 受け付けず、credentialは扱わない。
 
 Learning側の公開interface（`adapters/host.py`、Learning側が所有）:
@@ -65,13 +68,15 @@ seedは既使用の開発seed（#472、registry外の472000〜472006）から1�
 | `raw/` | 局単位record（engine AABBの第1層・第2層。bindingsはplanのdigest） |
 | `analysis.json` | A席ごとのLearning decision summary（Learning側の値をそのまま保存し、Arenaは形と件数だけを検査する） |
 | `summary.json` | 件数、seed blockごとの最終点、最終点の差、局指標、Learningの合計と率 |
-| `observations.json` | 半荘のwall・peak RSS、席ごとの判断時間、Rust workerのCPU秒・peak RSS（verifyは再導出しない） |
+| `observations.json` | 半荘のwall・peak RSS、席ごとの判断時間、Rust workerのCPU秒・peak RSS（verifyは再導出しない。workerのpeak RSSはexec前のfork元の像を含む上限値） |
 
 `summary.json`:
 
 - `final_points_difference`: seed blockごとの `(S_A − S_B) / 120`（1 seat-resultあたりの最終点の差、正 = A有利）と平均
 - `secondary_metrics`: 役割別の和了率・放銃率・平均和了打点・平均放銃失点など（`summarize_secondary_metrics`、#439の局単位記録）
-- `learning`: 判断数、モデル経由の判断数と率（`model_application_rate`）、親との不一致数と率（`parent_disagreement_rate`）、route別件数
+- `learning`: 判断数、モデル経由の判断数と率（`model_application_rate`）、親との不一致数と率（`parent_disagreement_rate`）、route別件数。
+  Arenaが検査するのは、判断数 = 局recordのPolicy呼び出し数（Arena側の照合）と、Learningの`host.py`が
+  v1契約として示す関係（routeの合計 = 判断数、不一致 ≤ 比較数 = モデル経由数）だけ
 - `analysis_digest`・`raw_manifest_sha256`・`plan_digest`・`summary_digest`
 
 Policy内部の推定（モデルの出力・特徴量など）は局recordへ入れない。Learningのsummaryは別file
@@ -93,7 +98,8 @@ python -m lisjong_arena.learning_discard_development run \
 python -m lisjong_arena.learning_discard_development verify --output /abs/out/r0
 ```
 
-失敗時は `STOP: <理由>` を出してexit 2。外側の上限は `timeout -s INT <秒>`（またはsystemd-runの
+失敗時（record・保存物の検査失敗を含む）は `STOP: <理由>` を出してexit 2。半荘のtimeoutではspawn workerが
+止められ、Rust workerは入力の終了で終わる。外側の上限は `timeout -s INT <秒>`（またはsystemd-runの
 `RuntimeMaxSec`）で `--wall-seconds` より長く置く。
 
 ## 5. 読み方の限界
@@ -107,9 +113,9 @@ python -m lisjong_arena.learning_discard_development verify --output /abs/out/r0
 
 `tests/test_learning_discard_development.py`（Rust worker・Learning checkoutなしで動く）:
 
-- binding: exact checkoutの束縛、commit・top-level・worker・未追跡・変更のdrift、interface版、他所の`adapters`、sourceの型
-- 1半荘: 実engine・試験用seed（20260824）で、席ごとの新しいworker、正常終了、呼び出し数とanalysisの一致、失敗時の全workerのabort
-- run / verify: 18半荘（scripted）の公開と再導出、各fileの改ざん、失敗時に何も公開しないこと、seed規則、planの束縛、環境の束縛失敗、CLIのSTOP
+- binding: exact checkoutの束縛、commit・top-level・worker・未追跡・変更のdrift、interface版、他所の`adapters`、sourceの型、ignored file（`__pycache__`）、assume-unchanged / skip-worktree、symlink・`__init__.py`、残った`adapters.*`、bytecodeを書かないこと、呼び出し側の`GIT_DIR`
+- 1半荘: 実engine・試験用seed（20260824）で、席ごとの新しいworker、正常終了、呼び出し数とanalysisの一致、失敗時の全workerのabort、spawn入口の環境がplanと一致、半荘中のworker差し替えでSTOP
+- run / verify: 18半荘（scripted）の公開と再導出、JSON各fileと`raw/`の改ざん、別runの`raw/`の混入、別identityを返す半荘でSTOP、失敗時に何も公開しないこと、seed規則、planの束縛、環境の束縛失敗、CLIのSTOP
 
 実Rust workerでの1半荘はopt-in（`LISJONG_LEARNING_ROOT`・`LISJONG_LEARNING_WORKER`・
 `LISJONG_LEARNING_MODEL` を指定したときだけ）。CIでは動かない。

@@ -49,6 +49,7 @@ from lisjong_arena._execution_safety import (
     require_clean_arena_head,
 )
 from lisjong_arena._shanten_environment import ShantenBackendVerificationError
+from lisjong_arena.heuristic_candidate_engine_aabb.errors import EngineAabbRecordError
 from lisjong_arena.heuristic_candidate_engine_aabb.executor import (
     PlayedHanchan,
     current_peak_rss_kib,
@@ -91,6 +92,7 @@ from .binding import (
     PARENT_POLICY,
     SUMMARY_SCHEMA,
     BoundLearning,
+    LearningBindingError,
     LearningSource,
     bind_learning,
     parse_source,
@@ -447,6 +449,9 @@ def play_learning_hanchan(task: LearningTask) -> PlayedHanchan:
         "learning": bound.identity,
     }
     capture, analysis, observed = play_task(task, bound)
+    # 最後の半荘でも、実行中のcheckout・worker・モデルの差し替えを見逃さない
+    if bind_learning(parse_source(task.source)).identity != bound.identity:
+        raise LearningBindingError("the learning binding changed during the hanchan")
     return PlayedHanchan(
         capture,
         environment,
@@ -739,8 +744,11 @@ def verify_development(output_dir: str | Path) -> dict[str, object]:
         or observations.get("plan_digest") != plan["plan_digest"]
     ):
         raise LearningDevelopmentError("observations do not belong to the plan")
-    records = read_kyoku_records(output / RAW_DIRNAME, event_facts_required=True)
-    rederived = build_summary(plan, records, analysis)
+    try:
+        records = read_kyoku_records(output / RAW_DIRNAME, event_facts_required=True)
+        rederived = build_summary(plan, records, analysis)
+    except EngineAabbRecordError as error:
+        raise LearningDevelopmentError(f"raw records do not verify: {error}") from error
     if recorded != rederived:
         raise LearningDevelopmentError(
             "development summary differs from the re-derivation"

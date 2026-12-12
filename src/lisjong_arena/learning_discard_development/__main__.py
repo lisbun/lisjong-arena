@@ -5,7 +5,8 @@ import json
 import sys
 
 from lisjong_arena import seed_registry
-from lisjong_arena.heuristic_candidate_engine_aabb.executor import RunStopped
+from lisjong_arena._artifact_io import ArtifactValidationError
+from lisjong_arena.heuristic_candidate_engine_aabb.errors import EngineAabbRecordError
 
 from .binding import LearningBindingError, LearningSource
 from .runner import LearningDevelopmentError, run_development, verify_development
@@ -56,10 +57,11 @@ def main(argv=None) -> int:
         else:
             summary = verify_development(args.output)
     except (
+        ArtifactValidationError,
+        EngineAabbRecordError,
         FileExistsError,
         LearningBindingError,
         LearningDevelopmentError,
-        RunStopped,
     ) as error:
         print(f"STOP: {type(error).__name__}: {error}", file=sys.stderr)
         return 2

@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -123,6 +124,67 @@ class BindingTests(_Isolated):
         with self.assertRaisesRegex(LearningBindingError, "already imported"):
             binding.bind_learning(another)
 
+    def test_only_bound_source_files_are_loaded(self):
+        source = fx.make_checkout(self.tmp)
+        root = Path(source.root)
+        cache = root / "adapters" / "__pycache__"
+        cache.mkdir()
+        (cache / "host.cpython-314.pyc").write_bytes(b"not the commit")
+        with self.assertRaisesRegex(LearningBindingError, "ignored"):
+            binding.bind_learning(source)
+        shutil.rmtree(cache)
+        with mock.patch.object(sys, "dont_write_bytecode", False):
+            binding.bind_learning(source)
+            self.assertFalse(sys.dont_write_bytecode)
+        self.assertFalse(cache.exists())  # 束縛したcheckoutへbytecodeを書かない
+        sys.modules["adapters.extra"] = types.ModuleType("adapters.extra")
+        with self.assertRaisesRegex(LearningBindingError, "bound source"):
+            binding.bind_learning(source)
+        _forget_adapters()
+        sys.modules["adapters.worker"] = types.ModuleType("adapters.worker")
+        with self.assertRaisesRegex(LearningBindingError, "stale"):
+            binding.bind_learning(source)
+
+    def test_hidden_or_irregular_adapters_entries_are_rejected(self):
+        source = fx.make_checkout(self.tmp)
+        root = Path(source.root)
+        host = root / "adapters" / "host.py"
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            fx.git(root, "update-index", flag, "adapters/host.py")
+            host.write_text(host.read_text() + "ORIGIN = 'not the commit'\n")
+            with (
+                self.subTest(flag),
+                self.assertRaisesRegex(LearningBindingError, "skip-worktree"),
+            ):
+                binding.bind_learning(source)
+            fx.git(
+                root, "update-index", flag.replace("--", "--no-"), "adapters/host.py"
+            )
+            fx.git(root, "checkout", "--", ".")
+        binding.bind_learning(source)
+        for name, add in (
+            ("symlink", lambda pkg: (pkg / "link.py").symlink_to(pkg / "host.py")),
+            ("__init__", lambda pkg: (pkg / "__init__.py").write_text("")),
+        ):
+            with self.subTest(name):
+                other = fx.make_checkout(self.tmp, name=f"irregular-{name}")
+                other_root = Path(other.root)
+                add(other_root / "adapters")
+                fx.git(other_root, "add", "-A")
+                fx.git(other_root, "commit", "-q", "-m", name)
+                commit = fx.git(other_root, "rev-parse", "HEAD")
+                _forget_adapters()
+                with self.assertRaisesRegex(LearningBindingError, "regular files"):
+                    binding.bind_learning(replace(other, commit=commit))
+
+    def test_git_ignores_the_callers_repository_variables(self):
+        source = fx.make_checkout(self.tmp)
+        other = fx.make_checkout(self.tmp, name="other")
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(Path(other.root) / ".git")}):
+            self.assertEqual(
+                binding.bind_learning(source).identity["commit"], source.commit
+            )
+
     def test_source_documents_fail_closed(self):
         good = fx.SOURCE.to_document()
         self.assertEqual(binding.parse_source(good), fx.SOURCE)
@@ -204,6 +266,34 @@ class PlayTests(_Isolated):
         again, _, _ = runner.play_task(self.task(0), self.bound)
         self.assertEqual(len(self.bound.host.CREATED), 4)  # never reused
         self.assertEqual(again.policy_call_counts, capture.policy_call_counts)
+
+    def test_the_spawn_entry_rebinds_and_reports_the_planned_environment(self):
+        native = {"native": {"wheel_sha256": "0" * 64}}
+        with mock.patch.object(
+            runner, "local_environment_document", return_value=native
+        ):
+            played = runner.play_learning_hanchan(self.task(0))
+            planned = runner.development_environment(
+                self.source.to_document(), "unused.whl"
+            )
+        self.assertEqual(played.environment, planned)
+        self.assertEqual(planned["learning"], self.bound.identity)
+        self.assertEqual(set(played.policy_analysis), {"analysis", "observed"})
+        self.assertEqual(played.capture.seed, TEST_SEED)
+
+    def test_a_worker_swapped_during_the_hanchan_stops_it(self):
+        original = runner.play_task
+
+        def swap_then_play(task, bound):
+            Path(self.source.worker).write_bytes(b"another worker")
+            return original(task, bound)
+
+        with (
+            mock.patch.object(runner, "local_environment_document", return_value={}),
+            mock.patch.object(runner, "play_task", side_effect=swap_then_play),
+            self.assertRaisesRegex(LearningBindingError, "changed during"),
+        ):
+            runner.play_learning_hanchan(self.task(0))
 
     def test_a_failure_aborts_every_worker_of_the_hanchan(self):
         self.bound.host.FAIL_AFTER = 3
@@ -315,6 +405,38 @@ class RunTests(_Isolated):
                 (copy / name).write_text(json.dumps(document))
                 with self.assertRaises(LearningDevelopmentError):
                     runner.verify_development(copy)
+
+    def test_a_hanchan_with_another_learning_identity_stops_the_run(self):
+        output = self.tmp / "out"
+        with self.assertRaises(RunStopped):
+            self.run_development(output, play=fx.fake_play_drifted)
+        self.assertFalse(output.exists())
+        self.assertEqual(self.leftovers(), [])
+
+    def test_verify_rejects_tampered_or_foreign_raw_records(self):
+        output = self.tmp / "out"
+        self.run_development(output, seeds=fx.SEEDS[:1])
+        other = self.tmp / "other"
+        self.run_development(other, seeds=fx.SEEDS[:1], arena_revision="d" * 40)
+        raw = sorted(p for p in (output / "raw").rglob("*") if p.is_file())
+        cases = {
+            "tampered": lambda copy: (copy / raw[0].relative_to(output)).write_bytes(
+                raw[0].read_bytes() + b" "
+            ),
+            "foreign": lambda copy: (
+                shutil.rmtree(copy / "raw"),
+                shutil.copytree(other / "raw", copy / "raw"),
+            ),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                copy = self.tmp / f"copy-{name}"
+                shutil.copytree(output, copy)
+                change(copy)
+                with self.assertRaises(LearningDevelopmentError):
+                    runner.verify_development(copy)
+                with mock.patch("sys.stderr"):
+                    self.assertEqual(cli.main(["verify", "--output", str(copy)]), 2)
 
     def test_any_failure_publishes_nothing(self):
         output = self.tmp / "out"

@@ -2,8 +2,12 @@
 
 ```text
 LearningSource
-  root    lisjong-learningのclean checkout（top-level）。HEAD == commit、未追跡fileなし
-  import  ``adapters.host`` の1 moduleだけ。INTERFACE_VERSIONとsummary schemaを照合する
+  root    lisjong-learningのclean checkout（top-level）。HEAD == commit、未追跡・変更なし。
+          ``adapters/`` はHEADのtreeで通常fileだけ（symlink・submodule・``__init__.py``
+          なし）、ignored file（``__pycache__`` 等）・assume-unchanged / skip-worktreeなし
+  import  ``adapters.host`` の1 moduleだけ。INTERFACE_VERSIONとsummary schemaを照合する。
+          bytecodeを書かず、読み込んだ ``adapters.*`` がすべて束縛したsource fileであることを
+          確かめる
   worker  Rust worker binaryのSHA-256
   model   モデルbytesのSHA-256（形式の検査はLearning側の ``WorkerPolicy`` が行う）
 ```
@@ -17,6 +21,7 @@ import hashlib
 import importlib
 import importlib.machinery
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -32,6 +37,8 @@ PARENT_POLICY = "placement-aware-speed-call"
 POLICY_PREFIX = "lisjong-learning-discard-v1."
 
 _PACKAGE = "adapters"
+_REGULAR_MODES = frozenset({"100644", "100755"})
+_GIT_SAFETY = ("-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 _GIT_TIMEOUT_SECONDS = 30
 _SOURCE_FIELDS = frozenset({"commit", "model", "root", "worker"})
@@ -88,11 +95,14 @@ def policy_identity(identity: dict[str, str]) -> str:
 
 
 def _git(root: Path, *arguments: str) -> str:
+    # 呼び出し元の GIT_DIR 等を引き継がず、checkout側の設定でcommandを走らせない
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
         completed = subprocess.run(
-            ["git", "-C", str(root), *arguments],
+            ["git", *_GIT_SAFETY, "-C", str(root), *arguments],
             capture_output=True,
             check=True,
+            env=environment,
             text=True,
             timeout=_GIT_TIMEOUT_SECONDS,
         )
@@ -116,28 +126,80 @@ def _checkout_identity(source: LearningSource) -> dict[str, str]:
         raise LearningBindingError(
             "learning checkout has uncommitted or untracked files"
         )
+    if _git(root, "cat-file", "-t", "HEAD:" + _PACKAGE) != "tree":
+        raise LearningBindingError("learning adapters must be a directory at HEAD")
+    entries = [
+        line.split("\t", 1)
+        for line in _git(root, "ls-tree", "-r", "HEAD", "--", _PACKAGE).splitlines()
+    ]
+    if not entries or any(
+        meta.split(" ")[0] not in _REGULAR_MODES or path == _PACKAGE + "/__init__.py"
+        for meta, path in entries
+    ):
+        raise LearningBindingError(
+            "learning adapters must hold regular files only and no __init__.py"
+        )
+    flags = _git(root, "ls-files", "-v", "--", _PACKAGE).splitlines()
+    if any(not line.startswith("H ") for line in flags):
+        raise LearningBindingError(
+            "learning adapters has assume-unchanged or skip-worktree entries"
+        )
+    ignored = "--ignored=matching"
+    if _git(
+        root, "status", "--porcelain", ignored, "--untracked-files=all", "--", _PACKAGE
+    ):
+        raise LearningBindingError(
+            "learning adapters has ignored files (e.g. __pycache__); remove them"
+        )
     return {"adapters_tree": _git(root, "rev-parse", "HEAD:adapters"), "commit": head}
 
 
+def _loaded_submodules() -> dict[str, ModuleType]:
+    return {
+        name: module
+        for name, module in list(sys.modules.items())
+        if name.startswith(_PACKAGE + ".")
+    }
+
+
+def _require_bound_sources(package: Path) -> None:
+    """読み込んだ ``adapters.*`` がすべて束縛した ``adapters/<name>.py`` から来たこと。"""
+    for name, module in _loaded_submodules().items():
+        expected = package / (name.removeprefix(_PACKAGE + ".") + ".py")
+        loader = getattr(getattr(module, "__spec__", None), "loader", None)
+        path = getattr(module, "__file__", None)
+        if (
+            type(loader) is not importlib.machinery.SourceFileLoader
+            or path is None
+            or Path(path) != expected
+        ):
+            raise LearningBindingError(f"{name} is not loaded from the bound source")
+
+
 def _import_interface(source: LearningSource) -> ModuleType:
-    package = (Path(source.root) / _PACKAGE).resolve()
+    package = Path(source.root) / _PACKAGE
     existing = sys.modules.get(_PACKAGE)
     if existing is None:
+        if _loaded_submodules():
+            raise LearningBindingError(
+                "stale 'adapters' submodules are already imported"
+            )
         spec = importlib.machinery.ModuleSpec(_PACKAGE, None, is_package=True)
         spec.submodule_search_locations = [str(package)]
         sys.modules[_PACKAGE] = importlib.util.module_from_spec(spec)
-    elif [str(Path(p).resolve()) for p in getattr(existing, "__path__", ())] != [
-        str(package)
-    ]:
+    elif list(getattr(existing, "__path__", ())) != [str(package)]:
         raise LearningBindingError("another 'adapters' package is already imported")
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # 束縛したcheckoutへ __pycache__ を書かない
     try:
         host = importlib.import_module(INTERFACE_MODULE)
     except ImportError as error:
         raise LearningBindingError(
             f"cannot import {INTERFACE_MODULE}: {error}"
         ) from None
-    if Path(host.__file__).resolve().parent != package:
-        raise LearningBindingError(f"{INTERFACE_MODULE} is not from the bound checkout")
+    finally:
+        sys.dont_write_bytecode = previous
+    _require_bound_sources(package)
     if (
         getattr(host, "INTERFACE_VERSION", None) != INTERFACE_VERSION
         or getattr(host, "SUMMARY_SCHEMA", None) != SUMMARY_SCHEMA
