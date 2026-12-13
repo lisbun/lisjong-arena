@@ -789,6 +789,22 @@ def verify_output(output_dir: str | Path) -> dict[str, object]:
     output = Path(output_dir)
     if (output / STOPPED_FILENAME).exists():
         raise OnePlayerRunError("the run stopped; its records are not summarized")
+    expected = {
+        PLAN_FILENAME,
+        STARTS_FILENAME,
+        ANALYSIS_FILENAME,
+        OBSERVATIONS_FILENAME,
+        RESULT_FILENAME,
+    }
+    try:
+        present = {entry.name for entry in output.iterdir()}
+    except OSError as error:
+        raise OnePlayerRunError(f"cannot read the output: {error}") from None
+    if present != expected or any(
+        not (output / name).is_file() or (output / name).is_symlink()
+        for name in expected
+    ):
+        raise OnePlayerRunError("the output files are not exactly the published set")
     try:
         plan = parse_plan(read_json_document(output / PLAN_FILENAME))
         starts = _read_jsonl(output / STARTS_FILENAME)

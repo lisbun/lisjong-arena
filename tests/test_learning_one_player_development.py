@@ -646,6 +646,19 @@ class RunnerTests(unittest.TestCase):
                     runner.verify_output(copy)
                 shutil.rmtree(copy)
 
+    def test_verify_rejects_missing_or_extra_files(self):
+        runner.run_plan(fx.rehearsal_plan(count=3), self.tmp / "out", play=fx.fake_play)
+        extra = self.tmp / "extra"
+        shutil.copytree(self.tmp / "out", extra)
+        (extra / "starts.jsonl.orig").write_text("")
+        missing = self.tmp / "missing"
+        shutil.copytree(self.tmp / "out", missing)
+        (missing / "observations.json").unlink()
+        for copy in (extra, missing):
+            with self.subTest(copy=copy.name):
+                with self.assertRaisesRegex(runner.OnePlayerRunError, "published set"):
+                    runner.verify_output(copy)
+
     def test_a_failure_or_drift_stops_without_a_result(self):
         for play, expected in (
             (fx.fake_play_failure, "synthetic start failure"),
