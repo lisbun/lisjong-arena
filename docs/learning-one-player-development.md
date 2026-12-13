@@ -144,7 +144,7 @@ python -B -m lisjong_arena.learning_one_player_development verify --output /abs/
 | 1開始 | 120秒 | 同上 |
 | worker応答 | 5秒 | Learning側のtimeout（`WorkerError`）でSTOP |
 | host RSS | 2 GiB | 各spawn processのpeak RSSの最大 × workersの見積もりで超えたらSTOP（強制はcgroupで実行票に書く） |
-| `starts.jsonl` | 16 MiB | 超えたらSTOP |
+| `starts.jsonl`・`analysis.jsonl` | それぞれ16 MiB | 受け取った開始ごとに累計を確かめ、超えた時点でSTOP（公開前にも確かめる） |
 | `result.json` | 1 MiB | 超えたらSTOP |
 | 空き容量 | 1 GiB | 出力の親directoryで開始前に確かめる |
 
@@ -152,7 +152,13 @@ python -B -m lisjong_arena.learning_one_player_development verify --output /abs/
 （結果は開始の順に並べ直す）。STOPでは `result.json` を作らず、`stopped.json`（理由・完了開始数）と
 途中の記録を同じdirectoryに公開する（集計・判定には使わない）。CLIはexit 2。外側の強制kill（timeout・
 cgroup）では `.<出力名>-staging-*` が残ることがあり、公開物として扱わない。
-`verify` は保存物だけから `result.json` を再導出して完全一致を確かめ、STOPの出力を拒否する。
+`verify` は保存物だけから `result.json` を再導出して完全一致を確かめ、STOPの出力と公開file集合の欠落・余剰を拒否する。
+`observations.json`（時間・RSS・外挿）は再導出できない資源の観測値で、科学集計（`result.json`）に入らない。
+`verify` はschema・`plan_digest`・腕開始数が同じrunのものであることだけ確かめる（値の真正性は検証しない）。
+
+本評価の `run_plan` は、CLIの `plan` / `run` を経ずに直接呼ばれても、1開始もする前に
+clean・merged Arena revisionがplanの `arena_revision` と一致し、live ledgerの同じallocationが未消費RESERVEDの
+ままであることを再確認する（ledgerを渡さなければ拒否）。終了時にも同じ確認をする。
 
 ## 7. 試験
 

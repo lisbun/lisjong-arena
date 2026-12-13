@@ -98,7 +98,11 @@ LIMITS = {
     "start_timeout_seconds": 120,
     "wall_seconds": 7200,
 }
-"""計画v1・#637の上限（host RSSは各spawn processのpeak RSS × workersで見積もる）。"""
+"""計画v1・#637の上限（host RSSは各spawn processのpeak RSS × workersで見積もる）。
+
+``records_bytes`` は ``starts.jsonl`` と ``analysis.jsonl`` の**それぞれ**の上限で、実行中に
+受け取った開始ごとに累計を確かめ、超えた時点でSTOPする（公開前にも全体で確かめる）。
+"""
 MAX_WORKERS = 8
 
 PLAN_FILENAME = "plan.json"
@@ -421,6 +425,7 @@ def execute(
     deadline = started + execution["wall_seconds"]
     pending = list(reversed(_tasks(plan)))
     results: dict[int, dict] = {}
+    record_bytes = {"starts": 0, "analysis": 0}
     running: dict = {}
     pool = ProcessPoolExecutor(
         max_workers=workers, mp_context=multiprocessing.get_context("spawn")
@@ -463,6 +468,11 @@ def execute(
                     reason = "a worker returned a different start"
                     break
                 results[task.index] = item
+                record_bytes["starts"] += len(_jsonl([item["start"]]).encode())
+                record_bytes["analysis"] += len(_jsonl([item["analysis"]]).encode())
+                if max(record_bytes.values()) > execution["records_bytes"]:
+                    reason = "the records exceeded the size limit"
+                    break
                 if on_start is not None:
                     on_start(len(results), len(results) + len(running) + len(pending))
             if reason is not None:
@@ -712,6 +722,23 @@ def prepare_rehearsal_plan(
     )
 
 
+def _require_production_start(plan: dict, ledger_path) -> None:
+    """本評価は開始前に、planを作った条件（clean・merged revision、未消費RESERVED）を再確認する。
+
+    CLIの ``prepare_production_plan`` を経ずに ``run_plan`` を直接呼んでも、
+    1開始も行わずに止まる。
+    """
+    if ledger_path is None:
+        raise OnePlayerRunError("a production run needs the live ledger")
+    try:
+        revision = require_merged_arena_revision(require_clean_arena_head())
+        if revision != plan["arena_revision"]:
+            raise OnePlayerRunError("the Arena checkout is not the planned revision")
+        allocation.require_still_reserved(ledger_path, plan["starts"], revision)
+    except (ExecutionSafetyError, AllocationGuardError) as error:
+        raise OnePlayerRunError(str(error)) from None
+
+
 def run_plan(
     plan: dict,
     output_dir: str | Path,
@@ -724,6 +751,8 @@ def run_plan(
     output = Path(output_dir)
     _prepare_output(output)
     plan = parse_plan(plan)
+    if plan["mode"] == "production":
+        _require_production_start(plan, ledger_path)
     items, reason, wall_seconds = execute(plan, on_start=on_start, play=play)
     starts = [item["start"] for item in items]
     analyses = [item["analysis"] for item in items]
@@ -741,8 +770,11 @@ def run_plan(
         except (ExecutionSafetyError, AllocationGuardError, OnePlayerRunError) as error:
             reason = str(error)
     starts_text, analysis_text = _jsonl(starts), _jsonl(analyses)
-    if reason is None and len(starts_text.encode()) > LIMITS["records_bytes"]:
-        reason = "the start records exceeded 16 MiB"
+    if reason is None and any(
+        len(text.encode()) > plan["execution"]["records_bytes"]
+        for text in (starts_text, analysis_text)
+    ):
+        reason = "the records exceeded the size limit"
     if reason is None:
         try:
             result = build_result(plan, starts, analyses)
@@ -750,7 +782,8 @@ def run_plan(
             reason = str(error)
     if (
         result is not None
-        and len(canonical_json_text(result).encode()) > LIMITS["result_bytes"]
+        and len(canonical_json_text(result).encode())
+        > plan["execution"]["result_bytes"]
     ):
         result, reason = None, "result.json exceeded 1 MiB"
     with staged_artifact_directory(output) as staging:
@@ -819,7 +852,26 @@ def verify_output(output_dir: str | Path) -> dict[str, object]:
     rederived = build_result(plan, starts, analyses)
     if recorded != rederived:
         raise OnePlayerRunError("result.json differs from the re-derivation")
+    _check_observations(output, plan, rederived)
     return rederived
+
+
+def _check_observations(output: Path, plan: dict, result: dict) -> None:
+    """``observations.json`` は資源の観測値（時間・RSS）で、再導出できない未検証の値。
+
+    科学集計（``result.json``）には入らない。ここでは同じplan・同じ件数の文書であることだけ確かめる。
+    """
+    try:
+        observations = read_json_document(output / OBSERVATIONS_FILENAME)
+    except (ArtifactValidationError, OSError, ValueError) as error:
+        raise OnePlayerRunError(f"cannot read the observations: {error}") from None
+    if (
+        type(observations) is not dict
+        or observations.get("schema") != OBSERVATIONS_SCHEMA
+        or observations.get("plan_digest") != plan["plan_digest"]
+        or observations.get("arm_starts") != result["arm_starts"]
+    ):
+        raise OnePlayerRunError("observations.json does not belong to this run")
 
 
 __all__ = [

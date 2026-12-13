@@ -636,6 +636,14 @@ class RunnerTests(unittest.TestCase):
             ("analysis.jsonl", lambda s: s.replace('"late_turn":', '"in_g":0,"x":', 1)),
             ("starts.jsonl", lambda s: "\n".join(s.splitlines()[:2]) + "\n"),
             ("plan.json", lambda s: s.replace('"count": 3', '"count": 2')),
+            (
+                "observations.json",
+                lambda s: s.replace('"arm_starts": 12', '"arm_starts": 13'),
+            ),
+            (
+                "observations.json",
+                lambda s: s.replace('"plan_digest": "', '"plan_digest": "0', 1),
+            ),
         ):
             with self.subTest(name=name):
                 copy = self.tmp / f"copy-{name}"
@@ -658,6 +666,66 @@ class RunnerTests(unittest.TestCase):
             with self.subTest(copy=copy.name):
                 with self.assertRaisesRegex(runner.OnePlayerRunError, "published set"):
                     runner.verify_output(copy)
+
+    def test_a_direct_production_run_is_refused_before_any_start(self):
+        plan = {
+            **fx.rehearsal_plan(count=2),
+            "mode": "production",
+            "starts": {"allocation_identity": "0" * 64},
+        }
+        played = []
+
+        def play(task):
+            played.append(task)
+            raise AssertionError("must not play")
+
+        revision = plan["arena_revision"]
+        for ledger, expected in (
+            (None, "live ledger"),
+            (seed_registry.DEFAULT_LEDGER_PATH, "allocation"),
+        ):
+            with self.subTest(expected=expected):
+                output = self.tmp / expected.replace(" ", "-")
+                with (
+                    mock.patch.object(runner, "parse_plan", lambda value: value),
+                    mock.patch.object(
+                        runner, "require_clean_arena_head", return_value=revision
+                    ),
+                    mock.patch.object(
+                        runner, "require_merged_arena_revision", side_effect=lambda r: r
+                    ),
+                    self.assertRaisesRegex(runner.OnePlayerRunError, expected),
+                ):
+                    runner.run_plan(plan, output, ledger_path=ledger, play=play)
+                self.assertEqual(played, [])
+                self.assertFalse(output.exists())
+        with (
+            mock.patch.object(runner, "parse_plan", lambda value: value),
+            mock.patch.object(
+                runner, "require_clean_arena_head", return_value="f" * 40
+            ),
+            mock.patch.object(
+                runner, "require_merged_arena_revision", side_effect=lambda r: r
+            ),
+            self.assertRaisesRegex(runner.OnePlayerRunError, "planned revision"),
+        ):
+            runner.run_plan(
+                plan,
+                self.tmp / "moved",
+                ledger_path=seed_registry.DEFAULT_LEDGER_PATH,
+                play=play,
+            )
+        self.assertEqual(played, [])
+
+    def test_records_over_the_size_limit_stop(self):
+        with mock.patch.dict(runner.LIMITS, {"records_bytes": 1500}):
+            plan = fx.rehearsal_plan(count=4)
+            self.assertEqual(plan["execution"]["records_bytes"], 1500)
+            output = self.tmp / "big"
+            result, reason = runner.run_plan(plan, output, play=fx.fake_play)
+        self.assertIsNone(result)
+        self.assertEqual(reason, "the records exceeded the size limit")
+        self.assertFalse((output / "result.json").exists())
 
     def test_a_failure_or_drift_stops_without_a_result(self):
         for play, expected in (
