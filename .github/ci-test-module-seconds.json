@@ -1,11 +1,11 @@
 {
-  "note": "Measured seconds per test module (2026-11-29, #602, local, 6 modules in parallel). #604: ML shard timings rounded to seconds for test_draw_correction.py (CI run 49113035768), test_measure_live_draw_capture_cost_600.py and test_shanten_backend_verification.py (49058142947). Modules not listed weigh default_seconds. Only relative sizes matter.",
+  "note": "Measured seconds per test module (2026-11-29, local, 6 modules in parallel; #602). #604 uses ML run 49114084129, rounded to seconds, for test_draw_correction.py and previously unlisted modules taking at least 30s. Modules not listed weigh default_seconds. Only relative sizes matter.",
   "default_seconds": 1,
   "seconds": {
     "test_aabb_kyoku_diagnostic.py": 12,
     "test_aws_boot_fail_safe_user_data.py": 20,
     "test_comparison_integration.py": 8,
-    "test_draw_correction.py": 293,
+    "test_draw_correction.py": 389,
     "test_draw_correction_permutation_invariance.py": 29,
     "test_engine_aabb_all_last_placement_shadow.py": 15,
     "test_engine_aabb_calibration.py": 22,
@@ -38,11 +38,13 @@
     "test_learning_engine_aabb_runner.py": 76,
     "test_lisjong_engine_hanchan_integration.py": 18,
     "test_lisjong_engine_live_draw_capture.py": 26,
-    "test_measure_live_draw_capture_cost_600.py": 108,
+    "test_live_draw_store_stream.py": 49,
+    "test_measure_live_draw_capture_cost_600.py": 132,
     "test_offense_foundation.py": 14,
     "test_offense_source_record.py": 29,
     "test_overall_588_supervisor.py": 17,
     "test_phase2_training_anchor.py": 21,
+    "test_pilot_625.py": 64,
     "test_policy_source_archive.py": 29,
     "test_policy_source_record.py": 7,
     "test_riichienv_round_result_integration.py": 5,
@@ -51,11 +53,12 @@
     "test_riichilab_r1_choice_loss_diagnostic.py": 7,
     "test_riichilab_source_pilot.py": 45,
     "test_ron_legal_source_producer.py": 12,
-    "test_shanten_backend_verification.py": 73,
+    "test_shanten_backend_verification.py": 112,
     "test_single_round_evaluation_parallel_integration.py": 8,
     "test_stage3_epoch_budget.py": 6,
     "test_stage3_mix_pilot.py": 11,
     "test_stage3_optimization_saturation.py": 6,
-    "test_stage3_scale_learning_curve.py": 9
+    "test_stage3_scale_learning_curve.py": 9,
+    "test_stage3_scale_learning_curve_ml.py": 41
   }
 }
