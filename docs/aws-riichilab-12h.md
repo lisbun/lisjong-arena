@@ -639,3 +639,50 @@ Those remain separate design decisions.
 明示的なRust導入と短時間の2bot起動は [#434手順](aws-riichilab-rust-434.md) を参照。
 #531以降の既定は `-ShantenBackend rust` で、`-NativeWheelS3Uri` が必須になった。`python` は
 lisjong #346でbackendが削除されたため、AWS呼び出しの前に移行案内付きで拒否する。
+
+## 次のrunのための運用メモ（2026-12-13、#571）
+
+11月と12月の12h runで分かったことです。起動・延長・再実行には、毎回ユーザーの個別承認が要ります。
+
+### 起動前
+
+- 対局ログはRiichiLab側でCC BY 4.0として公開される（2026-12-13 09:00 JST以降に終了した対局）。
+- `lisjong-dev`の割当は2026-12-13からRR。表示ratingはBotに引き継がれるため、それ以前の成績と
+  合算しない。割当の正本は[`riichilab-dev-profile.md`](riichilab-dev-profile.md)。
+- 起動前後に両Botの公開rating・対局数を保存し、対局数の差を回収件数と照合する。
+
+### 実行中
+
+- 操作端末のスリープやAWSのログイン期限切れで、端末からの監視は止まる（11月は約4.3時間、
+  12月は最長で約1時間40分途切れた）。停止条件の監視はinstance上で動かし、端末側は確認用とする。
+- 終了予定の少し前に、ログインが有効か確認する。runが終わると約5分後に電源が切れ、記録も消える。
+
+### 終了時：記録を消える前に取り出す
+
+標準のcollectorが回収するのは集計だけで、詳細記録（`bots/<profile>/records`）は回収しない。
+必要なrunでは、次の手順で取り出す。S3やIAMの変更は要らない。
+
+1. 対局中に一度、記録を低優先度（`nice`）で圧縮して試験取得する。
+2. SSM Run Commandの終了を検知したら、すぐ最終版を圧縮する。書きかけの記録（`.`で始まる
+   directory）、repository、credentialは含めない。
+3. instanceのloopbackだけで配信し、`AWS-StartPortForwardingSession`で端末へ取り込んで
+   SHA-256を照合する。[観戦](#live-spectating-opt-in-issue-381)と同じ経路を使う。
+4. 取り込みが終わってから、collectorを実行する。collectorはinstanceを終了させる。
+
+12月の実績は453半荘で約25 MB、圧縮から照合まで約45秒。手元では、runと同じArena revisionと
+lisjong pinの環境で`load_ranked_game_record()`により全件を読み直す。
+
+詳細記録の`start_game.game_uuid`から、対局ごとの公開ログを特定できる。2 Botは同卓することが
+あるため（12月は453参加のうち79対局）、半荘数はUUIDで重複を除いて数える。
+
+### サーバーのメンテナンス
+
+RiichiLabは、メンテナンス前に新しい対局の受付を止め、待機中の接続をclose code 1001
+（`Server is draining for maintenance`）で閉じる。runnerはこれを通常の接続失敗として数えるため、
+連続5回、約6分で`failure_budget_exhausted`となり、runはFAILで終わる。完走済みの記録は失われない。
+12月のrunはこれで予定より約13分早く終わった。再起動せず、回収へ進む。
+
+### 対局中の切断
+
+#635の修正で、記録を保存するrunも対局中の切断から元の対局へ復帰できる。回帰テストでは確認済み
+だが、修正後の12月のrunでは対局中の切断が起きず、実サーバーでの復帰は未確認。
