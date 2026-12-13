@@ -158,6 +158,26 @@ class ParseBotConfigsTest(unittest.TestCase):
             with self.assertRaisesRegex(AwsInstanceRunConfigError, "does not build"):
                 check_runtime_policies(bots)
 
+    def test_runtime_policy_parameter_mismatch_fails_closed(self) -> None:
+        cases = (
+            (_DEV, {"lisjong-dev": "other-parameters"}),
+            (_DEV, {}),
+            (_BASELINE, {"lisjong-baseline": "unexpected"}),
+        )
+        for spec, expected in cases:
+            with (
+                self.subTest(spec=spec, expected=expected),
+                patch(
+                    "lisjong_arena.riichilab.aws_instance_run."
+                    "EXPECTED_PARAMETERS_BY_PROFILE",
+                    expected,
+                ),
+                self.assertRaisesRegex(AwsInstanceRunConfigError, "parameters"),
+            ):
+                check_runtime_policies(
+                    parse_bot_configs([spec], spectate_base_port=None)
+                )
+
     def test_unsafe_configurations_are_rejected(self) -> None:
         cases = (
             ("at least one", [], None),
@@ -864,7 +884,7 @@ class InstanceRunCliTest(unittest.TestCase):
         self.assertEqual(
             [
                 "lisjong-dev\tLISJONG_DEV_BOT_TOKEN\t"
-                "PlacementAwareSpeedCallPolicy\t9000",
+                "RiichiResponsePlacementAwareSpeedCallPolicy\t9000",
                 "lisjong-baseline\tLISJONG_BASELINE_BOT_TOKEN\t"
                 "PlacementAwareSpeedCallPolicy\t9001",
             ],

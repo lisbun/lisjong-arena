@@ -1,6 +1,7 @@
 # Champion 2botのR5 Rust版でのAWS試運転（#434）
 
-`lisjong-dev` / `lisjong-baseline` は両方とも `PlacementAwareSpeedCallPolicy`。
+#434当時は `lisjong-dev` / `lisjong-baseline` とも `PlacementAwareSpeedCallPolicy`。
+現行の対応（#571以降、`lisjong-dev`はRR）は[profileの説明](riichilab-dev-profile.md)を参照。
 `-ShantenBackend rust` は向聴計算・一括構造評価・R5探索本体をRustにする。
 未指定時は既存どおりPython。ローカルPowerShellの環境変数だけではEC2へ伝わらないので、この引数を使う。
 

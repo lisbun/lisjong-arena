@@ -76,9 +76,18 @@ MAX_BOTS = 4
 #: Explicit expected Policy per supported profile.  It is deliberately not
 #: derived from the profile itself: the runtime check below compares the two.
 EXPECTED_POLICY_BY_PROFILE: Mapping[str, str] = {
-    "lisjong-dev": "PlacementAwareSpeedCallPolicy",
+    "lisjong-dev": "RiichiResponsePlacementAwareSpeedCallPolicy",
     "lisjong-baseline": "PlacementAwareSpeedCallPolicy",
     "lisjong": "MinimalPolicy",
+}
+
+#: Issue #571: a parameterized Policy is not identified by its class name, so
+#: its exact parameter identity is expected as well.
+EXPECTED_PARAMETERS_BY_PROFILE: Mapping[str, str] = {
+    "lisjong-dev": (
+        "placement-aware-speed-call-riichi-response-v1"
+        ":push-dora-1:push-wall-24:fold-dora-1"
+    ),
 }
 
 _SECRET_ID_RE = re.compile(r"[A-Za-z0-9/_+=.@-]+")
@@ -177,13 +186,22 @@ def parse_bot_configs(
 
 
 def check_runtime_policies(bots: Sequence[BotConfig]) -> None:
-    """Fail closed unless each profile builds exactly its expected Policy."""
+    """Fail closed unless each profile builds exactly its expected Policy.
+
+    Parameters are compared too, also when only one side has them.
+    """
 
     for bot in bots:
         policy = resolve_profile(bot.profile).policy_factory()
         if type(policy).__name__ != bot.expected_policy:
             raise AwsInstanceRunConfigError(
                 f"profile {bot.profile} does not build {bot.expected_policy}"
+            )
+        parameters = getattr(policy, "parameters", None)
+        identity = None if parameters is None else parameters.identity
+        if identity != EXPECTED_PARAMETERS_BY_PROFILE.get(bot.profile):
+            raise AwsInstanceRunConfigError(
+                f"profile {bot.profile} does not use its expected Policy parameters"
             )
 
 
@@ -759,6 +777,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "EXPECTED_PARAMETERS_BY_PROFILE",
     "EXPECTED_POLICY_BY_PROFILE",
     "INSTANCE_SUMMARY_SCHEMA_ID",
     "INSTANCE_SUMMARY_SCHEMA_VERSION",
