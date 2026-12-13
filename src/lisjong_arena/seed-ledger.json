@@ -551,6 +551,28 @@
       "state": "COMMITTED"
     },
     {
+      "allocation_identity": "5e2a39cae3388b50cd7312e7aee3bdb99fc6e2c45fe00b6b9fee372050616479",
+      "allocation_timestamp": "2026-12-13T21:03:55.939820Z",
+      "arena_revision": "a97f894b26c5cca4490e160582c38db501ddc659",
+      "owner_issue": "lisbun/lisjong-arena#637",
+      "owner_repository": "lisbun/lisjong-arena",
+      "population": "learning-one-player-22",
+      "protocol": "arena-learning-one-player-monzen-v1",
+      "protocol_revision": "a97f894b26c5cca4490e160582c38db501ddc659",
+      "provenance_reference": "https://github.com/lisbun/lisjong-learning/issues/22#issuecomment-7670384042",
+      "purpose": "Learning #22 one-player monzen development comparison (C2/C0/E)",
+      "schema_version": "arena-seed-allocation-v1",
+      "seed_domain": "lisjong-engine-project-standard-v1-hanchan-v1",
+      "seed_membership": {
+        "first": 637000,
+        "kind": "range",
+        "last": 641999
+      },
+      "seed_membership_identity": "b7f0170a7ee109255ed798d0385f25b756612c60b47fbea9b4735f7b24488ea2",
+      "split": "DEVELOPMENT",
+      "state": "RESERVED"
+    },
+    {
       "allocation_identity": "196ab0bd5969ed851ff713765c6a8321c3ff5f8ac5770e5301419d1924c7c81d",
       "allocation_timestamp": "2026-09-24T22:50:21.494309Z",
       "arena_revision": "bfa578d276555852fd5fac273d5d3f29b7ee9d09",
