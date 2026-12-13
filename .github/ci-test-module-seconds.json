@@ -1,11 +1,11 @@
 {
-  "note": "Measured seconds per test module (2026-11-29, local, 6 modules in parallel; #602). #604 uses ML run 49114084129, rounded to seconds, for test_draw_correction.py and previously unlisted modules taking at least 30s. Modules not listed weigh default_seconds. Only relative sizes matter.",
+  "note": "Measured seconds per test module (2026-11-29, local, 6 modules in parallel; #602). #604: test_draw_correction.py uses the slowest of three ML measurements (run 49115475475); previously unlisted modules taking at least 30s use run 49114084129. Times rounded to seconds. Modules not listed weigh default_seconds. Only relative sizes matter.",
   "default_seconds": 1,
   "seconds": {
     "test_aabb_kyoku_diagnostic.py": 12,
     "test_aws_boot_fail_safe_user_data.py": 20,
     "test_comparison_integration.py": 8,
-    "test_draw_correction.py": 389,
+    "test_draw_correction.py": 473,
     "test_draw_correction_permutation_invariance.py": 29,
     "test_engine_aabb_all_last_placement_shadow.py": 15,
     "test_engine_aabb_calibration.py": 22,
