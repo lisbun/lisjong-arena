@@ -6,7 +6,8 @@ LearningSource
           ``adapters/`` はHEADのtreeで通常fileだけ（symlink・submodule・``__init__.py``
           なし）。disk上の全fileがHEADのblobとbyte単位で一致（gitのstatusに頼らない。
           ``__pycache__`` 等の余分なfileも拒否）
-  import  ``adapters.host`` の1 moduleだけ。INTERFACE_VERSIONとsummary schemaを照合する。
+  import  allowlist ``INTERFACES`` の1 moduleだけ（#630は ``adapters.host``、#637は
+          ``adapters.host_one_player``）。INTERFACE_VERSIONとsummary schemaを照合する。
           bytecodeを書かず外部のpycache prefixも使わず、読み込んだ ``adapters.*`` がすべて
           束縛したsource fileであることを確かめる
   worker  Rust worker binaryのSHA-256
@@ -47,6 +48,27 @@ _SOURCE_FIELDS = frozenset({"commit", "model", "root", "worker"})
 
 class LearningBindingError(ValueError):
     """Learning checkout・worker・モデルのidentityを確かめられない。"""
+
+
+@dataclass(frozen=True, slots=True)
+class LearningInterface:
+    """importを許すLearningの公開interface（固定allowlistの1件）。"""
+
+    module: str
+    version: str
+    summary_schema: str
+
+
+HOST_V1 = LearningInterface(INTERFACE_MODULE, INTERFACE_VERSION, SUMMARY_SCHEMA)
+"""#630の ``adapters.host``。"""
+ONE_PLAYER_V1 = LearningInterface(
+    "adapters.host_one_player",
+    "lisjong-learning-one-player-host-v1",
+    "lisjong-learning-one-player-gate-summary-v1",
+)
+"""#637の ``adapters.host_one_player``（Learning #22）。"""
+INTERFACES = (HOST_V1, ONE_PLAYER_V1)
+"""固定allowlist。外部入力からmodule名・factoryを受け付けない。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,14 +136,15 @@ def _git(root: Path, *arguments: str) -> str:
     return completed.stdout.strip()
 
 
-def _checkout_identity(source: LearningSource) -> dict[str, str]:
-    root = Path(source.root)
+def checkout_identity(root: str, commit: str) -> dict[str, str]:
+    """clean checkoutの ``adapters_tree`` と ``commit``（#630と#637で共通）。"""
+    root = Path(root)
     if Path(_git(root, "rev-parse", "--show-toplevel")).resolve() != root.resolve():
         raise LearningBindingError("learning root must be the checkout top level")
     head = _git(root, "rev-parse", "HEAD")
-    if head != source.commit:
+    if head != commit:
         raise LearningBindingError(
-            f"learning checkout is at {head}, not the bound {source.commit}"
+            f"learning checkout is at {head}, not the bound {commit}"
         )
     if _git(root, "status", "--porcelain", "--untracked-files=all"):
         raise LearningBindingError(
@@ -202,8 +225,11 @@ def _require_bound_sources(package: Path) -> None:
             raise LearningBindingError(f"{name} is not loaded from the bound source")
 
 
-def _import_interface(source: LearningSource) -> ModuleType:
-    package = Path(source.root) / _PACKAGE
+def import_interface(root: str, interface: LearningInterface) -> ModuleType:
+    """allowlistの ``interface`` だけを、検査済みcheckout ``root`` からimportする。"""
+    if not any(interface is allowed for allowed in INTERFACES):
+        raise LearningBindingError("learning interface is not in the fixed allowlist")
+    package = Path(root) / _PACKAGE
     existing = sys.modules.get(_PACKAGE)
     if existing is None:
         if _loaded_submodules():
@@ -219,17 +245,17 @@ def _import_interface(source: LearningSource) -> ModuleType:
     # 束縛したcheckoutへ __pycache__ を書かず、外部のpycache prefixからも読まない
     sys.dont_write_bytecode, sys.pycache_prefix = True, None
     try:
-        host = importlib.import_module(INTERFACE_MODULE)
+        host = importlib.import_module(interface.module)
     except ImportError as error:
         raise LearningBindingError(
-            f"cannot import {INTERFACE_MODULE}: {error}"
+            f"cannot import {interface.module}: {error}"
         ) from None
     finally:
         sys.dont_write_bytecode, sys.pycache_prefix = previous
     _require_bound_sources(package)
     if (
-        getattr(host, "INTERFACE_VERSION", None) != INTERFACE_VERSION
-        or getattr(host, "SUMMARY_SCHEMA", None) != SUMMARY_SCHEMA
+        getattr(host, "INTERFACE_VERSION", None) != interface.version
+        or getattr(host, "SUMMARY_SCHEMA", None) != interface.summary_schema
     ):
         raise LearningBindingError("learning host interface version is not supported")
     return host
@@ -239,8 +265,8 @@ def bind_learning(source: LearningSource) -> BoundLearning:
     """checkoutを検査してから ``adapters.host`` をimportし、worker・モデルを束縛する。"""
     if not isinstance(source, LearningSource):
         raise TypeError("source must be a LearningSource")
-    checkout = _checkout_identity(source)
-    host = _import_interface(source)
+    checkout = checkout_identity(source.root, source.commit)
+    host = import_interface(source.root, HOST_V1)
     try:
         worker = Path(source.worker).read_bytes()
         model = Path(source.model).read_bytes()
@@ -259,15 +285,21 @@ def bind_learning(source: LearningSource) -> BoundLearning:
 
 
 __all__ = [
+    "HOST_V1",
+    "INTERFACES",
     "INTERFACE_MODULE",
     "INTERFACE_VERSION",
     "PARENT_POLICY",
     "POLICY_PREFIX",
     "SUMMARY_SCHEMA",
     "BoundLearning",
+    "ONE_PLAYER_V1",
     "LearningBindingError",
+    "LearningInterface",
     "LearningSource",
     "bind_learning",
+    "checkout_identity",
+    "import_interface",
     "parse_source",
     "policy_identity",
 ]
