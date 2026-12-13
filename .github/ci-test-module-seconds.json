@@ -36,6 +36,7 @@
     "test_learning_engine_aabb_memory_guard.py": 50,
     "test_learning_engine_aabb_parallel.py": 26,
     "test_learning_engine_aabb_runner.py": 76,
+    "test_learning_one_player_development.py": 31,
     "test_lisjong_engine_hanchan_integration.py": 18,
     "test_lisjong_engine_live_draw_capture.py": 26,
     "test_offense_foundation.py": 14,
