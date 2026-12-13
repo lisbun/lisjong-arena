@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import io
 import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -598,6 +599,28 @@ class OriginalGameWaitFactsTest(unittest.TestCase):
             "outcome=awaiting_original_game",
             line,
         )
+
+    def test_recovers_with_durable_records_after_an_in_game_disconnect(self) -> None:
+        # Only the game itself and its storage are faked, so the runner's real
+        # record acquisition call must accept the wait's `on_game_started`.
+        harness = _Harness([_in_game(), _same_bot(), None, None])
+        record_module = "lisjong_arena.riichilab.durable_ranked_game_record."
+        with (
+            tempfile.TemporaryDirectory() as raw,
+            patch(record_module + "run_ranked_game", harness._game),
+            patch(record_module + "collect_ranked_record_provenance"),
+            patch(record_module + "save_ranked_game_record") as save,
+        ):
+            summary = asyncio.run(
+                harness._runner(record_dir=raw, max_completed_games=2)
+            )
+
+        self.assertEqual(2, summary.completed_games)
+        self.assertEqual(1, summary.failed_games)
+        self.assertFalse(summary.awaiting_original_game)
+        self.assertEqual("target_completed_games_reached", summary.stopped_reason)
+        self.assertEqual([False, True, True, False], harness.hooks)
+        self.assertEqual(2, save.call_count)
 
     def test_recovery_line_carries_its_outcome(self) -> None:
         line = format_continuous_event(
