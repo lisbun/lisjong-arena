@@ -391,6 +391,12 @@ def _win_record(result, draw: int, accepted: bool) -> dict[str, object]:
 # ---------------------------------------------------------------------------
 
 
+def _require_riichi_stick(accepted: bool, paid: int, declaration) -> None:
+    """供託の支払いが立直の成立と一致し、全席見逃しなので宣言と成立が一致すること。"""
+    if paid != -1000 * accepted or accepted != (declaration is not None):
+        raise OnePlayerStop("the riichi stick does not match the accepted riichi")
+
+
 def play_start(arm, summary, wall: Wall, *, match_seed: int | None, rules: RuleSet):
     """1開始・1腕を最後まで進め、客観記録を返す（armとsummaryはcallerが新しく作る）。
 
@@ -457,11 +463,11 @@ def play_start(arm, summary, wall: Wall, *, match_seed: int | None, rules: RuleS
             raise OnePlayerStop(f"unexpected phase {phase.name} for {seat}")
     # 立直の成立は最終stateから読み、支払った供託と照合する
     record["accepted"] = round_state.is_riichi_established(ARM_SEAT)
-    paid = round_state.riichi_payment_deltas.get(ARM_SEAT, 0)
-    if paid != -1000 * record["accepted"] or (
-        record["accepted"] and record["declaration"] is None
-    ):
-        raise OnePlayerStop("the riichi stick does not match the accepted riichi")
+    _require_riichi_stick(
+        record["accepted"],
+        round_state.riichi_payment_deltas.get(ARM_SEAT, 0),
+        record["declaration"],
+    )
     if round_state.phase is RoundPhase.FINISHED:
         record["win"] = _win_record(
             round_state.result, record["draws"], record["accepted"]

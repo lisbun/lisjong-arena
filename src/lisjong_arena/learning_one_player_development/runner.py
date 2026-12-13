@@ -477,6 +477,9 @@ def execute(
                     on_start(len(results), len(results) + len(running) + len(pending))
             if reason is not None:
                 break
+        # 最後の開始が上限の直後に届いても、上限を過ぎたrunは成功にしない
+        if reason is None and time.monotonic() > deadline:
+            reason = "the run wall time limit was reached"
     finally:
         if reason is not None:
             pool.kill_workers()

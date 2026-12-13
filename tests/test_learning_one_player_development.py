@@ -290,6 +290,20 @@ class CheckTests(unittest.TestCase):
                     with self.assertRaisesRegex(OnePlayerStop, "declaration"):
                         play(wall)
 
+    def test_the_riichi_stick_matches_the_declaration_both_ways(self):
+        declaration = {"draw": 3}
+        environment._require_riichi_stick(True, -1000, declaration)
+        environment._require_riichi_stick(False, 0, None)
+        for accepted, paid, declared in (
+            (False, 0, declaration),
+            (True, -1000, None),
+            (True, 0, declaration),
+            (False, -1000, None),
+        ):
+            with self.subTest(accepted=accepted, paid=paid, declared=declared):
+                with self.assertRaisesRegex(OnePlayerStop, "riichi stick"):
+                    environment._require_riichi_stick(accepted, paid, declared)
+
     def test_rounds_that_end_otherwise_stop(self):
         with self.assertRaisesRegex(OnePlayerStop, "tsumo"):
             environment._win_record(None, 1, False)
