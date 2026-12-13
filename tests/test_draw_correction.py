@@ -5,6 +5,7 @@ B = MinimalPolicy）をpaired producerで実行し、同じseedを別のparticip
 paired artifactを「別の実行」として使う。κの規則と分析の算術は手計算できる合成値で固定する。
 """
 
+import copy
 import dataclasses
 import hashlib
 import json
@@ -912,9 +913,14 @@ class KappaRuleTest(unittest.TestCase):
 
 
 class KappaTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._joined_train = join_paired(_STATE["train"])
+
     def setUp(self):
         self.plan = _STATE["plan"]
-        self.train = join_paired(_STATE["train"])
+        # JoinedBlocks は frozen でも value_definition は可変なので各 test に複製する。
+        self.train = copy.deepcopy(self._joined_train)
         self.directory = Path(tempfile.mkdtemp(dir=_root()))
 
     def test_estimate_uses_plan_minimum_and_train_blocks(self):
