@@ -5,9 +5,8 @@ Issue [#630](https://github.com/lisbun/lisjong-arena/issues/630)（Learning側
 discard-v1（Rust worker + 親Heuristic）を、lisjong-engine上でAABBの6配置の半荘として走らせ、
 局単位の客観的結果とLearning側の判断の内訳を保存する実行入口である。
 
-**DEVELOPMENTであり、強さの結果・正式評価ではない。** 実装・合成fixtureでの検証と、承認を受けた
-R0 rehearsal（合成モデル、seed 472000の6半荘、§7）まで。それ以外の開発seedでの対局・新規seedの予約・課金・
-実牌譜の取得・学習はしていない（§7の承認が要る）。
+**DEVELOPMENTの実施記録。** 合成モデルのR0に続き、[初回学習](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7663333518)のモデルでD18を完走した（§7）。
+3ブロックの記述値から棋力の優劣は判定しない。追加実行・新規取得・課金は別途承認が必要。
 既存の[Learning engine AABB](learning-candidate-engine-aabb.md)（L2a専用protocol）・Heuristic engine
 AABBのprotocol・lock・schema・過去結果は変更しない。
 
@@ -115,8 +114,7 @@ python -m lisjong_arena.learning_discard_development verify --output /abs/out/r0
 ### ローカル環境の構築（Linux / WSL2）
 
 R0（#630）はAI作業環境のLinux container（x86_64、uv CPython 3.14.6、rustc 1.97.0、git 2.43.0）で、
-次の手順で構築した。今後の第一候補であるWSL2（Ubuntu）でも同じ手順を想定するが、
-**この入口のWSL2上での構築・実行は未確認**（WSL2 / uv CPython 3.14.7でのnative wheel導入の記録は
+次の手順で構築した。D18はWSL2（Ubuntu 24.04、CPython 3.14.7）で完走した（WSL2 / uv CPython 3.14.7でのnative wheel導入の記録は
 [現行のpin・wheel](lisjong-native-wheel-current.md)）。`<pin>`はArenaの`pyproject.toml`が固定する
 lisjong revision（Arena `96f8663`では`c0bf758d30696296839d67bad9ad4b95b4385651`）。
 
@@ -152,8 +150,8 @@ cd /abs/lisjong-learning && cargo build --locked && cargo build --release --lock
   作り直した合成モデルがR0のモデル（SHA-256 `6d96545285136918f95d12677e2cab0585bc3c5192457e4afddf9e3e5cfdf410`）と
   byte一致した（別のtoolchainで一致するかは未確認。planはモデルのSHA-256を記録する）。
 - 実行は[上の手順](#4-実行方法)のとおり。外側の上限は`timeout -s INT <秒>`で足りる。systemd-runを使う場合、
-  WSLではsystemdの有効化（`/etc/wsl.conf`の`[boot] systemd=true`）が要る（未確認）。
-- WSL2の注意（未確認）: 全体wallは`time.monotonic()`で計り、Windowsのsleep等でWSLのVMが止まる間は進まない
+  WSLではsystemdの有効化（`/etc/wsl.conf`の`[boot] systemd=true`）が要る。D18の実行環境では有効だった。
+- WSL2の注意: 全体wallは`time.monotonic()`で計り、Windowsのsleep等でWSLのVMが止まる間は進まない
   可能性がある（#517）。実行中はWindowsをsleepさせず、開始・終了の実時刻を記録する。WSL2のVMのメモリは
   既定でWindows側の一部に制限されるので、必要なら`%UserProfile%\.wslconfig`の`[wsl2] memory=`で確保する。
   R0（workers 1）では半荘processのpeak RSSが235〜243 MiB、空きメモリの減少は約0.3 GB、全体329秒だった
@@ -185,8 +183,11 @@ cd /abs/lisjong-learning && cargo build --locked && cargo build --release --lock
 | 段階 | 内容 | 前提 |
 | --- | --- | --- |
 | R0 rehearsal | 合成モデル、seed 472000の1 block = 6半荘。#439の記録 → 保存 → verify → 集計の経路と完走・時間・RSSの確認だけ。差・率を解釈しない | Learning・Arenaのmerge後のmain commit、worker・モデル・wheelのSHA-256をplanに記録。**2026-12-12に実施・完走**（Arena `96f8663`・Learning `febd431`、`plan_digest` `1bbd6430…7c53`、[実行前の記録](https://github.com/lisbun/lisjong-arena/issues/630#issuecomment-7661712051)・[結果](https://github.com/lisbun/lisjong-arena/issues/630#issuecomment-7661830565)） |
-| D18 開発比較 | 初回学習のモデル、seed 472004〜472006の3 blocks = 18半荘 | 初回学習（実牌譜の利用条件の確認後、別承認）の完了 |
+| D18 開発比較 | 初回学習のモデル、seed 472004〜472006の3 blocks = 18半荘 | 2026-12-13、attempt 2で18半荘・205局を完走しverify成功。Arena `265ce05`、Learning `36f1e59`。[D18結果](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7664092295)・[訂正](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7664125490) |
 
-上限の案: 半荘 `--timeout-seconds 300`、全体 `--wall-seconds 1800`（R0）/ `3600`（D18）、
+D18ではモデル経由がA席の4,516/9,030判断、そのうち親と選択が異なったのは2,751件。
+集計から個別判断の候補別スコアや選択の良否は復元できない。先行STOPの記録は成功runと分けて保持する。
+
+実行時の上限: 半荘 `--timeout-seconds 300`、全体 `--wall-seconds 1800`（R0）/ `3600`（D18）、
 `--score-timeout-seconds 5.0`、外側 `timeout -s INT` で +300秒。合成モデル・試験用seedでの実測は1半荘あたり
 約26〜49秒（5〜10局）、R0（seed 472000）では25.1〜87.6秒（6〜15局）・全体329秒。STOP・失敗・上限超過では再試行・条件変更をせず報告する。
