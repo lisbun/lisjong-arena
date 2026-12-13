@@ -173,6 +173,7 @@ async def _acquire_ranked_record(
     profile_identity: str,
     policy_identity: str,
     presentation: BoundedRankedPresentationBuffer | None = None,
+    on_game_started: Callable[[], None] | None = None,
 ) -> object:
     """Issue #168 public acquisition contractをimport-cycleなしでcompositionする。"""
     # durable record moduleはranked moduleをimportするため、ranked.py自身のCLIと
@@ -181,7 +182,9 @@ async def _acquire_ranked_record(
         acquire_ranked_game_record,
     )
 
-    presentation_kwargs = {} if presentation is None else {"presentation": presentation}
+    optional_kwargs = {} if presentation is None else {"presentation": presentation}
+    if on_game_started is not None:
+        optional_kwargs["on_game_started"] = on_game_started
     return await acquire_ranked_game_record(
         policy,
         token,
@@ -189,7 +192,7 @@ async def _acquire_ranked_record(
         url=url,
         profile_identity=profile_identity,
         policy_identity=policy_identity,
-        **presentation_kwargs,
+        **optional_kwargs,
     )
 
 
