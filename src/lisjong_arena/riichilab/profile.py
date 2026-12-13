@@ -11,8 +11,10 @@ profileは表示名やdefault値ではなく、
 本moduleは、Issue #44でlisjongへ実装されたcontract(`lisjong.riichilab_client.profile`)
 をbehavior-preservingにArenaへcanonical migrationしたものである。profile identity、
 credential環境変数名、runtime namespaceは移管元contractを維持する。Issue #402では
-RiichiLabで継続運用する`lisjong-dev`と`lisjong-baseline`をcurrent Heuristic Champion
-`PlacementAwareSpeedCallPolicy`へ明示的に揃える。production `lisjong`は変更しない。
+RiichiLabで運用する`lisjong-dev`と`lisjong-baseline`を`PlacementAwareSpeedCallPolicy`へ
+揃えた。Issue #571では、`lisjong-baseline`をHeuristic Stable(同Policy)のまま、
+`lisjong-dev`をHeuristic DevelopmentのRR(lisjong #387で指定した固定parameter)へ
+割り当てる。production `lisjong`は変更しない。
 
 このmoduleはPolicy契約(`DecisionContext`)、`RiichiLabSeatAdapter`、
 `ValidationSession` / `RankedSession`、`Transport`のいずれへも依存を逆流させ
@@ -31,7 +33,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from lisjong.policies import MinimalPolicy, PlacementAwareSpeedCallPolicy
+from lisjong.policies import (
+    MinimalPolicy,
+    PlacementAwareSpeedCallPolicy,
+    RiichiResponseParameters,
+    RiichiResponsePlacementAwareSpeedCallPolicy,
+)
 from lisjong.policy_contract.policy import Policy
 
 from lisjong_arena.riichilab.secret_contract import (
@@ -90,21 +97,32 @@ def _minimal_policy_factory() -> Policy:
     return MinimalPolicy()
 
 
-def _champion_policy_factory() -> Policy:
+def _stable_policy_factory() -> Policy:
     return PlacementAwareSpeedCallPolicy()
+
+
+def _development_policy_factory() -> Policy:
+    # Heuristic DevelopmentのRR。parameterはlisjong #387の指定値で固定する。
+    return RiichiResponsePlacementAwareSpeedCallPolicy(
+        RiichiResponseParameters(
+            push_minimum_dora=1,
+            push_minimum_live_wall=24,
+            fold_maximum_dora=1,
+        )
+    )
 
 
 _PROFILE_DEFINITIONS: tuple[RuntimeProfile, ...] = (
     RuntimeProfile(
         name="lisjong-dev",
         credential_env_var="LISJONG_DEV_BOT_TOKEN",
-        policy_factory=_champion_policy_factory,
+        policy_factory=_development_policy_factory,
         runtime_namespace="lisjong-dev",
     ),
     RuntimeProfile(
         name="lisjong-baseline",
         credential_env_var="LISJONG_BASELINE_BOT_TOKEN",
-        policy_factory=_champion_policy_factory,
+        policy_factory=_stable_policy_factory,
         runtime_namespace="lisjong-baseline",
     ),
     RuntimeProfile(

@@ -14,7 +14,11 @@ import concurrent.futures
 import unittest
 from pathlib import Path
 
-from lisjong.policies import MinimalPolicy, PlacementAwareSpeedCallPolicy
+from lisjong.policies import (
+    MinimalPolicy,
+    PlacementAwareSpeedCallPolicy,
+    RiichiResponsePlacementAwareSpeedCallPolicy,
+)
 
 from lisjong_arena.riichilab.profile import (
     PROFILE_NAMES,
@@ -47,7 +51,9 @@ class ProfileMappingTest(unittest.TestCase):
         self.assertEqual(profile.name, "lisjong-dev")
         self.assertEqual(profile.credential_env_var, "LISJONG_DEV_BOT_TOKEN")
         self.assertEqual(profile.runtime_namespace, "lisjong-dev")
-        self.assertIsInstance(profile.policy_factory(), PlacementAwareSpeedCallPolicy)
+        self.assertIsInstance(
+            profile.policy_factory(), RiichiResponsePlacementAwareSpeedCallPolicy
+        )
 
     def test_lisjong_baseline_mapping(self) -> None:
         profile = resolve_profile("lisjong-baseline")

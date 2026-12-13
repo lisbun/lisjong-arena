@@ -199,11 +199,13 @@ Configuration:
   as before. `-Bot` and `-SecretId` cannot be combined.
 - Supported profiles and their explicitly expected Policies are listed in
   `lisjong_arena.riichilab.aws_instance_run.EXPECTED_POLICY_BY_PROFILE`:
-  - `lisjong-dev` -> `PlacementAwareSpeedCallPolicy`
+  - `lisjong-dev` -> `RiichiResponsePlacementAwareSpeedCallPolicy` (Heuristic
+    Development RR; exact parameters in `EXPECTED_PARAMETERS_BY_PROFILE`)
   - `lisjong-baseline` -> `PlacementAwareSpeedCallPolicy`
   - `lisjong` -> `MinimalPolicy`
 
-  The bootstrap checks each profile's runtime Policy against this table.
+  The bootstrap checks each profile's runtime Policy and parameters against
+  these tables.
 - The following are rejected before any credential is fetched:
   - duplicate profiles or secret ids
   - more than four bots
@@ -522,7 +524,7 @@ The automation checks, among other things:
 - `environment_verify`
 - pinned lisjong / lisjong-engine dependency identity
 - RiichiEnv dependency identity
-- `lisjong-dev` -> `PlacementAwareSpeedCallPolicy`
+- `lisjong-dev` -> `RiichiResponsePlacementAwareSpeedCallPolicy` and its parameters
 - `--duration-seconds` availability
 - fresh writable durable-record root
 - diagnostic trace not enabled

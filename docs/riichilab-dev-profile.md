@@ -6,21 +6,24 @@ A profile is an execution namespace. Neither Stable nor Development designates a
 
 ## Policy mapping at this revision
 
-As of Issue #402, the RiichiLab serving mappings are:
+As of Issue #571, the RiichiLab serving mappings are:
 
 ```text
 profile             lisjong-dev
 credential source   LISJONG_DEV_BOT_TOKEN
 runtime namespace   lisjong-dev
-Policy              PlacementAwareSpeedCallPolicy
+Policy              RiichiResponsePlacementAwareSpeedCallPolicy
+parameters          push_minimum_dora=1, push_minimum_live_wall=24, fold_maximum_dora=1
+role                Heuristic Development (RR, lisjong #387)
 
 profile             lisjong-baseline
 credential source   LISJONG_BASELINE_BOT_TOKEN
 runtime namespace   lisjong-baseline
 Policy              PlacementAwareSpeedCallPolicy
+role                Heuristic Stable
 ```
 
-The two profiles select the same Policy class with separate credentials and runtime namespaces. Production profile `lisjong` maps to `MinimalPolicy`. Verify the actual deployed revision separately.
+The two profiles have separate credentials and runtime namespaces. From Issue #402 until #571 both selected `PlacementAwareSpeedCallPolicy`, so earlier `lisjong-dev` records and ratings are not RR results. A record's class name does not show the RR parameters: they follow from its Arena revision and profile, and the AWS bootstrap checks them before it fetches a credential. Production profile `lisjong` maps to `MinimalPolicy`. Verify the actual deployed revision separately.
 
 The `lisjong-dev` profile is shared by the first-party validation and ranked entry points, so both use the same current Policy mapping:
 
@@ -33,7 +36,7 @@ The startup summary derives the Policy label from the actual Policy instance. A 
 
 ```text
 profile: lisjong-dev
-policy: PlacementAwareSpeedCallPolicy
+policy: RiichiResponsePlacementAwareSpeedCallPolicy
 mode: ranked
 ```
 
@@ -55,7 +58,7 @@ A completed record should preserve the execution identity in provenance:
 
 ```text
 profile_identity = lisjong-dev
-policy_identity  = PlacementAwareSpeedCallPolicy
+policy_identity  = RiichiResponsePlacementAwareSpeedCallPolicy
 ```
 
 The durable record is the information visible to lisjong during the game. It is not an omniscient server log and does not provide opponents' concealed hands, the wall, or future draws as ground truth.
