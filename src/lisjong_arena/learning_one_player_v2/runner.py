@@ -2,12 +2,14 @@
 
 ```text
 plan      対局せずにplanを作る（runは同じ入力から同じplan_digestのplanを作る）
-run       本評価。live ledgerの未消費RESERVED allocationの10,000 seedを昇順に1開始ずつ。
+run       本評価。実際に作ったplanのdigestが承認値と同じときだけ始める。
+          live ledgerの未消費RESERVED allocationの10,000 seedを昇順に1開始ずつ。
           各開始で同じ牌山をM2・M0・E・HSの順に進め、最初の50開始はEとHSをもう1回
           走らせて記録・analysisの完全一致を確かめる（統計には入れない）
 rehearse  合成牌山（engineのseedを使わない）・合成モデル・実際のHS方策で同じ経路を走らせ、
           費用を測る。Seed Registryを読まない・変えない
-verify    保存物だけから結果を再導出して完全一致を確かめる（engine・Policyを起動しない）
+verify    保存物だけから結果を再導出して完全一致を確かめ、検証した全fileのSHA-256を返す
+          （engine・Policyを起動しない）
 ```
 
 局の進行・採点・記録は#637の ``environment``、並列実行・完全性の検査・公開・再導出の手順は
@@ -546,8 +548,15 @@ def prepare_rehearsal_plan(
     )
 
 
-def _require_production_start(plan: dict, ledger_path) -> None:
-    """``run_plan`` を直接呼んでも、clean・mergedの計画版と未消費RESERVEDでなければ止める。"""
+def _require_production_start(plan: dict, ledger_path, approved_digest) -> None:
+    """``run_plan`` を直接呼んでも、承認されたplan・計画版・未消費RESERVEDでなければ止める。
+
+    plan digestは入力・identity・環境・seed binding（ledger revisionを含む）の全体を束縛する。
+    """
+    if approved_digest is None:
+        raise OnePlayerRunError("a production run needs the approved plan digest")
+    if plan["plan_digest"] != approved_digest:
+        raise OnePlayerRunError("the plan is not the approved plan")
     if ledger_path is None:
         raise OnePlayerRunError("a production run needs the live ledger")
     try:
@@ -585,6 +594,7 @@ def run_plan(
     output_dir: str | Path,
     *,
     ledger_path=None,
+    approved_digest=None,
     on_start=None,
     play=_guarded,
 ):
@@ -593,7 +603,7 @@ def run_plan(
     shared._prepare_output(output)
     plan = parse_plan(plan)
     if plan["mode"] == "production":
-        _require_production_start(plan, ledger_path)
+        _require_production_start(plan, ledger_path, approved_digest)
     items, reason, wall_seconds = shared.execute(
         plan, on_start=on_start, play=play, tasks=_tasks(plan)
     )
@@ -644,6 +654,35 @@ def verify_output(output_dir: str | Path) -> dict[str, object]:
     )
 
 
+def _manifest(output: Path) -> dict[str, dict]:
+    return {
+        path.name: {
+            "bytes": path.stat().st_size,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+        for path in sorted(output.iterdir())
+    }
+
+
+def verify_document(output_dir: str | Path) -> dict[str, object]:
+    """``verify_output`` に、検証した全fileのSHA-256を付ける（外側がコピーと照合する）。
+
+    検証の前後でfileが変わっていれば拒否する。``observations.json`` は再導出できない観測値で、
+    ここでも同じfileであることだけを示す。
+    """
+    output = Path(output_dir)
+    files = _manifest(output)
+    result = verify_output(output)
+    if _manifest(output) != files:
+        raise OnePlayerRunError("the output changed during the verification")
+    return {
+        "files": files,
+        "judgement": result["metrics"]["judgement"],
+        "plan_digest": result["plan_digest"],
+        "result_digest": result["result_digest"],
+    }
+
+
 __all__ = [
     "LIMITS",
     "MAX_WORKERS",
@@ -663,5 +702,6 @@ __all__ = [
     "prepare_rehearsal_plan",
     "rehearsal_models",
     "run_plan",
+    "verify_document",
     "verify_output",
 ]

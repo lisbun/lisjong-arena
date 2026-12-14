@@ -21,7 +21,7 @@ from .runner import (
     prepare_rehearsal_plan,
     rehearsal_models,
     run_plan,
-    verify_output,
+    verify_document,
 )
 
 
@@ -41,6 +41,7 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument(name, required=True)
         command.add_argument("--allocation-identity", required=True)
         command.add_argument("--ledger", default=str(seed_registry.DEFAULT_LEDGER_PATH))
+    run.add_argument("--plan-digest", required=True, help="the approved plan")
     run.add_argument("--output", required=True)
     rehearse.add_argument("--models", required=True, help="write-models directory")
     rehearse.add_argument("--starts", type=int, required=True)
@@ -74,7 +75,7 @@ def _write_models(directory: Path) -> None:
 
 def _execute(args) -> tuple[dict, str | None]:
     if args.command == "verify":
-        return verify_output(args.output), None
+        return verify_document(args.output), None
     if args.command == "rehearse":
         models = {
             f"{arm.lower()}_model": Path(args.models) / f"{arm}.model"
@@ -103,7 +104,13 @@ def _execute(args) -> tuple[dict, str | None]:
     )
     if args.command == "plan":
         return plan, None
-    return run_plan(plan, args.output, ledger_path=args.ledger, on_start=_progress)
+    return run_plan(
+        plan,
+        args.output,
+        ledger_path=args.ledger,
+        approved_digest=args.plan_digest,
+        on_start=_progress,
+    )
 
 
 def main(argv=None) -> int:
@@ -125,7 +132,7 @@ def main(argv=None) -> int:
     if reason is not None:
         print(f"STOP: {reason}", file=sys.stderr)
         return 2
-    if args.command != "plan":
+    if args.command in ("run", "rehearse"):
         document = document["metrics"]["judgement"]
     json.dump(document, sys.stdout, indent=2, sort_keys=True)
     print()

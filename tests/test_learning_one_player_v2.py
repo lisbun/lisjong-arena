@@ -653,11 +653,14 @@ class RunnerTests(unittest.TestCase):
         plan = fx.production_plan()
         played = []
         live = seed_registry.DEFAULT_LEDGER_PATH
-        for number, (ledger, head, expected) in enumerate(
+        good = plan["plan_digest"]
+        for number, (ledger, head, approved, expected) in enumerate(
             (
-                (None, "a" * 40, "live ledger"),
-                (live, "f" * 40, "planned revision"),
-                (live, "a" * 40, "allocation"),
+                (live, "a" * 40, None, "approved plan digest"),
+                (live, "a" * 40, "0" * 64, "not the approved plan"),
+                (None, "a" * 40, good, "live ledger"),
+                (live, "f" * 40, good, "planned revision"),
+                (live, "a" * 40, good, "allocation"),
             )
         ):
             output = self.tmp / str(number)
@@ -671,9 +674,64 @@ class RunnerTests(unittest.TestCase):
                 ),
                 self.assertRaisesRegex(runner.OnePlayerRunError, expected),
             ):
-                runner.run_plan(plan, output, ledger_path=ledger, play=played.append)
+                runner.run_plan(
+                    plan,
+                    output,
+                    ledger_path=ledger,
+                    approved_digest=approved,
+                    play=played.append,
+                )
             self.assertFalse(output.exists())
         self.assertEqual(played, [])
+
+    def test_the_run_command_plays_only_the_approved_plan(self):
+        # 承認の後にledgerが進むと、同じallocationでもplanのdigestが変わる
+        approved = fx.production_plan()
+        moved = fx.production_plan(
+            starts={**approved["starts"], "ledger_revision": "another"}
+        )
+        self.assertNotEqual(approved["plan_digest"], moved["plan_digest"])
+        words = ["run", "--learning-root", "/l", "--worker", "/w", "--wheel", "/x"]
+        words += ["--workers", "4", "--allocation-identity", "0" * 64]
+        for name in ("m2-model", "m2-result", "m0-model", "m0-result"):
+            words += [f"--{name}", f"/{name}"]
+        output = self.tmp / "out"
+        words += ["--output", str(output)]
+        with (
+            mock.patch.object(__main__, "prepare_production_plan", return_value=moved),
+            mock.patch.object(runner.shared, "execute") as execute,
+            mock.patch("sys.stderr"),
+        ):
+            with self.assertRaises(SystemExit):
+                __main__.main(words)
+            digest = ["--plan-digest", approved["plan_digest"]]
+            self.assertEqual(__main__.main([*words, *digest]), 2)
+            execute.assert_not_called()
+        self.assertFalse(output.exists())
+
+    def test_verify_names_every_file_it_checked(self):
+        result, _ = self.run_plan()
+        document = runner.verify_document(self.tmp / "out")
+        files = {p.name: p.read_bytes() for p in (self.tmp / "out").iterdir()}
+        self.assertEqual(len(files), 5)
+        self.assertEqual(
+            document["files"],
+            {n: {"bytes": len(d), "sha256": fx.sha256(d)} for n, d in files.items()},
+        )
+        for name in ("plan_digest", "result_digest"):
+            self.assertEqual(document[name], result[name])
+        self.assertEqual(document["judgement"], result["metrics"]["judgement"])
+
+        def changed(output):
+            with open(output / "observations.json", "a") as handle:
+                handle.write(" ")
+            return result
+
+        with (
+            mock.patch.object(runner, "verify_output", changed),
+            self.assertRaisesRegex(runner.OnePlayerRunError, "changed during"),
+        ):
+            runner.verify_document(self.tmp / "out")
 
     def test_a_production_run_rechecks_the_checkout_and_allocation_at_the_end(self):
         plan = fx.production_plan()

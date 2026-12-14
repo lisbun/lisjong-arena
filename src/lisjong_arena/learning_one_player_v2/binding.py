@@ -30,7 +30,7 @@ from lisjong_arena.learning_discard_development.binding import (
 
 ARMS = ("M2", "M0", "E", "HS")
 MODEL_ARMS = ("M2", "M0")
-LEARNING_COMMIT = "a17ff4c5596c1e4fcd911ceada1ee52ca63ad470"
+LEARNING_COMMIT = "c8c96b0e3b5c55a265c4d8dde239982751fd46b2"
 ADAPTERS_TREE = "46108991452c47866315e4d8d613ea5efda1db5c"
 LISJONG_REVISION = "c0bf758d30696296839d67bad9ad4b95b4385651"
 ENGINE_REVISION = "91af75e3aa11520c3b0543719dc74bb4c517ee06"

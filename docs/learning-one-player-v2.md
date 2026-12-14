@@ -96,7 +96,8 @@ python -B -m lisjong_arena.learning_one_player_v2 plan \
   --learning-root /abs/learning --worker /abs/worker \
   --m2-model /abs/M2 --m2-result /abs/s2.json --m0-model /abs/M0 --m0-result /abs/issue19.json \
   --wheel /abs/lisjong_native.whl --workers 4 --allocation-identity <sha256> --ledger /abs/seed-ledger.json
-python -B -m lisjong_arena.learning_one_player_v2 run ...（planと同じ引数） --output /abs/out/p1
+python -B -m lisjong_arena.learning_one_player_v2 run ...（planと同じ引数） \
+  --plan-digest <承認済みのplan_digest> --output /abs/out/p1
 python -B -m lisjong_arena.learning_one_player_v2 verify --output /abs/out/p1
 ```
 
@@ -107,6 +108,14 @@ python -B -m lisjong_arena.learning_one_player_v2 verify --output /abs/out/p1
 | 1つのspawn processのpeak RSS | 2 GiB（合計は下の外側の監督が強制する） |
 | `starts.jsonl`・`analysis.jsonl` / `result.json` / 出力合計 | 各64 MiB / 1 MiB / 256 MiB |
 | 開始前の空き | 1 GiB |
+
+`run` は、実際に対局するplanを作り直し、その `plan_digest` が `--plan-digest` の承認値と同じときだけ始める
+（`run_plan` を直接呼んでも同じ）。digestはledger revisionを含むので、承認の後に台帳が進んだ場合も、1開始も
+行わずに止まる。`verify` は、再導出の結果と一緒に、検証した全5 fileの大きさとSHA-256を標準出力へ返す。
+外側の監督は、このSHA-256でコピーとの同一性を確かめる。
+
+1開始の120秒は、開始をprocess poolへ渡した時点から数える（1 workerあたり最大1開始の待ちを含む）。#637と同じ
+待ち方で、ほかの開始が完了し続ける間は検出が遅れることがある。全体の期限は外側の監督が守る。
 
 超過・失敗・identityや環境のずれ・EかHSの再実行の不一致は、1開始でも全体をSTOPし、`result.json` を作らない
 （exit 2、`stopped.json` に理由）。出力のfile構成と `verify` の扱いは#637と同じで、schemaだけが `-v2`。
@@ -145,4 +154,5 @@ memory（2 GiB・swap 0、cgroup）は、Learningの `scripts/s3_launch.py` が�
 - 束縛：全identityのずれ、M2とM0の入替え・同一file、腕の順序、v1のinterface、導入済みの版のずれ
 - Seed：固定populationだけを受け付けること、範囲の順序と既存ledgerとの重なり
 - 実行：公開・再導出、別runのfileの混入・欠落・余剰・順序違い・改ざん、各上限のSTOP、EとHSの再実行の不一致、
-  planの固定値、本評価の直接実行の拒否と終了時の再確認、合成モデル以外の拒否
+  planの固定値、承認digestのないまたは違うplanの対局前の拒否、本評価の直接実行の拒否と終了時の再確認、
+  検証した全fileのSHA-256、合成モデル以外の拒否
