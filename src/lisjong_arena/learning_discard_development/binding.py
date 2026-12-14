@@ -7,7 +7,8 @@ LearningSource
           なし）。disk上の全fileがHEADのblobとbyte単位で一致（gitのstatusに頼らない。
           ``__pycache__`` 等の余分なfileも拒否）
   import  allowlist ``INTERFACES`` の1 moduleだけ（#630は ``adapters.host``、#637は
-          ``adapters.host_one_player``）。INTERFACE_VERSIONとsummary schemaを照合する。
+          ``adapters.host_one_player``、#642は ``adapters.host_one_player_v2``）。
+          INTERFACE_VERSIONとsummary schemaを照合する。
           bytecodeを書かず外部のpycache prefixも使わず、読み込んだ ``adapters.*`` がすべて
           束縛したsource fileであることを確かめる
   worker  Rust worker binaryのSHA-256
@@ -67,7 +68,13 @@ ONE_PLAYER_V1 = LearningInterface(
     "lisjong-learning-one-player-gate-summary-v1",
 )
 """#637の ``adapters.host_one_player``（Learning #22）。"""
-INTERFACES = (HOST_V1, ONE_PLAYER_V1)
+ONE_PLAYER_V2 = LearningInterface(
+    "adapters.host_one_player_v2",
+    "lisjong-learning-one-player-host-v2",
+    "lisjong-learning-one-player-gate-summary-v2",
+)
+"""#642の ``adapters.host_one_player_v2``（Learning #29）。"""
+INTERFACES = (HOST_V1, ONE_PLAYER_V1, ONE_PLAYER_V2)
 """固定allowlist。外部入力からmodule名・factoryを受け付けない。"""
 
 
@@ -294,6 +301,7 @@ __all__ = [
     "SUMMARY_SCHEMA",
     "BoundLearning",
     "ONE_PLAYER_V1",
+    "ONE_PLAYER_V2",
     "LearningBindingError",
     "LearningInterface",
     "LearningSource",

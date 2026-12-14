@@ -49,16 +49,29 @@ def authorize(
     ledger_path: str | Path, allocation_identity: str, arena_revision: str
 ) -> dict[str, object]:
     """live ledgerのRESERVED allocationを検査し、planに残すbindingを返す。"""
+    return authorize_preset(
+        ledger_path, allocation_identity, arena_revision, preset(), PROVENANCE_REFERENCE
+    )
+
+
+def authorize_preset(
+    ledger_path: str | Path,
+    allocation_identity: str,
+    arena_revision: str,
+    fixed: guard.AllocationPreset,
+    provenance_reference: str,
+) -> dict[str, object]:
+    """``authorize`` の本体。``fixed`` は呼び出すprotocolの固定定数（#642と共有）。"""
     ledger = guard.load_live_ledger(Path(ledger_path))
     binding, record = guard.authorize(
-        ledger, allocation_identity, preset(), arena_revision=arena_revision
+        ledger, allocation_identity, fixed, arena_revision=arena_revision
     )
     if record["protocol_revision"] != arena_revision:
         raise guard.AllocationGuardError(
             f"allocation protocol_revision {record['protocol_revision']} is not the "
             f"executing revision {arena_revision}"
         )
-    if record["provenance_reference"] != PROVENANCE_REFERENCE:
+    if record["provenance_reference"] != provenance_reference:
         raise guard.AllocationGuardError("allocation provenance_reference differs")
     return {
         **binding,
@@ -75,7 +88,12 @@ def require_still_reserved(
 
     ``ledger_revision`` は無関係な予約・遷移でも進むので比べない（seed_registryと同じ）。
     """
-    current = authorize(ledger_path, binding["allocation_identity"], arena_revision)
+    require_unchanged(
+        authorize(ledger_path, binding["allocation_identity"], arena_revision), binding
+    )
+
+
+def require_unchanged(current: dict, binding: dict) -> None:
     if {k: v for k, v in current.items() if k != "ledger_revision"} != {
         k: v for k, v in binding.items() if k not in ("ledger_revision", "seeds")
     }:
@@ -99,7 +117,9 @@ __all__ = [
     "START_COUNT",
     "USED_RANGES",
     "authorize",
+    "authorize_preset",
     "collisions",
     "preset",
     "require_still_reserved",
+    "require_unchanged",
 ]
