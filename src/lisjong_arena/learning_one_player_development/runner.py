@@ -287,11 +287,16 @@ def _process_binding(task: StartTask) -> tuple[BoundOnePlayer, dict]:
     return bound, _PROCESS["environment"]
 
 
-def _check_analysis(document: object, decisions: int, arm: str) -> dict:
+def _check_analysis(
+    document: object,
+    decisions: int,
+    arm: str,
+    schema: str = PRODUCTION_IDENTITY["summary_schema"],
+) -> dict:
     """Learningが公開した関係（件数の和・G内の件数・再介入）だけを確かめる。"""
     if (
         type(document) is not dict
-        or document.get("schema") != PRODUCTION_IDENTITY["summary_schema"]
+        or document.get("schema") != schema
         or document.get("arm") != arm
         or document.get("decisions") != decisions
     ):
@@ -416,14 +421,17 @@ def _tasks(plan: dict) -> list[StartTask]:
 
 
 def execute(
-    plan: dict, on_start=None, play=_guarded
+    plan: dict, on_start=None, play=_guarded, tasks: list | None = None
 ) -> tuple[list[dict], str | None, float]:
-    """全開始を実行し、(開始の順の結果, STOPの理由かNone, 経過秒) を返す。"""
+    """全開始を実行し、(開始の順の結果, STOPの理由かNone, 経過秒) を返す。
+
+    ``tasks`` は別protocol（#642）が自分の開始の列を渡すときだけ使う。
+    """
     execution = plan["execution"]
     workers = execution["workers"]
     started = time.monotonic()
     deadline = started + execution["wall_seconds"]
-    pending = list(reversed(_tasks(plan)))
+    pending = list(reversed(_tasks(plan) if tasks is None else tasks))
     results: dict[int, dict] = {}
     record_bytes = {"starts": 0, "analysis": 0}
     running: dict = {}
@@ -577,8 +585,26 @@ _RECORD_FIELDS = frozenset(
 
 def _require_complete(plan: dict, starts: list[dict], analyses: list[dict]) -> None:
     """全開始・全腕がそろい、開始の順・seed・決定性の再実行がplanのとおりであること。"""
-    seeds = _start_seeds(plan)
-    repeat = plan["protocol"]["repeat_starts"]
+    require_complete_records(
+        starts,
+        analyses,
+        seeds=_start_seeds(plan),
+        repeat=plan["protocol"]["repeat_starts"],
+        arms=ARMS,
+        summary_schema=PRODUCTION_IDENTITY["summary_schema"],
+    )
+
+
+def require_complete_records(
+    starts: list[dict],
+    analyses: list[dict],
+    *,
+    seeds: list[int | None],
+    repeat: int,
+    arms: tuple[str, ...],
+    summary_schema: str,
+) -> None:
+    """``_require_complete`` の本体。期待値は呼び出すprotocolのplanから渡す（#642と共有）。"""
     if len(starts) != len(seeds) or len(analyses) != len(seeds):
         raise OnePlayerRunError("the records do not cover every planned start")
     for index, (start, analysis, seed) in enumerate(
@@ -601,7 +627,7 @@ def _require_complete(plan: dict, starts: list[dict], analyses: list[dict]) -> N
             or type(start["dealt_shanten"]) is not int
             or type(start["dealt_engine_tenpai"]) is not bool
             or type(start["arms"]) is not dict
-            or set(start["arms"]) != set(ARMS)
+            or set(start["arms"]) != set(arms)
             or any(
                 type(r) is not dict or set(r) != _RECORD_FIELDS
                 for r in start["arms"].values()
@@ -619,13 +645,16 @@ def _require_complete(plan: dict, starts: list[dict], analyses: list[dict]) -> N
             or set(analysis) != {"arms", "index"}
             or analysis["index"] != index
             or type(analysis["arms"]) is not dict
-            or set(analysis["arms"]) != set(ARMS)
+            or set(analysis["arms"]) != set(arms)
         ):
             raise OnePlayerRunError(f"start {index}: the analysis does not match")
-        for arm in ARMS:
+        for arm in arms:
             try:
                 _check_analysis(
-                    analysis["arms"][arm], start["arms"][arm]["decisions"], arm
+                    analysis["arms"][arm],
+                    start["arms"][arm]["decisions"],
+                    arm,
+                    summary_schema,
                 )
             except (OnePlayerStop, KeyError, TypeError) as error:
                 raise OnePlayerRunError(f"start {index}: {error}") from None
@@ -789,6 +818,32 @@ def run_plan(
         > plan["execution"]["result_bytes"]
     ):
         result, reason = None, "result.json exceeded 1 MiB"
+    publish(
+        output,
+        plan=plan,
+        starts=starts,
+        texts=(starts_text, analysis_text),
+        observations=observations,
+        result=result,
+        reason=reason,
+        stopped_schema=STOPPED_SCHEMA,
+    )
+    return result, reason
+
+
+def publish(
+    output: Path,
+    *,
+    plan: dict,
+    starts: list[dict],
+    texts: tuple[str, str],
+    observations: dict,
+    result: dict | None,
+    reason: str | None,
+    stopped_schema: str,
+) -> None:
+    """記録を新しいdirectoryへ一度に公開する。STOPならresultの代わりに理由を残す。"""
+    starts_text, analysis_text = texts
     with staged_artifact_directory(output) as staging:
         write_new_artifact_file(staging / PLAN_FILENAME, canonical_json_text(plan))
         write_new_artifact_file(staging / STARTS_FILENAME, starts_text)
@@ -801,7 +856,7 @@ def run_plan(
                 "completed_starts": len(starts),
                 "plan_digest": plan["plan_digest"],
                 "reason": reason,
-                "schema": STOPPED_SCHEMA,
+                "schema": stopped_schema,
             }
             write_new_artifact_file(
                 staging / STOPPED_FILENAME, canonical_json_text(stopped)
@@ -810,7 +865,6 @@ def run_plan(
             write_new_artifact_file(
                 staging / RESULT_FILENAME, canonical_json_text(result)
             )
-    return result, reason
 
 
 def _read_jsonl(path: Path) -> list:
@@ -822,6 +876,18 @@ def _read_jsonl(path: Path) -> list:
 
 def verify_output(output_dir: str | Path) -> dict[str, object]:
     """保存物だけから結果を再導出し、記録値との完全一致を確かめる。"""
+    return verify_saved(
+        output_dir,
+        parse=parse_plan,
+        build=build_result,
+        observations_schema=OBSERVATIONS_SCHEMA,
+    )
+
+
+def verify_saved(
+    output_dir: str | Path, *, parse, build, observations_schema: str
+) -> dict[str, object]:
+    """``verify_output`` の本体。planの検査と再導出は各protocolの関数（#642と共有）。"""
     output = Path(output_dir)
     if (output / STOPPED_FILENAME).exists():
         raise OnePlayerRunError("the run stopped; its records are not summarized")
@@ -842,7 +908,7 @@ def verify_output(output_dir: str | Path) -> dict[str, object]:
     ):
         raise OnePlayerRunError("the output files are not exactly the published set")
     try:
-        plan = parse_plan(read_json_document(output / PLAN_FILENAME))
+        plan = parse(read_json_document(output / PLAN_FILENAME))
         starts = _read_jsonl(output / STARTS_FILENAME)
         analyses = _read_jsonl(output / ANALYSIS_FILENAME)
         recorded = read_json_document(output / RESULT_FILENAME)
@@ -852,14 +918,14 @@ def verify_output(output_dir: str | Path) -> dict[str, object]:
         encoding="utf-8"
     ) or _jsonl(analyses) != (output / ANALYSIS_FILENAME).read_text(encoding="utf-8"):
         raise OnePlayerRunError("the JSON Lines are not in canonical form")
-    rederived = build_result(plan, starts, analyses)
+    rederived = build(plan, starts, analyses)
     if recorded != rederived:
         raise OnePlayerRunError("result.json differs from the re-derivation")
-    _check_observations(output, plan, rederived)
+    _check_observations(output, plan, rederived, observations_schema)
     return rederived
 
 
-def _check_observations(output: Path, plan: dict, result: dict) -> None:
+def _check_observations(output: Path, plan: dict, result: dict, schema: str) -> None:
     """``observations.json`` は資源の観測値（時間・RSS）で、再導出できない未検証の値。
 
     科学集計（``result.json``）には入らない。ここでは同じplan・同じ件数の文書であることだけ確かめる。
@@ -870,7 +936,7 @@ def _check_observations(output: Path, plan: dict, result: dict) -> None:
         raise OnePlayerRunError(f"cannot read the observations: {error}") from None
     if (
         type(observations) is not dict
-        or observations.get("schema") != OBSERVATIONS_SCHEMA
+        or observations.get("schema") != schema
         or observations.get("plan_digest") != plan["plan_digest"]
         or observations.get("arm_starts") != result["arm_starts"]
     ):
@@ -892,7 +958,10 @@ __all__ = [
     "play_start_task",
     "prepare_production_plan",
     "prepare_rehearsal_plan",
+    "publish",
     "rehearsal_models",
+    "require_complete_records",
     "run_plan",
     "verify_output",
+    "verify_saved",
 ]
