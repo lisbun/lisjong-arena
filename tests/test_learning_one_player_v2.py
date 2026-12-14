@@ -576,6 +576,17 @@ class RunnerTests(unittest.TestCase):
                     task, fx.bound(create_arm=create), fx.FAKE_ENVIRONMENT
                 )
 
+    def test_the_summed_estimate_is_an_observation_and_not_a_stop(self):
+        plan = fx.rehearsal_plan()
+        limit = plan["execution"]["rss_kib"]
+        for peak, stopped in ((limit, False), (limit + 1, True)):
+            seen = {
+                "host_rss_estimate_kib": 4 * peak,
+                "process_peak_rss_kib_max": peak,
+            }
+            reason = runner._after_run(plan, None, seen, [1, 1, 1, 1])
+            self.assertEqual(reason is not None, stopped)
+
     def test_production_plans_are_fixed(self):
         plan = fx.production_plan()
         self.assertEqual(runner.parse_plan(plan), plan)
@@ -666,7 +677,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_a_production_run_rechecks_the_checkout_and_allocation_at_the_end(self):
         plan = fx.production_plan()
-        seen = {"host_rss_estimate_kib": 0}
+        seen = {"process_peak_rss_kib_max": 0}
         with mock.patch.object(
             runner, "require_clean_arena_head", return_value="f" * 40
         ):

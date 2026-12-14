@@ -87,7 +87,8 @@ LIMITS = {
     "wall_seconds": 12_600,
 }
 """計画v1.1 §3の上限。``records_bytes`` は ``starts.jsonl`` と ``analysis.jsonl`` の
-それぞれ。``rss_kib`` は各spawn processのpeakの最大 × workersの見積もりで照合する。"""
+それぞれ。``rss_kib`` は1つのspawn processのpeakと照合する。全process合計の2 GiBは外側の
+cgroupが強制する（HSは1判断だけ大きく使うことがあり、peak × workersは実際の合計ではない）。"""
 MAX_WORKERS = 4
 
 _REHEARSAL_WEIGHTS = {
@@ -561,8 +562,8 @@ def _require_production_start(plan: dict, ledger_path) -> None:
 def _after_run(plan: dict, ledger_path, observations: dict, sizes: list[int]):
     """全開始の後に残る停止条件。理由かNoneを返す。"""
     limits = plan["execution"]
-    if observations["host_rss_estimate_kib"] > limits["rss_kib"]:
-        return "the host RSS estimate exceeded the limit"
+    if (observations["process_peak_rss_kib_max"] or 0) > limits["rss_kib"]:
+        return "a process exceeded the RSS limit"
     if max(sizes[:2]) > limits["records_bytes"]:
         return "the records exceeded the size limit"
     if sum(sizes) > limits["output_bytes"]:

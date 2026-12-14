@@ -104,7 +104,7 @@ python -B -m lisjong_arena.learning_one_player_v2 verify --output /abs/out/p1
 | --- | --- |
 | workers | 本評価は4に固定（合成は1〜4） |
 | runのwall / 1開始 / worker応答 | 12,600秒 / 120秒 / 5秒 |
-| process peak RSS × workers | 2 GiB |
+| 1つのspawn processのpeak RSS | 2 GiB（合計は下の外側の監督が強制する） |
 | `starts.jsonl`・`analysis.jsonl` / `result.json` / 出力合計 | 各64 MiB / 1 MiB / 256 MiB |
 | 開始前の空き | 1 GiB |
 
@@ -112,11 +112,30 @@ python -B -m lisjong_arena.learning_one_player_v2 verify --output /abs/out/p1
 （exit 2、`stopped.json` に理由）。出力のfile構成と `verify` の扱いは#637と同じで、schemaだけが `-v2`。
 
 全工程の時間（run 12,600秒・verify 14,100秒・全体14,400秒、1つの起点からのRAW絶対時刻）と全process合計の
-memory（2 GiB・swap 0）は、Learningの `scripts/s3_launch.py` が外側から監督する。runnerの上限は予備である。
+memory（2 GiB・swap 0、cgroup）は、Learningの `scripts/s3_launch.py` が外側から監督する。runnerの上限は予備である。
+#637の「peak × workers」の見積もりは、`observations.json` に残すだけで停止に使わない。HSは1判断だけ一時的に
+多く使うことがあり、この見積もりは同時に使った合計を表さないため。
 
 `observations.json` は腕ごとの時間分布（平均・p50・p95・p99・最大）と、本評価への外挿を持つ。外挿は腕ごとの平均 ×
 本評価の腕開始数（再実行を含む）に、そのrunで実測した「wall ÷ 全開始の計算時間の和」を掛けたもので、verify・
 回収・遅い開始の余裕は含まない。
+
+### 合成リハーサル（実装PRの時点）
+
+合成牌山・合成モデル・実際のHS方策、4 workers、`s3_launch.py` の監督下（2 GiB・swap 0）で400開始（1,700腕開始）を
+走らせ、`verify` が一致した。engineのseedと実モデルは使っていない。
+
+| 項目 | 実測 |
+| --- | --- |
+| 腕開始あたりの平均（最大） | M2 0.69秒（0.87）・M0 0.75秒（0.91）・E 0.61秒（0.81）・HS 1.78秒（6.18） |
+| 1開始の最大（再実行を含む） | 13.2秒 |
+| run全体 / verify | 414秒 / 1秒未満 |
+| 全process合計のpeak（cgroup） / 1 processのpeak | 685 MiB / 304 MiB |
+| `starts.jsonl`・`analysis.jsonl` | 各約0.64 MB（10,000開始で各約16 MBの見込み） |
+
+本評価の40,100腕開始への外挿はrunだけで9,635秒（2.68時間）。HSの費用が全体の約半分を占める。HSだけを1 processで
+300開始続けると、判断の間のRSSは約110 MBのまま増えず、peakは272 MBだった。runの期限を40秒にした別の実行では、
+期限から1秒以内に全processが止まり、出力は公開されなかった。
 
 ## 6. 試験
 
