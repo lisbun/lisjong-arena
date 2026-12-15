@@ -13,7 +13,13 @@ from lisjong.policy_contract.action import (
     PassAction,
     PonAction,
 )
-from lisjong_engine.round_evidence import DiscardEvidence, MeldCalledEvidence
+from lisjong_engine.round_evidence import (
+    DiscardEvidence,
+    MeldCalledEvidence,
+    RoundEndedEvidence,
+)
+from lisjong_engine.round_result import AbortiveDrawReason
+from lisjong_engine.win_context import WinMethod
 
 from lisjong_arena.lisjong_engine.domain_conversion import (
     seat_from_engine_seat,
@@ -28,6 +34,8 @@ from lisjong_arena.single_round_artifact import (
 )
 
 from .call_value_shadow_worker import (
+    CANCELLED_RON,
+    CANCELLED_ROUND_END,
     ESTABLISHED,
     context_round_identity,
     encode_action,
@@ -201,6 +209,8 @@ class YakuCallObserver:
             evidence = projections[intent.actor]
             offer = intent.offer
             status, meld = resolve_call(offer.call, intent.order, evidence)
+            if status in (CANCELLED_RON, CANCELLED_ROUND_END):
+                self._require_terminal_reason(intent, status, evidence)
             post = None
             if status == ESTABLISHED:
                 post = self._applied_discard(intent, meld, evidence)
@@ -225,6 +235,25 @@ class YakuCallObserver:
             )
         self.pending.clear()
         self.rounds.append(rows)
+
+    @staticmethod
+    def _require_terminal_reason(intent: _Intent, status: str, evidence) -> None:
+        terminal = evidence[-1]
+        if not isinstance(terminal, RoundEndedEvidence) or any(
+            isinstance(item, DiscardEvidence) and item.order > intent.order
+            for item in evidence
+        ):
+            raise ValueError("#402 terminal cancellation lacks the matching round end")
+        if terminal.win_method is WinMethod.RON and (
+            seat_from_engine_seat(terminal.source_seat) != intent.offer.call.target
+        ):
+            raise ValueError("#402 ron cancellation has a different source")
+        ron = (
+            terminal.win_method is WinMethod.RON
+            or terminal.abortive_reason is AbortiveDrawReason.TRIPLE_RON
+        )
+        if ron != (status == CANCELLED_RON) or terminal.win_method is WinMethod.TSUMO:
+            raise ValueError("#402 cancellation reason conflicts with the round end")
 
     @staticmethod
     def _applied_discard(intent: _Intent, meld, evidence) -> dict:

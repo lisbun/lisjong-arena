@@ -2,7 +2,10 @@
 
 import argparse
 import re
+import subprocess
+import sys
 from collections import Counter
+from math import ceil, isfinite
 from pathlib import Path
 from statistics import mean, stdev
 
@@ -15,12 +18,15 @@ from lisjong_arena._artifact_io import (
     expect_int,
     expect_list,
     expect_object,
+    parse_json_text,
     read_json_document,
     staged_artifact_directory,
     write_new_artifact_file,
 )
 from lisjong_arena._execution_safety import (
+    _git_output,
     require_clean_arena_head,
+    require_merged_arena_revision,
     require_new_artifact_destinations,
 )
 from lisjong_arena.overall_champion_aabb.lock import document_identity
@@ -67,7 +73,13 @@ SPLIT = "DEVELOPMENT-CONFIRM"
 REHEARSAL = (591000, 591001)
 MEASUREMENT_K = 24
 TIMEOUT = 600
-SCHEMA = "arena-rr-402-hanchan-development-plan-v1"
+TOTAL_SECONDS = 14_400
+MEASUREMENT_SECONDS = 12_400
+RECOVERY_SECONDS = 100
+SCHEMA = "arena-rr-402-hanchan-development-plan-v2"
+ARENA_REMOTE = "https://github.com/lisbun/lisjong-arena.git"
+AUTHORITY_REF = "refs/heads/seed-registry"
+MAIN_REF = "refs/heads/main"
 PLAN_FIXED = {
     "schema": SCHEMA,
     "owner": OWNER,
@@ -87,6 +99,7 @@ _PLAN_KEYS = set(PLAN_FIXED) | {
     "allocation",
     "approval",
     "arena_revision",
+    "authority_commit",
     "environment",
     "mode",
     "output",
@@ -96,6 +109,7 @@ _PLAN_KEYS = set(PLAN_FIXED) | {
     "digest",
 }
 _RUN_KEYS = {"raw", "observations.json", "summary.json"}
+_MODULE = "lisjong_arena.heuristic_candidate_engine_aabb.rr_402_development"
 _APPROVAL = re.compile(
     r"https://github\.com/lisbun/lisjong-arena/issues/645#issuecomment-[0-9]+"
 )
@@ -107,12 +121,21 @@ def parse_plan(document: object) -> dict:
         raise ValueError("#645 plan identity changed")
     mode, seeds = plan["mode"], plan["seeds"]
     if mode == "rehearsal":
-        if seeds != list(REHEARSAL) or plan["allocation"] is not None:
+        if (
+            seeds != list(REHEARSAL)
+            or plan["allocation"] is not None
+            or plan["authority_commit"] is not None
+        ):
             raise ValueError("#645 rehearsal must use only the two known #591 seeds")
     elif mode == "measurement":
         ordered = require_seeds(seeds)
-        if len(ordered) != MEASUREMENT_K or set(ordered).intersection(REHEARSAL):
+        if (
+            len(ordered) != MEASUREMENT_K
+            or ordered != tuple(sorted(ordered))
+            or set(ordered).intersection(REHEARSAL)
+        ):
             raise ValueError("#645 measurement needs 24 fresh development blocks")
+        require_hex(plan["authority_commit"], 40, "authority commit")
         seed_registry.validate_binding_shape(plan["allocation"], seeds=ordered)
     else:
         raise ValueError("unknown #645 plan mode")
@@ -121,6 +144,9 @@ def parse_plan(document: object) -> dict:
     ):
         raise ValueError("#645 plan needs the user's recorded approval URL")
     require_hex(plan["arena_revision"], 40, "Arena revision")
+    output = Path(plan["output"])
+    if not output.is_absolute() or output.suffix != ".pending":
+        raise ValueError("#645 run requires an absolute .pending output path")
     environment = plan["environment"]
     provenance = environment["provenance"]
     if (
@@ -134,7 +160,6 @@ def parse_plan(document: object) -> dict:
         or environment["scoring_api"] != 1
         or not Path(plan["wheel"]).is_absolute()
         or Path(plan["wheel"]).name != environment["wheel"]["name"]
-        or not Path(plan["output"]).is_absolute()
     ):
         raise ValueError("#645 plan environment provenance mismatch")
     if plan["schedule_digest"] != document_identity(
@@ -150,7 +175,16 @@ def parse_plan(document: object) -> dict:
 
 
 def assemble_plan(
-    *, mode, seeds, binding, approval, arena_revision, environment, wheel, output
+    *,
+    mode,
+    seeds,
+    binding,
+    approval,
+    arena_revision,
+    environment,
+    wheel,
+    output,
+    authority_commit=None,
 ):
     payload = {
         **PLAN_FIXED,
@@ -158,6 +192,7 @@ def assemble_plan(
         "mode": mode,
         "seeds": list(seeds),
         "allocation": binding,
+        "authority_commit": authority_commit,
         "approval": approval,
         "arena_revision": arena_revision,
         "environment": environment,
@@ -179,14 +214,43 @@ def _check_allocation(plan: dict, ledger_path: Path | None) -> None:
     if plan["mode"] == "measurement":
         if ledger_path is None:
             raise ValueError("#645 requires the approved registry authority snapshot")
+        binding = plan["allocation"]
+        ledger = seed_registry.load_ledger(ledger_path)
         require_allocated_seeds(
-            seed_registry.load_ledger(ledger_path),
-            plan["allocation"],
+            ledger,
+            binding,
             tuple(plan["seeds"]),
             owner_issue=OWNER,
             population=POPULATION,
             split=SPLIT,
         )
+        record = seed_registry.find_allocation(ledger, binding["allocation_identity"])
+        if record["state"] != "RESERVED":
+            raise ValueError("#645 measurement requires a RESERVED allocation")
+        if record["arena_revision"] != plan["arena_revision"]:
+            raise ValueError("#645 allocation Arena revision differs from the plan")
+        if seed_registry.ledger_revision(ledger) != binding["ledger_revision"]:
+            raise ValueError("#645 ledger differs from the plan's authority snapshot")
+        refs = {
+            name: revision
+            for revision, name in (
+                line.split()
+                for line in _git_output(
+                    "ls-remote", "--exit-code", ARENA_REMOTE, MAIN_REF, AUTHORITY_REF
+                ).splitlines()
+            )
+        }
+        if refs.get(AUTHORITY_REF) != plan["authority_commit"]:
+            raise ValueError("#645 authority snapshot is no longer the live tip")
+        main = require_hex(refs.get(MAIN_REF), 40, "live main revision")
+        require_merged_arena_revision(plan["arena_revision"], branch=main)
+        canonical = parse_json_text(
+            _git_output(
+                "show", f"{plan['authority_commit']}:src/lisjong_arena/seed-ledger.json"
+            )
+        )
+        if seed_registry.ledger_revision(canonical) != binding["ledger_revision"]:
+            raise ValueError("#645 local snapshot differs from the authority commit")
     elif ledger_path is not None:
         raise ValueError("#645 rehearsal does not use a seed ledger")
 
@@ -410,7 +474,7 @@ def _mechanism(observations, records):
     return {
         **{key: totals[key] for key in (*CANCELLATIONS, ESTABLISHED, "chi", "pon")},
         **totals,
-        "verified_yaku_tenpai_after_applied_discard": totals[ESTABLISHED],
+        "worker_confirmed_yaku_tenpai_after_applied_discard": totals[ESTABLISHED],
         "applied_blocks": sorted(blocks),
     }
 
@@ -441,7 +505,7 @@ def _summary(plan, records, observations):
     mechanism = _mechanism(observations, records)
     measurement = plan["mode"] == "measurement"
     result = {
-        "schema": "arena-rr-402-hanchan-development-summary-v1",
+        "schema": "arena-rr-402-hanchan-development-summary-v2",
         "plan_digest": plan["digest"],
         "observations_digest": document_identity(observations),
         "hanchans": len(records.hanchans),
@@ -461,21 +525,36 @@ def _summary(plan, records, observations):
                 else "HOLD-STANDALONE"
             ),
         )
+    else:
+        task_wall = Counter()
+        for row in observations["hanchans"]:
+            task_wall[row["seed"]] += row["wall_seconds"]
+        result["block_task_wall_seconds"] = [task_wall[seed] for seed in plan["seeds"]]
     return result
 
 
 def run(
-    plan: dict, output: Path, ledger_path: Path | None, *, execute=run_tasks
+    plan: dict,
+    output: Path,
+    ledger_path: Path | None,
+    *,
+    verify_stage,
+    execute=run_tasks,
 ) -> str:
     plan = parse_plan(plan)
     if output.resolve() != Path(plan["output"]):
         raise ValueError("#645 run output path differs from the plan")
     require_new_artifact_destinations({"output": output}, required_names=("output",))
-    _check_allocation(plan, ledger_path)
     if require_clean_arena_head() != plan["arena_revision"]:
         raise ValueError("#645 requires the approved clean Arena checkout")
     if environment_document(Path(plan["wheel"])) != plan["environment"]:
         raise ValueError("#645 live environment differs from the plan")
+    _check_allocation(plan, ledger_path)
+    # A failed attempt stays closed, even if the worker or verifier was killed.
+    write_new_artifact_file(
+        output.with_name(f".{output.name}.attempt.json"),
+        canonical_json_text({"plan_digest": plan["digest"]}),
+    )
     # Read only. An authority mismatch while starting the run stops the run.
     tasks = [
         HanchanTask(
@@ -534,7 +613,10 @@ def run(
         readback = _read_observations(plan, records, staging)
         summary = _summary(plan, records, readback)
         write_new_artifact_file(staging / "summary.json", canonical_json_text(summary))
-    return document_identity(summary)
+        receipt = document_identity(summary)
+        if verify_stage(staging, receipt) != receipt:
+            raise ValueError("#645 independent verifier did not return the run receipt")
+    return receipt
 
 
 def verify(plan: dict, output: Path, expected_summary_digest: str) -> str:
@@ -553,6 +635,64 @@ def verify(plan: dict, output: Path, expected_summary_digest: str) -> str:
     return actual_digest
 
 
+def _verify_separately(
+    plan_path: Path, digest: str, staging: Path, receipt: str
+) -> str:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            _MODULE,
+            "verify",
+            "--plan",
+            str(plan_path),
+            "--digest",
+            digest,
+            "--output",
+            str(staging),
+            "--summary-digest",
+            receipt,
+        ],
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE,
+    ).stdout.strip()
+
+
+def measurement_budget(
+    block_wall, *, rehearsal_wall, rehearsal_cpu, spent_wall, spent_cpu
+):
+    """Check total remaining time using the verified rehearsal and metered overhead."""
+    if (
+        len(block_wall) != len(REHEARSAL)
+        or any(
+            not isfinite(s) or s < 0
+            for s in (*block_wall, rehearsal_wall, rehearsal_cpu, spent_wall, spent_cpu)
+        )
+        or rehearsal_wall < sum(block_wall)
+        or not 0 < rehearsal_cpu <= spent_cpu
+        or not 0 < rehearsal_wall <= spent_wall
+        or not all(block_wall)
+    ):
+        raise ValueError("#645 missing or inconsistent timing and accounting evidence")
+    overhead = rehearsal_wall - sum(block_wall)
+    overhead_allowance = max(
+        120, ceil(1.25 * MEASUREMENT_K / len(REHEARSAL) * overhead)
+    )
+    forecast = ceil(1.25 * MEASUREMENT_K * max(block_wall)) + overhead_allowance
+    available = min(
+        MEASUREMENT_SECONDS,
+        TOTAL_SECONDS - RECOVERY_SECONDS - spent_wall,
+        TOTAL_SECONDS - RECOVERY_SECONDS - spent_cpu,
+    )
+    return {
+        "status": "WITHIN-BUDGET" if forecast <= available else "NOT-STARTED-BUDGET",
+        "forecast_seconds": forecast,
+        "available_seconds": available,
+        "overhead_allowance_seconds": overhead_allowance,
+    }
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -564,7 +704,8 @@ def main(argv=None) -> None:
     build.add_argument("--run-output", type=Path, required=True)
     build.add_argument("--ledger", type=Path)
     build.add_argument("--allocation")
-    for name in ("run", "verify"):
+    build.add_argument("--authority-commit")
+    for name in ("run", "verify", "budget"):
         action = commands.add_parser(name)
         action.add_argument("--plan", type=Path, required=True)
         action.add_argument("--digest", required=True)
@@ -573,18 +714,33 @@ def main(argv=None) -> None:
             action.add_argument("--ledger", type=Path)
         else:
             action.add_argument("--summary-digest", required=True)
+        if name == "budget":
+            for source in ("rehearsal", "spent"):
+                for resource in ("wall", "cpu"):
+                    action.add_argument(
+                        f"--{source}-{resource}", type=float, required=True
+                    )
     args = parser.parse_args(argv)
     if args.command == "plan":
         binding = None
         seeds = REHEARSAL
         if args.mode == "measurement":
-            if args.ledger is None or args.allocation is None:
-                parser.error("measurement requires --ledger and --allocation")
+            if (
+                args.ledger is None
+                or args.allocation is None
+                or args.authority_commit is None
+            ):
+                parser.error(
+                    "measurement requires --ledger, --allocation and --authority-commit"
+                )
             ledger = seed_registry.load_ledger(args.ledger)
             binding = seed_registry.allocation_binding(ledger, args.allocation)
             record = seed_registry.find_allocation(ledger, args.allocation)
             seeds = seed_registry.seeds_from_membership(record["seed_membership"])
-        elif args.ledger is not None or args.allocation is not None:
+        elif any(
+            value is not None
+            for value in (args.ledger, args.allocation, args.authority_commit)
+        ):
             parser.error("rehearsal has no allocation")
         wheel = args.wheel.resolve(strict=True)
         plan = assemble_plan(
@@ -596,6 +752,7 @@ def main(argv=None) -> None:
             environment=environment_document(wheel),
             wheel=wheel,
             output=args.run_output.resolve(),
+            authority_commit=args.authority_commit,
         )
         _check_allocation(plan, args.ledger)
         write_new_artifact_file(args.output, canonical_json_text(plan))
@@ -603,9 +760,34 @@ def main(argv=None) -> None:
     else:
         plan = _load_plan(args.plan, args.digest)
         if args.command == "run":
-            print(run(plan, args.output, args.ledger))
-        else:
+
+            def check_stage(staging, receipt):
+                return _verify_separately(args.plan, args.digest, staging, receipt)
+
+            print(run(plan, args.output, args.ledger, verify_stage=check_stage))
+        elif args.command == "verify":
             print(verify(plan, args.output, args.summary_digest))
+        else:
+            if plan["mode"] != "rehearsal":
+                parser.error("budget requires the accepted rehearsal")
+            if args.output.resolve() != Path(plan["output"]).with_suffix(""):
+                parser.error(
+                    "budget requires the accepted directory beside the pending run"
+                )
+            verify(plan, args.output, args.summary_digest)
+            summary = read_json_document(args.output / "summary.json")
+            if document_identity(summary) != args.summary_digest:
+                raise ValueError("#645 rehearsal summary changed after verification")
+            report = measurement_budget(
+                summary["block_task_wall_seconds"],
+                rehearsal_wall=args.rehearsal_wall,
+                rehearsal_cpu=args.rehearsal_cpu,
+                spent_wall=args.spent_wall,
+                spent_cpu=args.spent_cpu,
+            )
+            print(canonical_json_text(report), end="")
+            if report["status"] == "NOT-STARTED-BUDGET":
+                raise SystemExit(1)
 
 
 if __name__ == "__main__":
