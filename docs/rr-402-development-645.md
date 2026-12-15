@@ -34,7 +34,7 @@
 ## 予約と開始条件
 
 - seed domain は `lisjong-engine-project-standard-v1-hanchan-v1`、populationは `heuristic-candidate-engine-aabb-rr-402-645`、ownerは `lisbun/lisjong-arena#645`。予約案は所定のauthorityから未使用24 seedを選び昇順に固定する。事前レビューとユーザー承認後に [seed契約](seed-registry.md) に従って予約・readback・重複照合を行い、allocation IDと権威側ledger snapshotを固定する。対象は既使用の確認seed、独立評価seed、他allocationと分離する。現時点で具体seedを割り当てていない。
-- 新規venvを使い、固定lisjong/engine/RiichiEnvとwheelを導入して `pip check`、`SHA256SUMS`、BUILD-INFO、native/API、installed wheel bytes、Rust向聴・R5 probe、候補の合成試験を確認する。Arenaは `pip install --no-deps -e .` で専用checkoutから導入し、既存評価の依存pinは維持する。運用環境の依存照合は本runnerのplan/worker検査を使う。`pip check` はArenaの公開パッケージpin表示を含まないようArena登録の前に行う。
+- WSL側のext4に専用Git checkoutを作る。Windows checkoutを `/mnt/c` から見ると改行差でclean HEAD検査に失敗することを確認済み。新規venvに固定lisjong/engine/RiichiEnvとwheelを導入し、`pip check`、`SHA256SUMS`、BUILD-INFO、native/API、installed wheel bytes、Rust向聴・R5 probe、候補の合成試験を確認する。Arenaは `pip install --no-deps -e .` で専用checkoutから導入する。既存評価の依存pinは維持するため、`pip check` はArena登録の前に、実行中の依存照合は本runnerのplan/workerで行う。
 - 承認は同じArena head、ホスト、依存・wheel、実行順、上限、時間帯、保存先、承認URLに対して行う。本計測の開始にはrehearsalの独立process readback成功と次節の予算内判定が必要。STOP・不一致・予算不足はそのまま報告し、承認を移用しない。
 
 ## 資源、停止規則、費用

@@ -79,6 +79,7 @@ def environment_document(wheel: Path) -> dict:
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         raise ValueError("#645 requires local Linux x86_64")
     provenance = execution_provenance_to_dict(collect_execution_provenance())
+    provenance["execution_environment"] = "lisjong-engine"
     if (
         provenance["lisjong_revision"] != LISJONG_REVISION
         or provenance["lisjong_engine_revision"] != ENGINE_REVISION

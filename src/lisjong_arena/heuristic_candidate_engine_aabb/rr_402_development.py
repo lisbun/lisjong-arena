@@ -124,7 +124,8 @@ def parse_plan(document: object) -> dict:
     environment = plan["environment"]
     provenance = environment["provenance"]
     if (
-        provenance["lisjong_arena_revision"] != plan["arena_revision"]
+        provenance["execution_environment"] != "lisjong-engine"
+        or provenance["lisjong_arena_revision"] != plan["arena_revision"]
         or provenance["lisjong_revision"] != LISJONG_REVISION
         or provenance["lisjong_engine_revision"] != ENGINE_REVISION
         or environment["wheel"]["sha256"] != WHEEL_SHA256

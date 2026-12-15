@@ -152,6 +152,7 @@ jobs:
 
       - name: Install isolated development dependencies and native wheel
         run: |
+          export LISJONG_NATIVE_SOURCE_REVISION="$RR645_LISJONG_REVISION"
           python -m pip install --disable-pip-version-check \
             "lisjong @ git+https://github.com/lisbun/lisjong.git@${RR645_LISJONG_REVISION}" \
             "lisjong-engine @ git+https://github.com/lisbun/lisjong-engine.git@${RR645_ENGINE_REVISION}" \

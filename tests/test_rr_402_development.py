@@ -49,6 +49,7 @@ REVISION = "a" * 40
 APPROVAL = "https://github.com/lisbun/lisjong-arena/issues/645#issuecomment-1"
 ENVIRONMENT = {
     "provenance": {
+        "execution_environment": "lisjong-engine",
         "lisjong_arena_revision": REVISION,
         "lisjong_revision": worker.LISJONG_REVISION,
         "lisjong_engine_revision": worker.ENGINE_REVISION,
