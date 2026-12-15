@@ -38,7 +38,12 @@ from lisjong_arena.single_round_artifact import (
 )
 
 from .errors import EngineAabbRecordError
-from .kyoku_record import ROLE_CANDIDATE, SeatAssignment, placement_roles
+from .kyoku_record import (
+    ROLE_CANDIDATE,
+    ROLE_INCUMBENT,
+    SeatAssignment,
+    placement_roles,
+)
 from .protocol import (
     Participant,
     locked_rules,
@@ -168,16 +173,40 @@ def play_task(task: HanchanTask, *, on_action=None, wrap_policy=None) -> Hanchan
     """
     candidate = parse_participant(task.candidate, "candidate")
     incumbent = parse_participant(task.incumbent, "incumbent")
-    rules = locked_rules()
+    return _capture_task(
+        task,
+        (
+            (candidate.policy_identity, _bound_factory(candidate)),
+            (incumbent.policy_identity, _bound_factory(incumbent)),
+        ),
+        on_action=on_action,
+        wrap_policy=wrap_policy,
+    )
+
+
+def _bound_factory(participant: Participant):
+    factory = resolve_factory(participant)
+    return lambda: factory(**participant.behavior_configuration)
+
+
+def _capture_task(
+    task: HanchanTask,
+    pair: tuple,
+    *,
+    on_action=None,
+    wrap_policy=None,
+    on_round_complete=None,
+) -> HanchanCapture:
+    """Run the common six-placement capture path with an already bound pair."""
     roles = placement_roles(task.placement)
+    by_role = dict(zip((ROLE_CANDIDATE, ROLE_INCUMBENT), pair, strict=True))
     policy_calls: Counter = Counter()
     selector_calls: Counter = Counter()
     policies = {}
     for index, seat in enumerate(EngineSeat):
-        participant = candidate if roles[index] == ROLE_CANDIDATE else incumbent
-        factory = resolve_factory(participant)
+        _, factory = by_role[roles[index]]
         # 半荘ごと・seatごとに新しいPolicy（seat間・半荘間で共有しない）
-        policy = factory(**participant.behavior_configuration)
+        policy = factory()
         if wrap_policy is not None:
             policy = wrap_policy(seat, roles[index], policy)
         policies[seat] = _CountingPolicy(policy, policy_calls, seat, on_action)
@@ -186,20 +215,19 @@ def play_task(task: HanchanTask, *, on_action=None, wrap_policy=None) -> Hanchan
     def count_selector(seat: EngineSeat) -> None:
         selector_calls[seat] += 1
 
+    def record_completion(completion) -> None:
+        if on_round_complete is not None:
+            on_round_complete(completion)
+        completions.append(completion)
+
     match = run_policy_hanchan(
         policies,
         seed=task.seed,
-        rules=rules,
-        on_round_evidence_complete=completions.append,
+        rules=locked_rules(),
+        on_round_evidence_complete=record_completion,
         on_selector_call=count_selector,
     )
-    seats = tuple(
-        SeatAssignment(
-            role,
-            (candidate if role == ROLE_CANDIDATE else incumbent).policy_identity,
-        )
-        for role in roles
-    )
+    seats = tuple(SeatAssignment(role, by_role[role][0]) for role in roles)
     return HanchanCapture(
         match=match,
         seed=task.seed,
