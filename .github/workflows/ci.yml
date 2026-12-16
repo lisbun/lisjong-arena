@@ -135,6 +135,36 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  rr-402-development:
+    name: rr-402-development synthetic fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RR645_LISJONG_REVISION: "3c1acf9b3c41cd26028af59ea0d4fa3ff2f92067"
+      RR645_ENGINE_REVISION: "91af75e3aa11520c3b0543719dc74bb4c517ee06"
+      ARENA645_REQUIRE_CANDIDATES: "1"
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install isolated development dependencies and native wheel
+        run: |
+          export LISJONG_NATIVE_SOURCE_REVISION="$RR645_LISJONG_REVISION"
+          python -m pip install --disable-pip-version-check \
+            "lisjong @ git+https://github.com/lisbun/lisjong.git@${RR645_LISJONG_REVISION}" \
+            "lisjong-engine @ git+https://github.com/lisbun/lisjong-engine.git@${RR645_ENGINE_REVISION}" \
+            "riichienv==0.4.12"
+          python -m pip wheel --disable-pip-version-check --no-deps --wheel-dir wheelhouse \
+            "git+https://github.com/lisbun/lisjong.git@${RR645_LISJONG_REVISION}#subdirectory=native"
+          python -m pip install --only-binary=:all: --no-index --no-deps wheelhouse/*.whl
+          python -c 'import _lisjong_native as n, os; assert n.SOURCE_REVISION == os.environ["RR645_LISJONG_REVISION"]; assert (n.API_VERSION, n.SCORING_API_VERSION) == (3, 1)'
+
+      - name: Test the evaluation bridge without starting games
+        run: python -m unittest discover -s tests -p test_rr_402_development.py -v
+
   # The full suite without the ML dependency, split so that a slow runner stays
   # inside the job limit (#467, #602). Every test module is in exactly one shard.
   test-shards:

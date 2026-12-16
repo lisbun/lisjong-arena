@@ -4,6 +4,7 @@ Issue: [lisbun/lisjong-arena#514](https://github.com/lisbun/lisjong-arena/issues
 （parent [lisbun/lisjong-project#83](https://github.com/lisbun/lisjong-project/issues/83)）
 仕様: [`heuristic-candidate-engine-aabb-half.md`](heuristic-candidate-engine-aabb-half.md) §2〜§5、§7、§9〜§12
 局単位record（#513）: [`engine-aabb-kyoku-record.md`](engine-aabb-kyoku-record.md)
+固定RR＋有役即聴牌副露のローカル開発評価（#645）: [実行票](rr-402-development-645.md)
 通常ツモのopt-in capture（#596、privileged・評価経路の外）: [`engine-live-draw-capture.md`](engine-live-draw-capture.md)
 通常ツモ補正の射影・join・κ・置換不変性fixture（#598、診断用・評価経路の外）: [`draw-correction.md`](draw-correction.md)
 
