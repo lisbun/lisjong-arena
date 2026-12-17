@@ -595,6 +595,28 @@
       "state": "RESERVED"
     },
     {
+      "allocation_identity": "06272683c59d34fbf241bc8d4d5ff737ef836411906fc18f1283bbe827e1546a",
+      "allocation_timestamp": "2026-12-17T23:00:46.291472Z",
+      "arena_revision": "5fac89d80ec526444b2db27f301d6c3ab0f027e1",
+      "owner_issue": "lisbun/lisjong-arena#645",
+      "owner_repository": "lisbun/lisjong-arena",
+      "population": "heuristic-candidate-engine-aabb-rr-402-645",
+      "protocol": "arena-heuristic-candidate-engine-aabb-half-v1",
+      "protocol_revision": "arena-rr-402-hanchan-development-plan-v2",
+      "provenance_reference": "https://github.com/lisbun/lisjong-arena/issues/645#issuecomment-7823904573",
+      "purpose": "RR plus 402 K24 development mechanism cost and dispersion calibration",
+      "schema_version": "arena-seed-allocation-v1",
+      "seed_domain": "lisjong-engine-project-standard-v1-hanchan-v1",
+      "seed_membership": {
+        "first": 652000,
+        "kind": "range",
+        "last": 652023
+      },
+      "seed_membership_identity": "861b78170ef78a189edb64db9da8859934982c9c27e26850156b8e4ec6b01b96",
+      "split": "DEVELOPMENT-CONFIRM",
+      "state": "RESERVED"
+    },
+    {
       "allocation_identity": "196ab0bd5969ed851ff713765c6a8321c3ff5f8ac5770e5301419d1924c7c81d",
       "allocation_timestamp": "2026-09-24T22:50:21.494309Z",
       "arena_revision": "bfa578d276555852fd5fac273d5d3f29b7ee9d09",
