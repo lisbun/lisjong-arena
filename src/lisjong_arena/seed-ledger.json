@@ -614,7 +614,7 @@
       },
       "seed_membership_identity": "861b78170ef78a189edb64db9da8859934982c9c27e26850156b8e4ec6b01b96",
       "split": "DEVELOPMENT-CONFIRM",
-      "state": "RESERVED"
+      "state": "COMMITTED"
     },
     {
       "allocation_identity": "196ab0bd5969ed851ff713765c6a8321c3ff5f8ac5770e5301419d1924c7c81d",
