@@ -44,6 +44,7 @@ repository READMEは入口に留め、本ページで「いま正本として読
 - [RiichiLab longitudinal diagnostic](riichilab-longitudinal.md)
 - [RiichiLab bounded server-log corpus](riichilab-corpus.md)
 - [RiichiLab downstream reconstruction qualification](riichilab-downstream-qualification.md)
+- [RiichiLab HB0 adapter（#647、Pilot176の手牌fact・構造待ちcoverage）](riichilab-hb0-feasibility.md)
 - [RiichiLab source pilot](riichilab-source-pilot.md)
 ### 評価契約と実施記録
 
