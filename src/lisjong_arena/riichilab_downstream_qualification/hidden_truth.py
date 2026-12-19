@@ -33,7 +33,12 @@ label化しない。
 
 from dataclasses import dataclass
 
-from lisjong.belief import TILE_TYPE_COUNT, tile_type_index, wind_for_seat
+from lisjong.belief import (
+    TILE_TYPE_COUNT,
+    red_five_index,
+    tile_type_index,
+    wind_for_seat,
+)
 from lisjong.policy_contract.meld import MeldKind, PublicMeld
 from lisjong.policy_contract.seat import Seat
 
@@ -71,6 +76,11 @@ class HiddenOpponentRow:
     `wait_mechanisms`はlisjong-arena#647 HB0のopt-in診断だけが設定する
     （`join_hidden_state_truth(..., include_wait_mechanisms=True)`）。既定は
     `None`で、#203の集計・reportには使わない。
+
+    `concealed_red_five_counts`も#647 HB0のopt-in
+    （`include_red_five_counts=True`）だけが設定する。手牌に実際にある赤5の
+    枚数（5m・5p・5sの順）で、`red_five_present`へ縮約する前の値である。
+    HB0の物理inventory検査（同じ他家の赤5重複の検出）に使う。既定は`None`。
     """
 
     expected_counts: OpponentExpectedCounts
@@ -79,6 +89,7 @@ class HiddenOpponentRow:
     meld_count: int
     open_meld_count: int
     wait_mechanisms: OpponentWaitMechanisms | None = None
+    concealed_red_five_counts: tuple[int, int, int] | None = None
 
     @property
     def identity(self) -> OpponentIdentity:
@@ -127,6 +138,14 @@ class HiddenStateTruth:
     @property
     def structural_tenpai_count(self) -> int:
         return sum(row.structural_tenpai is True for row in self.rows)
+
+
+def _red_five_counts(tiles) -> tuple[int, int, int]:
+    counts = [0, 0, 0]
+    for tile in tiles:
+        if tile.is_red:
+            counts[red_five_index(tile.tile_type.category)] += 1
+    return (counts[0], counts[1], counts[2])
 
 
 def _tile_kind_counts(
@@ -186,6 +205,7 @@ def join_hidden_state_truth(
     snapshot: PlayerSafeDecisionSnapshot,
     *,
     include_wait_mechanisms: bool = False,
+    include_red_five_counts: bool = False,
 ) -> HiddenStateTruth:
     """完成済みplayer-safe snapshotへ、同じdecision時点のhidden truthをjoinする。
 
@@ -196,9 +216,14 @@ def join_hidden_state_truth(
     各rowのstructural waitを、同じbuilder呼び出しから7 mechanism tableと一緒に
     作る（maskとunavailable reasonは既定と同じ値になる）。既定では従来どおり
     `structural_wait_for_hand()`だけを使い、`wait_mechanisms`は`None`のままにする。
+
+    `include_red_five_counts=True`も#647 HB0のopt-inで、各rowの
+    `concealed_red_five_counts`を設定する。既定では`None`のままにする。
     """
     if type(include_wait_mechanisms) is not bool:
         raise TypeError("include_wait_mechanisms must be a bool")
+    if type(include_red_five_counts) is not bool:
+        raise TypeError("include_red_five_counts must be a bool")
     if not isinstance(snapshot, PlayerSafeDecisionSnapshot):
         raise TypeError("snapshot must be a PlayerSafeDecisionSnapshot")
     if len(seat_states) != _SEAT_COUNT:
@@ -237,6 +262,9 @@ def join_hidden_state_truth(
                 meld_count=len(melds),
                 open_meld_count=_open_meld_count(melds),
                 wait_mechanisms=wait_mechanisms,
+                concealed_red_five_counts=(
+                    _red_five_counts(concealed) if include_red_five_counts else None
+                ),
             )
         )
     rows.sort(key=lambda row: row.identity.viewer_relative_offset)

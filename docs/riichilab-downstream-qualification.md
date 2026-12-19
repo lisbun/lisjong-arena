@@ -247,10 +247,11 @@ QUALIFIEDへ寄せる経路はありません。
 
 ## #647 HB0専用のopt-in
 
-`replay_game(..., record_anchors=..., include_wait_mechanisms=...)`と
-`join_hidden_state_truth(..., include_wait_mechanisms=...)`は、
-[HB0 adapter](riichilab-hb0-feasibility.md)だけが使うopt-inです。どちらも既定はFalseです。
-既定のままなら、`ObservedDecision.anchor`と`HiddenOpponentRow.wait_mechanisms`は`None`になり、
+`replay_game(..., record_anchors=..., include_wait_mechanisms=..., include_red_five_counts=...)`と
+`join_hidden_state_truth(..., include_wait_mechanisms=..., include_red_five_counts=...)`は、
+[HB0 adapter](riichilab-hb0-feasibility.md)だけが使うopt-inです。いずれも既定はFalseです。
+既定のままなら、`ObservedDecision.anchor`、`HiddenOpponentRow.wait_mechanisms`、
+`HiddenOpponentRow.concealed_red_five_counts`は`None`になり、
 本qualificationの挙動・出力・reportは変わりません。
 
 - 回帰testの固定対象：既存fixtureのreplay結果と#203 reportのdigest

@@ -11,6 +11,12 @@
 - producerの`DecisionAnchor`と独立列挙のkey集合・decision種別・適用済みprefix・
   response batch・観測者の打牌数・立直成立が一致する。
 - 行動mappingの非対応は許容しない（F2により暗槓への国士ロンも含めて既定STOP）。
+- hidden行は、viewerから見た3他家（相対offset 1・2・3）の実際の席・自風に
+  一致し、各channel（期待枚数・構造待ち・待ち形）のidentityがその行と同じ。
+  構造待ちの有無は手牌サイズ（stable 13-equivalentか）と一致し、構造聴牌は
+  maskから導出した値、副露数は公開snapshotの副露と一致する（R2）。
+- 赤5は縮約前の実枚数（`concealed_red_five_counts`）を使い、同じ他家の中の
+  重複も数える。構造待ちがunavailableの行も同じ検査を受ける（R2）。
 - hidden行の手牌サイズ・既知位置の牌数が整合し、全席の物理inventory（4家の
   手牌・副露・鳴かれていない河・ドラ表示牌）が牌種ごとに4枚以下、赤5が色ごとに
   1枚以下である。これはproducerが作ったstateに対する独立な計算で、独立な二重
@@ -18,6 +24,14 @@
 
 出力は集計値だけで、UUID・行・手牌を含めない。supportの目安は経験的なもので、
 精度・区間・検出力を保証しない（B3）。
+
+層別（B3・C-3、R4）は、各区分値・状態（正例・負例・unavailable）ごとに行数・
+episode数・UUID数を出す。episode＝(UUID, 局instance, target席)で、区分内に1行でも
+あればその区分のepisodeとする（集合で数え、区分間で足さない）。区分は、
+category×巡目、category、判断slice、観測席、target席（絶対・相対offset）、親子、
+採用席とその他、target bot（採用botのidか`non_teacher`）、自分の立直、成立済みの
+他家立直数、待ち牌区分（正例行のmulti-label）である。赤5は色ごとに保有・非保有の
+行・episode・UUIDを数える。
 """
 
 from collections import Counter
@@ -28,6 +42,7 @@ from lisjong.policy_contract.meld import MeldKind
 from lisjong.policy_contract.riichi import RiichiState
 from lisjong.policy_contract.seat import Seat
 from lisjong.policy_contract.tile import TileCategory, TileType
+from lisjong.policy_contract.wind import Wind
 
 from lisjong_arena.phase2_training_anchor.structural_wait import WAIT_MECHANISM_NAMES
 from lisjong_arena.riichilab_downstream_qualification.behavior import ActionFamily
@@ -55,6 +70,9 @@ SEAT_COUNT = 4
 OPPONENTS_PER_DECISION = 3
 _MAX_COPIES = 4
 _MAX_RED_PER_SUIT = 1
+_STABLE_STRUCTURAL_SIZE = 13
+_MELD_EQUIVALENT = 3
+_WINDS_FROM_DEALER = (Wind.EAST, Wind.SOUTH, Wind.WEST, Wind.NORTH)
 _SUITS = (
     (TileCategory.MANZU, "m"),
     (TileCategory.PINZU, "p"),
@@ -136,11 +154,90 @@ def physical_inventory_is_consistent(
     for row in hidden.rows:
         for index, count in enumerate(row.expected_counts.counts):
             counts[index] += count
-        for suit, present in enumerate(row.expected_counts.red_five_present):
-            reds[suit] += 1 if present else 0
+        red_counts = row.concealed_red_five_counts
+        require(red_counts is not None, "red_five_counts_missing")
+        assert red_counts is not None
+        for suit, red in enumerate(red_counts):
+            reds[suit] += red
     return all(count <= _MAX_COPIES for count in counts) and all(
         red <= _MAX_RED_PER_SUIT for red in reds
     )
+
+
+def _five_index(category: TileCategory) -> int:
+    return tile_type_index(TileType(category, 5))
+
+
+def check_hidden_rows(
+    snapshot: PlayerSafeDecisionSnapshot, hidden: HiddenStateTruth
+) -> None:
+    """hidden行のidentity・channel・値の整合を、公開snapshotから独立に照合する（R2）。
+
+    producerの`HiddenStateTruth`契約（offsetの順序とviewer除外）より強く、
+    実際の3他家の席・自風、channelごとのidentity、手牌サイズと構造待ちの有無、
+    構造聴牌、副露数、赤5の実枚数と保有flagの対応を値として確かめる。
+    """
+    viewer = int(snapshot.viewer_seat)
+    dealer = int(snapshot.dealer_seat)
+    require(hidden.viewer_seat == snapshot.viewer_seat, "hidden_viewer_mismatch")
+    require(len(hidden.rows) == OPPONENTS_PER_DECISION, "hidden_row_count_mismatch")
+    seen = set()
+    for offset, row in enumerate(hidden.rows, start=1):
+        seat = (viewer + offset) % SEAT_COUNT
+        identity = row.identity
+        require(
+            int(identity.seat) == seat
+            and identity.viewer_relative_offset == offset
+            and identity.wind is _WINDS_FROM_DEALER[(seat - dealer) % SEAT_COUNT],
+            "hidden_row_identity_mismatch",
+        )
+        seen.add(seat)
+        mechanisms = row.wait_mechanisms
+        require(
+            row.expected_counts.identity == identity
+            and row.structural_wait.identity == identity
+            and (mechanisms is None or mechanisms.identity == identity),
+            "hidden_row_channel_identity_mismatch",
+        )
+        counts = row.expected_counts
+        stable = (
+            counts.concealed_size + _MELD_EQUIVALENT * row.meld_count
+            == _STABLE_STRUCTURAL_SIZE
+        )
+        mask = row.structural_wait.mask
+        require((mask is not None) == stable, "hidden_row_wait_availability_mismatch")
+        require(
+            (mask is None) == (mechanisms is None), "wait_mechanisms_presence_mismatch"
+        )
+        require(
+            row.structural_tenpai == (None if mask is None else any(mask)),
+            "hidden_row_tenpai_mismatch",
+        )
+        melds = snapshot.public.melds[seat]
+        require(
+            row.meld_count == len(melds)
+            and row.open_meld_count
+            == sum(meld.kind is not MeldKind.ANKAN for meld in melds),
+            "hidden_row_meld_mismatch",
+        )
+        red_counts = row.concealed_red_five_counts
+        require(
+            red_counts is not None and len(red_counts) == len(_SUITS),
+            "red_five_counts_missing",
+        )
+        assert red_counts is not None
+        for suit, (category, _) in enumerate(_SUITS):
+            red = red_counts[suit]
+            require(type(red) is int and red >= 0, "red_five_counts_invalid")
+            require(
+                counts.red_five_present[suit] == (red > 0),
+                "red_five_channel_mismatch",
+            )
+            require(
+                red <= counts.counts[_five_index(category)],
+                "red_five_count_exceeds_fives",
+            )
+    require(seen == set(range(SEAT_COUNT)) - {viewer}, "hidden_row_identity_mismatch")
 
 
 def check_game(
@@ -238,10 +335,7 @@ def check_game(
         )
         for row in hidden.rows:
             require(row.concealed_size_is_consistent, "hidden_row_size_inconsistent")
-            require(
-                (row.structural_wait.mask is None) == (row.wait_mechanisms is None),
-                "wait_mechanisms_presence_mismatch",
-            )
+        check_hidden_rows(snapshot, hidden)
         require(
             physical_inventory_is_consistent(snapshot, hidden),
             "physical_inventory_exceeded",
@@ -281,6 +375,9 @@ def _episode_counts(episodes: set[tuple[str, int, int]]) -> dict[str, int]:
     }
 
 
+_STATUSES = ("positive", "negative", "unavailable")
+
+
 class Hb0Aggregate:
     """照合済みの卓だけを集計する。部分的な列挙を全体の分母にしない。"""
 
@@ -295,14 +392,15 @@ class Hb0Aggregate:
         self._wait_status_by_observer: Counter[str] = Counter()
         self._mechanism_rows = 0
         self._mechanism_positive_rows: Counter[str] = Counter()
-        self._dimension_rows: Counter[str] = Counter()
+        self._dimension_rows: Counter[tuple[str, str, str]] = Counter()
+        self._dimension_episodes: dict[
+            tuple[str, str, str], set[tuple[str, int, int]]
+        ] = {}
         self._category_episodes: dict[str, set[tuple[str, int, int]]] = {}
         self._riichi_zero_rows = 0
         self._riichi_groups: dict[str, set[tuple[str, int, int]]] = {}
-        self._red_rows: Counter[str] = Counter()
-        self._red_episodes: dict[str, set[tuple[str, int, int]]] = {
-            suffix: set() for _, suffix in _SUITS
-        }
+        self._red_rows: Counter[tuple[str, str]] = Counter()
+        self._red_episodes: dict[tuple[str, str], set[tuple[str, int, int]]] = {}
 
     def add_game(
         self,
@@ -353,32 +451,45 @@ class Hb0Aggregate:
                 status = "negative"
             self._wait_status[status] += 1
             self._wait_status_by_observer[f"{observer}|{status}"] += 1
-            dimensions = {
-                "category_turn": f"{category}/{bucket}",
-                "decision_slice": wanted.slice_name,
-                "observer_seat": observer,
-                "target_offset": str(row.identity.viewer_relative_offset),
-                "target_dealer": (
-                    "dealer" if target == snapshot.dealer_seat else "non_dealer"
+            teacher = int(target) in game.teacher_seats
+            dimensions = [
+                ("category_turn", f"{category}/{bucket}"),
+                ("target_category", category),
+                ("decision_slice", wanted.slice_name),
+                ("observer_seat", observer),
+                ("target_seat", str(int(target))),
+                ("target_offset", str(row.identity.viewer_relative_offset)),
+                (
+                    "target_dealer",
+                    "dealer" if target == snapshot.dealer_seat else "non_dealer",
                 ),
-                "target_selected": (
-                    "teacher_seat"
-                    if int(target) in game.teacher_seats
-                    else "other_seat"
+                ("target_selected", "teacher_seat" if teacher else "other_seat"),
+                (
+                    "target_bot",
+                    str(game.seat_bots[int(target)]) if teacher else "non_teacher",
                 ),
-                "observer_riichi": snapshot.public.riichi_states[int(viewer)].value,
-                "accepted_riichi_opponents": str(accepted_opponents),
-            }
-            for dimension, value in dimensions.items():
-                self._dimension_rows[f"{dimension}|{value}|{status}"] += 1
+                ("observer_riichi", snapshot.public.riichi_states[int(viewer)].value),
+                ("accepted_riichi_opponents", str(accepted_opponents)),
+            ]
+            if mask is not None:
+                classes = {
+                    TILE_WAIT_CLASSES[i] for i, value in enumerate(mask) if value
+                }
+                dimensions.extend(("wait_class", name) for name in sorted(classes))
+            for dimension, value in dimensions:
+                key = (dimension, value, status)
+                self._dimension_rows[key] += 1
+                self._dimension_episodes.setdefault(key, set()).add(episode)
             self._category_episodes.setdefault(f"{category}|{status}", set()).add(
                 episode
             )
 
+            red_counts = row.concealed_red_five_counts
+            assert red_counts is not None  # check_gameで確認済み
             for suit, (_, suffix) in enumerate(_SUITS):
-                if row.expected_counts.red_five_present[suit]:
-                    self._red_rows[suffix] += 1
-                    self._red_episodes[suffix].add(episode)
+                holding = "holding" if red_counts[suit] > 0 else "not_holding"
+                self._red_rows[(suffix, holding)] += 1
+                self._red_episodes.setdefault((suffix, holding), set()).add(episode)
 
             mechanisms = row.wait_mechanisms
             if mechanisms is not None:
@@ -419,14 +530,17 @@ class Hb0Aggregate:
         decisions = sum(self._decisions_by_observer.values())
         rows = decisions * OPPONENTS_PER_DECISION
         observers = [str(seat) for seat in range(SEAT_COUNT)]
-        dimensions: dict[str, dict[str, dict[str, int]]] = {}
+        strata: dict[str, dict[str, dict[str, dict[str, int]]]] = {}
         for key, count in sorted(self._dimension_rows.items()):
-            dimension, value, status = key.split("|")
-            dimensions.setdefault(dimension, {}).setdefault(value, {})[status] = count
+            dimension, value, status = key
+            strata.setdefault(dimension, {}).setdefault(value, {})[status] = {
+                "rows": count,
+                **_episode_counts(self._dimension_episodes[key]),
+            }
         categories = {}
         for category in CATEGORIES:
             entry = {}
-            for status in ("positive", "negative", "unavailable"):
+            for status in _STATUSES:
                 counts = _episode_counts(
                     self._category_episodes.get(f"{category}|{status}", set())
                 )
@@ -441,6 +555,19 @@ class Hb0Aggregate:
         exact_wait_rows = self._wait_status["positive"] + self._wait_status["negative"]
         positive = _episode_counts(self._group("positive"))
         zero = _episode_counts(self._group("zero_wait"))
+        by_observer_rows = {
+            seat: self._decisions_by_observer[seat] * OPPONENTS_PER_DECISION
+            for seat in observers
+        }
+        red_five = {}
+        for _, suffix in _SUITS:
+            red_five[suffix] = {
+                holding: {
+                    "rows": self._red_rows[(suffix, holding)],
+                    **_episode_counts(self._red_episodes.get((suffix, holding), set())),
+                }
+                for holding in ("holding", "not_holding")
+            }
         return {
             "denominators": {
                 "games": self._games,
@@ -450,10 +577,7 @@ class Hb0Aggregate:
                 "decisions_by_observer_seat": {
                     seat: self._decisions_by_observer[seat] for seat in observers
                 },
-                "opponent_rows_by_observer_seat": {
-                    seat: self._decisions_by_observer[seat] * OPPONENTS_PER_DECISION
-                    for seat in observers
-                },
+                "opponent_rows_by_observer_seat": by_observer_rows,
             },
             "validation_totals": {"rounds": self._rounds, "tsumo": self._tsumo},
             "start_game": {
@@ -463,21 +587,38 @@ class Hb0Aggregate:
             "decision_slices": dict(sorted(self._slices.items())),
             "surfaces": {
                 "player_safe_snapshot": {
+                    "all_decisions": decisions,
                     "exact_decisions": decisions,
                     "known_unsupported_decisions": 0,
                     "game_rejected_decisions": 0,
                     "unknown_decisions": 0,
+                    "exact_decisions_by_observer_seat": {
+                        seat: self._decisions_by_observer[seat] for seat in observers
+                    },
                 },
-                "hidden_counts_red": {"exact_rows": rows},
+                "hidden_counts_red": {
+                    "all_rows": rows,
+                    "exact_rows": rows,
+                    "exact_rows_by_observer_seat": by_observer_rows,
+                },
+                # 全Oに対する提供率 = exact_rows / all_rows。stable対象率 =
+                # stable_rows / all_rows（構造待ちの有無はstableと一致することを照合済み）。
                 "structural_wait": {
+                    "all_rows": rows,
+                    "stable_rows": exact_wait_rows,
                     "exact_rows": exact_wait_rows,
                     "positive_rows": self._wait_status["positive"],
                     "negative_rows": self._wait_status["negative"],
                     "unavailable_rows": unavailable,
                     "by_observer_seat": {
                         seat: {
-                            status: self._wait_status_by_observer[f"{seat}|{status}"]
-                            for status in ("positive", "negative", "unavailable")
+                            "all_rows": by_observer_rows[seat],
+                            **{
+                                status: self._wait_status_by_observer[
+                                    f"{seat}|{status}"
+                                ]
+                                for status in _STATUSES
+                            },
                         }
                         for seat in observers
                     },
@@ -490,7 +631,7 @@ class Hb0Aggregate:
                     },
                 },
             },
-            "row_strata": dimensions,
+            "strata": strata,
             "category_episodes": categories,
             "riichi_accepted_support": {
                 "positive_episodes": positive["episodes"],
@@ -512,13 +653,7 @@ class Hb0Aggregate:
                     label: len(self._group(f"tile:{label}")) for label in TILE_LABELS
                 },
             },
-            "red_five": {
-                suffix: {
-                    "rows": self._red_rows[suffix],
-                    "episodes": len(self._red_episodes[suffix]),
-                }
-                for _, suffix in _SUITS
-            },
+            "red_five": red_five,
         }
 
 
@@ -562,6 +697,7 @@ __all__ = [
     "WAIT_CLASSES",
     "Hb0Aggregate",
     "check_game",
+    "check_hidden_rows",
     "evaluate_support_guide",
     "physical_inventory_is_consistent",
     "target_category",

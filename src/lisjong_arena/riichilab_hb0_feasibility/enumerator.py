@@ -6,14 +6,23 @@ key集合・decision種別・適用済みprefixを照合し、producer側の欠�
 検出するための独立な期待値である。
 
 ```text
-未解決（pending）     作るevent      解消するevent（同じactor）
-TURN                 tsumo          dahai / ankan / kakan / reach / hora / 九種九牌の流局
+未解決（pending）     作るevent      解消するevent（同じactor、これ以外はSTOP）
+TURN                 tsumo          dahai / ankan / kakan / reach / hora（自摸）/ 九種九牌の流局
 RIICHI_DISCARD       reach          dahai
 POST_CALL_DISCARD    chi / pon      dahai
 ```
 
 pending中に許すのは`dora` / `reach_accepted`だけである。pendingがない
 `chi` / `pon` / `daiminkan` / `hora` / `none`は他家のtriggerへのresponseである。
+responseは、開いているtrigger（直前の`dahai`・`kakan`・`ankan`。次の`tsumo`・
+副露・局境界で閉じる）がある場合だけ受け付ける（R1）。
+
+- responseのactorはtriggerのactorと異なる。
+- `chi` / `pon` / `daiminkan`は`dahai`のtriggerにだけ応じ、`target`はtriggerのactor。
+- responseの`hora`の`target`はtriggerのactor。TURNの`hora`の`target`は自分自身。
+
+これは合法手集合の再実装ではなく、記録された判断contextの構文検査である（手牌・
+役・点数・優先順位は見ない）。
 `ryukyoku`の扱い（F1）:
 
 - pendingがTURNで、reasonが九種九牌の表記 → TURNのdecision。
@@ -35,6 +44,14 @@ CALL_RESPONSE = "call_response"
 
 _KYUSHU_REASONS = frozenset({"kyushukyuhai", "kyuushukyuuhai", "yao9"})
 _RESPONSE_TYPES = frozenset({"chi", "pon", "daiminkan", "hora", "none"})
+_CALL_TYPES = frozenset({"chi", "pon", "daiminkan"})
+_TRIGGER_TYPES = frozenset({"dahai", "kakan", "ankan"})
+# pending種別ごとに、同じactorが解消に使えるaction（R1）。
+_PENDING_ACTIONS = {
+    TURN: frozenset({"dahai", "ankan", "kakan", "reach", "hora"}),
+    RIICHI_DISCARD: frozenset({"dahai"}),
+    POST_CALL_DISCARD: frozenset({"dahai"}),
+}
 _ACTION_TYPES = frozenset(
     {"dahai", "chi", "pon", "daiminkan", "ankan", "kakan", "reach", "hora", "none"}
 )
@@ -88,6 +105,13 @@ def _actor(event: dict[str, object]) -> int | None:
     return actor
 
 
+def _target(event: dict[str, object]) -> int:
+    target = event.get("target")
+    require(type(target) is int and 0 <= target <= 3, "enumerator_target_invalid")
+    assert type(target) is int
+    return target
+
+
 def _is_kyushu(event: dict[str, object]) -> bool:
     reason = event.get("reason")
     if type(reason) is not str:
@@ -101,6 +125,7 @@ def enumerate_decisions(events: tuple[dict[str, object], ...]) -> Enumeration:
     tsumo_count = 0
     in_round = False
     pending: tuple[str, int] | None = None
+    trigger: tuple[str, int] | None = None
     batch_start: int | None = None
     discards = [0, 0, 0, 0]
     accepted = [False, False, False, False]
@@ -134,11 +159,13 @@ def enumerate_decisions(events: tuple[dict[str, object], ...]) -> Enumeration:
             require(pending is None and not in_round, "enumerator_round_out_of_order")
             rounds += 1
             in_round = True
+            trigger = None
             discards = [0, 0, 0, 0]
             accepted = [False, False, False, False]
         elif kind == "end_kyoku":
             require(pending is None and in_round, "enumerator_round_out_of_order")
             in_round = False
+            trigger = None
         elif kind in _LIFECYCLE_TYPES:
             require(pending is None and not in_round, "enumerator_round_out_of_order")
         elif kind == "tsumo":
@@ -147,6 +174,7 @@ def enumerate_decisions(events: tuple[dict[str, object], ...]) -> Enumeration:
             assert actor is not None
             tsumo_count += 1
             pending = (TURN, actor)
+            trigger = None
         elif kind in _INTERLEAVABLE_TYPES:
             require(in_round, "enumerator_action_outside_round")
             if kind == "reach_accepted":
@@ -174,13 +202,34 @@ def enumerate_decisions(events: tuple[dict[str, object], ...]) -> Enumeration:
             if pending is not None:
                 pending_kind, pending_actor = pending
                 require(actor == pending_actor, "enumerator_pending_actor_mismatch")
+                require(
+                    kind in _PENDING_ACTIONS[pending_kind],
+                    "enumerator_action_not_allowed_for_pending",
+                )
+                if kind == "hora":
+                    require(_target(event) == actor, "enumerator_hora_target_mismatch")
                 decision_kind = pending_kind
             elif kind in _RESPONSE_TYPES:
+                require(trigger is not None, "enumerator_response_without_trigger")
+                assert trigger is not None
+                trigger_kind, trigger_actor = trigger
+                require(actor != trigger_actor, "enumerator_response_by_trigger_actor")
+                if kind in _CALL_TYPES:
+                    require(trigger_kind == "dahai", "enumerator_call_without_discard")
+                if kind in _CALL_TYPES or kind == "hora":
+                    require(
+                        _target(event) == trigger_actor,
+                        "enumerator_response_target_mismatch",
+                    )
                 decision_kind = CALL_RESPONSE
             else:
                 raise Hb0Stop("enumerator_action_without_context")
             record(index, actor, decision_kind, kind, prefix)
             pending = None
+            if kind in _TRIGGER_TYPES:
+                trigger = (kind, actor)
+            elif kind in _CALL_TYPES:
+                trigger = None
             if kind == "dahai":
                 discards[actor] += 1
             elif kind == "reach":

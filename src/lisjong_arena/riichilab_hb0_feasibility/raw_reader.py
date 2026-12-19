@@ -1,17 +1,24 @@
 """上限付きの原本reader（lisjong-arena#647 C-6(2)・B5・F3）。
 
-1卓の処理は次の順で、どのpassのbyteも`ByteBudget`へ計上する。
+1卓の処理は次の順で、どのpassのbyteも`ByteBudget`へ計上する（計上する論理pass。R3）。
 
 ```text
-read      : 原本をread-onlyで「manifestのbytes＋1」まで読む          c
+read      : 原本をread-onlyで「manifestのbytes＋1」まで読む              c
 gate      : 同じimmutable bufferをzlibでstream展開（上限を展開前に設定）  c + d
-parse     : 展開したtextをstrict JSONLとして1回だけ走査                  d
-validate  : 既存の`validate_mjai_log`（内部で同じbufferを再展開）       c + d
+parse     : 展開したtextをstrict JSONLとして1回だけ走査                    d
+validate  : 既存の`validate_mjai_log`。内部で同じbufferを再展開し（c + d）、
+            そのtextをもう一度strict parseする（d）                      c + 2d
+合計                                                                      3c + 4d
 ```
 
-`validate_mjai_log`は外側の上限を持たないため、gateで展開後のsize `d`を確定させ、
-残りのpassを合わせた量（2c + 3d）が残枠に収まると分かってからだけ呼ぶ。
-既存のvalidator / parserは変更しない。
+展開を始める前に、展開後sizeの上限`d_max`を、残枠（read後の残り`R`）と圧縮比から
+決める: `d_max = min((R - 2c) // 4, 200c, R - c - 1)`。成功時の残りpass（2c + 4d）と、
+上限検出用の1 byteを含む失敗時のgate（c + d_max + 1）の両方が残枠に収まる。
+gateは入力と出力を、失敗した場合も失敗までの分を計上する。zlibが例外で出力を
+返さない呼び出しは、その要求上限を保守値として計上する。
+
+`validate_mjai_log`は外側の上限を持たないため、gateで`d`を確定させ、残りのpassが
+残枠に収まると分かってからだけ呼ぶ。既存のvalidator / parserは変更しない。
 """
 
 import math
@@ -37,6 +44,7 @@ from lisjong_arena.riichilab_hb0_feasibility.manifest import PilotGame
 
 COMPRESSION_RATIO_CAP = 200
 _GZIP_ONLY_WBITS = 16 + zlib.MAX_WBITS
+_DECOMPRESS_STEP = 64 * 1024
 _SEATS = (0, 1, 2, 3)
 
 
@@ -50,29 +58,44 @@ class GameRecords:
     decompressed_bytes: int
 
 
-def bounded_gunzip(payload: bytes, *, output_limit: int) -> bytes:
+def bounded_gunzip(
+    payload: bytes, *, output_limit: int, budget: ByteBudget | None = None
+) -> bytes:
     """単一memberのgzipを、出力`output_limit` byteまでに制限して展開する。
 
-    上限は展開を始める前に`max_length`として与え、超えた時点で止める。CRC・
-    ISIZEはzlibが検査する。終端前の切断、2つ目のmember、終端後の余剰byteは拒否する。
+    上限は展開を始める前に`max_length`として与え（1回の要求は64 KiB以下）、
+    `output_limit + 1` byte目が出た時点で止める。CRC・ISIZEはzlibが検査する。
+    終端前の切断、2つ目のmember、終端後の余剰byteは拒否する。
+
+    `budget`を渡すと、入力を最初に、出力を生じるたびに計上する。失敗しても、
+    それまでの分は計上済みである。zlibが例外を出した呼び出しの出力は取れない
+    ため、その要求上限を保守値（`charge_upper_bound`）として計上する。
+    呼び出し側は`len(payload) + output_limit + 1`が残枠に収まるようにする。
     """
     require(type(output_limit) is int and output_limit > 0, "decompress_limit_invalid")
+    if budget is not None:
+        budget.charge(len(payload))
     decompressor = zlib.decompressobj(wbits=_GZIP_ONLY_WBITS)
     chunks = []
     produced = 0
     pending = payload
-    try:
-        while not decompressor.eof:
-            before = len(pending)
-            chunk = decompressor.decompress(pending, output_limit + 1 - produced)
-            pending = decompressor.unconsumed_tail
-            produced += len(chunk)
-            require(produced <= output_limit, "decompressed_size_over_limit")
-            chunks.append(chunk)
-            if not chunk and (not pending or len(pending) == before):
-                break
-    except zlib.error:
-        raise Hb0Stop("gzip_invalid") from None
+    while not decompressor.eof:
+        before = len(pending)
+        request = min(_DECOMPRESS_STEP, output_limit + 1 - produced)
+        try:
+            chunk = decompressor.decompress(pending, request)
+        except zlib.error:
+            if budget is not None:
+                budget.charge_upper_bound(request)
+            raise Hb0Stop("gzip_invalid") from None
+        if budget is not None:
+            budget.charge(len(chunk))
+        pending = decompressor.unconsumed_tail
+        produced += len(chunk)
+        require(produced <= output_limit, "decompressed_size_over_limit")
+        chunks.append(chunk)
+        if not chunk and (not pending or len(pending) == before):
+            break
     require(decompressor.eof, "gzip_truncated")
     require(
         not decompressor.unused_data and not decompressor.unconsumed_tail,
@@ -122,21 +145,22 @@ def read_game(source_dir: Path, game: PilotGame, budget: ByteBudget) -> GameReco
     require(sha256(payload).hexdigest() == game.raw_sha256, "raw_digest_mismatch")
     compressed = len(payload)
 
-    # 残りのpassは 2c + 3d。展開を始める前に、dの上限を残枠と圧縮比から決める。
+    # 残りのpassは 2c + 4d。展開を始める前に、dの上限を残枠と圧縮比から決める。
+    # 失敗時のgate（c + d_max + 1）も残枠に収める。
     remaining = budget.remaining()
-    by_budget = (remaining - 2 * compressed) // 3
-    output_limit = min(by_budget, COMPRESSION_RATIO_CAP * compressed)
+    by_ratio = COMPRESSION_RATIO_CAP * compressed
+    output_limit = min(
+        (remaining - 2 * compressed) // 4, by_ratio, remaining - compressed - 1
+    )
     require(output_limit > 0, budget.binding_limit_reason())
-    budget.charge(compressed)
     try:
-        decoded = bounded_gunzip(payload, output_limit=output_limit)
+        decoded = bounded_gunzip(payload, output_limit=output_limit, budget=budget)
     except Hb0Stop as stop:
         if stop.reason == "decompressed_size_over_limit":
-            if output_limit == COMPRESSION_RATIO_CAP * compressed:
+            if output_limit == by_ratio:
                 raise Hb0Stop("compression_ratio_exceeded") from None
             raise Hb0Stop(budget.binding_limit_reason()) from None
         raise
-    budget.charge(len(decoded))
     ratio = len(decoded) / compressed
     require(
         math.isfinite(ratio) and ratio <= COMPRESSION_RATIO_CAP,
@@ -146,7 +170,8 @@ def read_game(source_dir: Path, game: PilotGame, budget: ByteBudget) -> GameReco
     budget.charge(len(decoded))
     events = parse_strict_jsonl(decoded)
 
-    budget.charge(compressed + len(decoded))
+    # 既存validator: 再展開（c + d）と、そのtextのstrict parse（d）。
+    budget.charge(compressed + 2 * len(decoded))
     try:
         validation = validate_mjai_log(payload, seats=_SEATS)
     except CorpusError:

@@ -218,20 +218,24 @@ def replay_game(
     target_seats: Mapping[Seat, int],
     record_anchors: bool = False,
     include_wait_mechanisms: bool = False,
+    include_red_five_counts: bool = False,
 ) -> GameReplayResult:
     """1 raw gameをforward replayし、target seatのdecisionを収集する。
 
     `target_seats`はseat -> bot_idであり、shared gameでは複数entryを持つ。
     raw gameはtarget bot数にかかわらず1回だけ処理する。
 
-    `record_anchors` / `include_wait_mechanisms`はlisjong-arena#647 HB0の
-    opt-inである（`DecisionAnchor`、`HiddenOpponentRow.wait_mechanisms`）。
+    `record_anchors` / `include_wait_mechanisms` / `include_red_five_counts`は
+    lisjong-arena#647 HB0のopt-inである（`DecisionAnchor`、
+    `HiddenOpponentRow.wait_mechanisms` / `concealed_red_five_counts`）。
     既定のFalseでは、従来の挙動と結果をそのまま保つ。
     """
     if type(record_anchors) is not bool:
         raise TypeError("record_anchors must be a bool")
     if type(include_wait_mechanisms) is not bool:
         raise TypeError("include_wait_mechanisms must be a bool")
+    if type(include_red_five_counts) is not bool:
+        raise TypeError("include_red_five_counts must be a bool")
     for seat in target_seats:
         if not isinstance(seat, Seat):
             raise TypeError("target_seats keys must be Seat values")
@@ -320,6 +324,7 @@ def replay_game(
                                     seat_states,
                                     snapshot,
                                     include_wait_mechanisms=include_wait_mechanisms,
+                                    include_red_five_counts=include_red_five_counts,
                                 ),
                                 anchor=anchor,
                             )

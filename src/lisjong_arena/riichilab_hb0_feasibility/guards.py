@@ -2,7 +2,13 @@
 
 lisjong-arena#647のF3（§6の原文）に従い、byte上限は1卓ごとに全passの実読・展開の
 入出力・text走査を合算して2 MiB、run全体で512 MiB以下とする。上限に達する前に
-止め、上限を超えたあとに数え直したり、条件を緩めたりしない。
+止め、上限を超えたあとに数え直したり、条件を緩めたりしない（R3）。
+
+- 実読は、各`os.read`の要求長を残枠以下に制限してから行う。EOF確認の1 byteも
+  残枠に含める。したがって実際に読んだbyteは必ず計上できる。
+- 失敗したpassも、失敗までに生じたbyteを計上する。正確な量が取れない場合
+  （zlibが例外で出力を返さない場合）は、その呼び出しの要求上限を保守値として
+  計上し、`upper_bound_charged`で区別する。
 
 STOP理由は固定のreason codeだけを持ち、UUID・path・raw値を含めない。
 """
@@ -48,8 +54,9 @@ class ByteBudget:
     """1卓ごと（全pass合算）とrun全体のbyte計上。
 
     計上の対象は、ファイルから実際に読んだbyte、展開の入力と出力、strict parserが
-    走査するtext、既存validatorの内部で行われる再展開の入力と出力である。
-    `charge()`は上限を超える量を計上せずにSTOPする。
+    走査するtext、既存validatorの内部で行われる再展開の入力と出力・text走査である。
+    `charge()`は上限を超える量を計上せずにSTOPする。`charge_upper_bound()`は
+    正確な量が取れないときの保守値で、`upper_bound_charged`にも足す。
     """
 
     def __init__(self, run_limit: int) -> None:
@@ -58,6 +65,7 @@ class ByteBudget:
         self.run_limit = run_limit
         self.run_used = 0
         self.max_game_used = 0
+        self.upper_bound_charged = 0
         self._game_used: int | None = None
 
     @property
@@ -103,6 +111,11 @@ class ByteBudget:
         self.run_used += amount
         if self._game_used is not None:
             self._game_used += amount
+
+    def charge_upper_bound(self, amount: int) -> None:
+        """実測できない消費を、上限値として計上する（区別して記録する）。"""
+        self.charge(amount)
+        self.upper_bound_charged += amount
 
 
 def _is_link_or_reparse(status: os.stat_result) -> bool:
@@ -181,10 +194,12 @@ def read_regular_file(
 ) -> bytes:
     """上限付きでread-onlyに読む。読んだbyteはすべて`budget`へ計上する。
 
-    `require_plain_directory(directory)`を済ませてから呼ぶ。宣言sizeがあれば
-    「宣言＋1」、なければ「cap＋1」を読込上限とし、固定capと残枠も同時に適用する。
-    openの前後でregular file・同一identity（device・inode・size）を確かめ、
-    TOCTOUでの差し替えを拒否する。
+    `require_plain_directory(directory)`を済ませてから呼ぶ。読込上限は
+    「size＋1」（sizeは宣言値。宣言がなければ`lstat`の値で、固定cap以下）で、
+    EOF確認の1 byteを含めて残枠に収まらなければopenせずにSTOPする。各`os.read`の
+    要求長も残枠以下に制限する。openの前後でregular file・同一identity（device・
+    inode・size）を確かめ、TOCTOUでの差し替えを拒否する。fileが伸びても、
+    読むのは「size＋1」までで、その分も計上したうえでsize不一致としてSTOPする。
     """
     target = _contained_path(directory, parts)
     before = _lstat(target, "file_missing")
@@ -194,15 +209,16 @@ def read_regular_file(
     )
     if declared_size is None:
         require(before.st_size <= cap, "file_over_cap")
-        limit = cap + 1
+        expected = before.st_size
     else:
         require(
             type(declared_size) is int and 0 < declared_size <= cap,
             "declared_size_invalid",
         )
         require(before.st_size == declared_size, "file_size_mismatch")
-        limit = declared_size + 1
-    require(before.st_size <= budget.remaining(), "byte_budget_insufficient_for_read")
+        expected = declared_size
+    limit = expected + 1
+    require(limit <= budget.remaining(), "byte_budget_insufficient_for_read")
 
     try:
         descriptor = os.open(target, _OPEN_FLAGS)
@@ -219,7 +235,9 @@ def read_regular_file(
             "file_changed_during_open",
         )
         while total < limit:
-            chunk = os.read(descriptor, min(_READ_CHUNK, limit - total))
+            request = min(_READ_CHUNK, limit - total)
+            require(request <= budget.remaining(), budget.binding_limit_reason())
+            chunk = os.read(descriptor, request)
             if not chunk:
                 break
             budget.charge(len(chunk))
@@ -229,8 +247,7 @@ def read_regular_file(
         os.close(descriptor)
     data = b"".join(chunks)
     if declared_size is None:
-        require(len(data) <= cap, "file_over_cap")
-        require(len(data) == before.st_size, "file_size_changed")
+        require(len(data) == expected, "file_size_changed")
     else:
         require(len(data) == declared_size, "file_size_mismatch")
     return data

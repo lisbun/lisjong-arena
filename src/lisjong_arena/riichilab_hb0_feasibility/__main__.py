@@ -8,6 +8,9 @@ python -m lisjong_arena.riichilab_hb0_feasibility run \
 ```
 
 `run`は出力先が既にあれば何も読まずに止まる（no-clobber。1回限りのlatchの一部）。
+STOPでも科学的な集計値（`results`）は出さないが、監査用の`audit`は出す（R4）。
+`audit`は、完了卓の独立列挙による分母、STOPした卓の位置・段階と（列挙できて
+いれば）その列挙分母、どこからunknownかを記録する。全体の率やGO判定には使わない。
 出力は同じdirectoryの一時fileへ書いてからhard linkで公開し、既存fileを上書き
 しない。stdoutには判定と出力のSHA-256だけを出し、pathやUUIDは出さない。
 CPU・memory・実時間・diskの外側の監督は、実行票で固定した仕組みが担う。
@@ -17,6 +20,7 @@ import argparse
 import json
 import os
 import sys
+from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
@@ -24,7 +28,10 @@ from lisjong.policy_contract.seat import Seat
 
 from lisjong_arena.riichilab_downstream_qualification.replay import replay_game
 from lisjong_arena.riichilab_hb0_feasibility.aggregate import Hb0Aggregate
-from lisjong_arena.riichilab_hb0_feasibility.enumerator import enumerate_decisions
+from lisjong_arena.riichilab_hb0_feasibility.enumerator import (
+    Enumeration,
+    enumerate_decisions,
+)
 from lisjong_arena.riichilab_hb0_feasibility.guards import (
     GAME_BYTE_CAP,
     RUN_BYTE_CEILING,
@@ -74,8 +81,44 @@ def _bytes_section(budget: ByteBudget) -> dict[str, object]:
         "max_game_charged": budget.peak_game_used,
         "run_charged": budget.run_used,
         "run_limit": budget.run_limit,
+        "upper_bound_charged": budget.upper_bound_charged,
         "warnings": warnings,
     }
+
+
+_AUDIT_USE = "audit_only_not_for_rates_or_go"
+_ENUMERATED_PHASES = frozenset({"replay", "check"})
+
+
+class _EnumeratedDenominators:
+    """独立列挙器で数えた分母（R、D、O=3D、観測席別）の合計。"""
+
+    def __init__(self) -> None:
+        self.games = 0
+        self.rounds = 0
+        self.decisions_by_observer: Counter[str] = Counter()
+
+    def add(self, enumeration: Enumeration) -> None:
+        self.games += 1
+        self.rounds += enumeration.rounds
+        for decision in enumeration.decisions:
+            self.decisions_by_observer[str(decision.actor)] += 1
+
+    @property
+    def decisions(self) -> int:
+        return sum(self.decisions_by_observer.values())
+
+    def to_value(self) -> dict[str, object]:
+        observers = [str(seat) for seat in range(4)]
+        return {
+            "games": self.games,
+            "rounds": self.rounds,
+            "decisions": self.decisions,
+            "opponent_rows": 3 * self.decisions,
+            "decisions_by_observer_seat": {
+                seat: self.decisions_by_observer[seat] for seat in observers
+            },
+        }
 
 
 def run_stage(source_dir: Path, stage: Stage, run_byte_limit: int) -> dict[str, object]:
@@ -84,6 +127,10 @@ def run_stage(source_dir: Path, stage: Stage, run_byte_limit: int) -> dict[str, 
     planned: int | None = None
     started = 0
     completed = 0
+    phase = "manifest"
+    selection_value: dict[str, object] | None = None
+    completed_tally = _EnumeratedDenominators()
+    stopped_enumeration: Enumeration | None = None
     document: dict[str, object] = {
         "schema": OUTPUT_SCHEMA,
         "stage": stage.value,
@@ -91,29 +138,47 @@ def run_stage(source_dir: Path, stage: Stage, run_byte_limit: int) -> dict[str, 
     }
     try:
         selection = load_selection(source_dir, stage, budget)
+        selection_value = selection.to_value()
         planned = len(selection.games)
         aggregate = Hb0Aggregate()
         for game in selection.games:
             started += 1
+            stopped_enumeration = None
+            phase = "read"
             budget.begin_game()
             records = read_game(source_dir, game, budget)
+            phase = "enumerate"
             enumeration = enumerate_decisions(records.events)
+            stopped_enumeration = enumeration
+            phase = "replay"
             replay = replay_game(
                 records.events,
                 game_id=game.game_id,
                 target_seats={Seat(seat): game.seat_bots[seat] for seat in range(4)},
                 record_anchors=True,
                 include_wait_mechanisms=True,
+                include_red_five_counts=True,
             )
+            phase = "check"
             aggregate.add_game(game, records, enumeration, replay)
             budget.end_game()
+            completed_tally.add(enumeration)
             completed += 1
+        phase = "finish"
         require(completed == planned, "run_incomplete")
+        results = aggregate.to_value()
+        denominators = results["denominators"]
+        assert isinstance(denominators, dict)
+        require(
+            denominators["decisions"] == completed_tally.decisions
+            and denominators["rounds"] == completed_tally.rounds,
+            "audit_denominator_mismatch",
+        )
         document.update(
             verdict="COMPLETED",
             stop_reason=None,
-            selection=selection.to_value(),
-            results=aggregate.to_value(),
+            selection=selection_value,
+            results=results,
         )
     except Hb0Stop as stop:
         document.update(verdict="STOP", stop_reason=stop.reason)
@@ -127,8 +192,66 @@ def run_stage(source_dir: Path, stage: Stage, run_byte_limit: int) -> dict[str, 
         "completed_games": completed,
         "not_started_games": None if planned is None else planned - started,
     }
+    stopped = document["verdict"] == "STOP"
+    document["audit"] = _audit_section(
+        selection_value=selection_value,
+        completed_tally=completed_tally,
+        stop_phase=phase if stopped else None,
+        game_in_progress=stopped and started > completed,
+        stopped_position=started,
+        stopped_enumeration=stopped_enumeration,
+        planned=planned,
+        started=started,
+    )
     document["bytes"] = _bytes_section(budget)
     return document
+
+
+def _audit_section(
+    *,
+    selection_value: dict[str, object] | None,
+    completed_tally: _EnumeratedDenominators,
+    stop_phase: str | None,
+    game_in_progress: bool,
+    stopped_position: int,
+    stopped_enumeration: Enumeration | None,
+    planned: int | None,
+    started: int,
+) -> dict[str, object]:
+    """監査用の分母（R4）。部分結果ではなく、全体の率やGO判定には使わない。
+
+    STOPした卓は、列挙できた（replay・照合の段階で止まった）なら独立列挙の分母を
+    「拒否された卓の既知の分母」として残し、列挙前（読込・展開・parse・列挙）で
+    止まったならunknownとする（B1）。未開始の卓の分母は常にunknownである。
+    `stop_phase`はmanifest / read / enumerate / replay / check / finishのどこで
+    止まったか（完了ならNone）。
+    """
+    stopped_game: dict[str, object] | None = None
+    if game_in_progress:
+        enumerated = None
+        if stop_phase in _ENUMERATED_PHASES and stopped_enumeration is not None:
+            tally = _EnumeratedDenominators()
+            tally.add(stopped_enumeration)
+            enumerated = tally.to_value()
+        stopped_game = {
+            "position_in_plan": stopped_position,
+            "denominators_known": enumerated is not None,
+            "enumerated": enumerated,
+        }
+    return {
+        "use": _AUDIT_USE,
+        "stop_phase": stop_phase,
+        "selection": selection_value,
+        "completed_games": completed_tally.to_value(),
+        "stopped_game": stopped_game,
+        "unknown": {
+            "selection_unknown": selection_value is None,
+            "not_started_games": None if planned is None else planned - started,
+            "stopped_game_denominators": (
+                stopped_game is not None and not stopped_game["denominators_known"]
+            ),
+        },
+    }
 
 
 def preflight_stage(source_dir: Path, stage: Stage) -> dict[str, object]:

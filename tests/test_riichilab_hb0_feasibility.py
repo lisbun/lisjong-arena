@@ -31,9 +31,11 @@ from _riichilab_downstream_qualification_fixtures import (
     ankan,
     chi,
     dahai,
+    daiminkan,
     end_game,
     end_kyoku,
     hora,
+    kakan,
     none,
     pon,
     reach,
@@ -51,6 +53,7 @@ from lisjong.policy_contract.tile import Tile, TileCategory, TileType
 from lisjong_arena.phase2_training_anchor import structural_wait as wait_module
 from lisjong_arena.phase2_training_anchor.structural_wait import (
     OpponentIdentity,
+    OpponentStructuralWait,
     StructuralWaitUnavailableReason,
     structural_wait_for_hand,
     structural_wait_with_mechanisms_for_hand,
@@ -131,7 +134,7 @@ def _ones(table) -> set[int]:
 # #203の既定挙動が変わらないこと（golden回帰）とopt-in seam
 # ---------------------------------------------------------------------------
 
-_NEW_FIELDS = {"anchor", "wait_mechanisms"}
+_NEW_FIELDS = {"anchor", "wait_mechanisms", "concealed_red_five_counts"}
 # 変更前のcode（Arena 5fac89d）で、下のcanonical serializerにより計算した値。
 _PRE_CHANGE_REPLAY_GOLDEN = {
     "all_families": "6c5b0ca1db3de0c6d06e8cefb46826510abb9a9b27dbbe3df1f69e7b2f60093d",
@@ -215,7 +218,9 @@ def _strip(decisions):
             hidden=dataclasses.replace(
                 decision.hidden,
                 rows=tuple(
-                    dataclasses.replace(row, wait_mechanisms=None)
+                    dataclasses.replace(
+                        row, wait_mechanisms=None, concealed_red_five_counts=None
+                    )
                     for row in decision.hidden.rows
                 ),
             ),
@@ -274,6 +279,7 @@ class DefaultBehaviorRegressionTests(unittest.TestCase):
                 target_seats=_ALL,
                 record_anchors=True,
                 include_wait_mechanisms=True,
+                include_red_five_counts=True,
             )
             self.assertTrue(default.replayable)
             self.assertEqual(_strip(opted.decisions), default.decisions)
@@ -285,6 +291,10 @@ class DefaultBehaviorRegressionTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             replay_game(
                 simple_game(), game_id="g", target_seats=_ALL, include_wait_mechanisms=1
+            )
+        with self.assertRaises(TypeError):
+            replay_game(
+                simple_game(), game_id="g", target_seats=_ALL, include_red_five_counts=1
             )
 
     def test_multi_ron_and_pass_share_the_pre_response_prefix(self) -> None:
@@ -360,6 +370,14 @@ class WaitMechanismDiagnosticTests(unittest.TestCase):
                 expected = {_index(tile) for tile in tiles}
                 self.assertEqual(_ones(getattr(mechanisms, name)), expected)
                 self.assertEqual(_ones(wait.mask), expected)
+
+    def test_one_wait_tile_can_come_from_two_mechanisms(self) -> None:
+        """3455m: 2mは両面の低側、5mは両面の高側と単騎の両方（multi-label）。"""
+        wait, mechanisms = self._mechanisms("3455m123p456p789s")
+        self.assertEqual(_ones(wait.mask), {_index("2m"), _index("5m")})
+        self.assertEqual(_ones(mechanisms.ryanmen_low_side), {_index("2m")})
+        self.assertEqual(_ones(mechanisms.ryanmen_high_side), {_index("5m")})
+        self.assertEqual(_ones(mechanisms.tanki), {_index("5m")})
 
     def test_chiitoitsu_is_tanki_and_kokushi_is_separate(self) -> None:
         _, seven_pairs = self._mechanisms("112233m4455p66s7z")
@@ -642,7 +660,13 @@ class ManifestGateTests(unittest.TestCase):
         budget = ByteBudget(_BIG)
         self._load(budget=budget)
         self.assertEqual(budget.run_used, 2 * size)
-        self.assertEqual(self._stop(budget=ByteBudget(size)), "run_byte_limit_exceeded")
+        # EOF確認の1 byteが残枠に入らなければ読まない。読めてもparseで止まる。
+        self.assertEqual(
+            self._stop(budget=ByteBudget(size)), "byte_budget_insufficient_for_read"
+        )
+        self.assertEqual(
+            self._stop(budget=ByteBudget(size + 1)), "run_byte_limit_exceeded"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -679,7 +703,9 @@ class RawReaderTests(unittest.TestCase):
         records, budget = self._read()
         self.assertEqual(list(records.events), fx.riichi_game(self.game.game_id))
         c, d = records.compressed_bytes, records.decompressed_bytes
-        self.assertEqual(budget.run_used, 3 * c + 3 * d)
+        # read c、gate c+d、strict parse d、validator（再展開c+d・再parse d）。
+        self.assertEqual(budget.run_used, 3 * c + 4 * d)
+        self.assertEqual(budget.upper_bound_charged, 0)
         self.assertEqual(records.validation.event_count, len(records.events))
 
     def test_digest_and_size_mismatches_stop(self) -> None:
@@ -705,9 +731,13 @@ class RawReaderTests(unittest.TestCase):
     def test_compression_bomb_stops_before_validation(self) -> None:
         bomb = gzip.compress(b"0" * 400_000, mtime=0)
         game = self._replace_raw(bomb)
+        budget = ByteBudget(_BIG)
         with mock.patch.object(raw_reader, "validate_mjai_log") as validator:
-            self.assertEqual(self._stop(game), "compression_ratio_exceeded")
+            self.assertEqual(self._stop(game, budget), "compression_ratio_exceeded")
         validator.assert_not_called()
+        c = len(bomb)
+        # 失敗したgateも計上する: 入力c、圧縮比上限200cと検出用の1 byte。
+        self.assertEqual(budget.run_used, c + c + 200 * c + 1)
 
     def test_game_cap_stops_before_the_unbounded_validator(self) -> None:
         noise = hashlib.sha256(b"seed").digest()
@@ -716,9 +746,12 @@ class RawReaderTests(unittest.TestCase):
             for index in range(20000)
         )
         game = self._replace_raw(gzip.compress(body, mtime=0))
+        budget = ByteBudget(_BIG)
         with mock.patch.object(raw_reader, "validate_mjai_log") as validator:
-            self.assertEqual(self._stop(game), "game_byte_cap_exceeded")
+            self.assertEqual(self._stop(game, budget), "game_byte_cap_exceeded")
         validator.assert_not_called()
+        self.assertLessEqual(budget.peak_game_used, GAME_BYTE_CAP)
+        self.assertGreater(budget.peak_game_used, len(body) // 4)
 
     def test_bounded_gunzip_never_exceeds_the_output_limit(self) -> None:
         payload = gzip.compress(b"x" * 100000, mtime=0)
@@ -756,12 +789,71 @@ class RawReaderTests(unittest.TestCase):
         )
 
     def test_budget_is_checked_before_reading(self) -> None:
-        budget = ByteBudget(self.game.raw_bytes - 1)
-        with mock.patch("os.open") as opener:
-            self.assertEqual(
-                self._stop(budget=budget), "byte_budget_insufficient_for_read"
-            )
-        opener.assert_not_called()
+        # 原本より小さい残枠と、EOF確認の1 byteが入らない残枠の両方。
+        for limit in (self.game.raw_bytes - 1, self.game.raw_bytes):
+            with self.subTest(limit=limit):
+                with mock.patch("os.open") as opener:
+                    self.assertEqual(
+                        self._stop(budget=ByteBudget(limit)),
+                        "byte_budget_insufficient_for_read",
+                    )
+                opener.assert_not_called()
+
+    def test_every_read_request_fits_the_budget_even_if_the_file_grows(self) -> None:
+        """R3: 要求長は残枠以下で、伸びたfileから読んだbyteも計上される。"""
+        size = self.game.raw_bytes
+        budget = ByteBudget(_BIG)
+        budget.begin_game()
+        real_read = os.read
+        requests = []
+
+        def growing_read(descriptor, length):
+            requests.append((length, budget.remaining()))
+            if len(requests) == 1:
+                with open(self.path, "ab") as handle:
+                    handle.write(b"\x00" * 100)
+            return real_read(descriptor, length)
+
+        with mock.patch("os.read", side_effect=growing_read):
+            with self.assertRaises(Hb0Stop) as caught:
+                read_game(self.directory, self.game, budget)
+        self.assertEqual(caught.exception.reason, "file_size_mismatch")
+        self.assertTrue(requests)
+        self.assertTrue(all(length <= left for length, left in requests))
+        self.assertEqual(sum(length for length, _ in requests), size + 1)
+        self.assertEqual(budget.run_used, size + 1)
+
+    def test_failed_gate_passes_are_charged(self) -> None:
+        """R3: 切断は生じた出力を実測で、CRC不一致は要求上限を保守値で計上する。"""
+        original = self.path.read_bytes()
+        d = len(gzip.decompress(original))
+
+        truncated = original[:-8]  # deflate本体は完結、CRC・ISIZEを欠く
+        budget = ByteBudget(_BIG)
+        self.assertEqual(
+            self._stop(self._replace_raw(truncated), budget), "gzip_truncated"
+        )
+        self.assertEqual(budget.run_used, 2 * len(truncated) + d)
+        self.assertEqual(budget.upper_bound_charged, 0)
+
+        corrupt = bytearray(original)
+        corrupt[-5] ^= 0xFF  # CRC
+        budget = ByteBudget(_BIG)
+        self.assertEqual(
+            self._stop(self._replace_raw(bytes(corrupt)), budget), "gzip_invalid"
+        )
+        upper = budget.upper_bound_charged
+        self.assertGreaterEqual(upper, d)
+        self.assertLessEqual(upper, raw_reader._DECOMPRESS_STEP)
+        self.assertEqual(budget.run_used, 2 * len(original) + upper)
+
+    def test_the_overflow_probe_byte_is_charged(self) -> None:
+        payload = gzip.compress(b"x" * 5000, mtime=0)
+        budget = ByteBudget(_BIG)
+        with self.assertRaises(Hb0Stop) as caught:
+            bounded_gunzip(payload, output_limit=1000, budget=budget)
+        self.assertEqual(caught.exception.reason, "decompressed_size_over_limit")
+        self.assertEqual(budget.run_used, len(payload) + 1001)
 
     def test_linked_raw_file_is_rejected(self) -> None:
         real = self.path.with_name("real.gz")
@@ -864,6 +956,105 @@ class EnumeratorTests(unittest.TestCase):
                     enumerate_decisions(tuple(events))
                 self.assertEqual(caught.exception.reason, reason)
 
+    def test_action_must_fit_the_pending_context_and_trigger(self) -> None:
+        """R1: 同じactorでも、pending種別・triggerと合わないactionはSTOP。"""
+        base = [start_game(), start_kyoku()]
+        tail = [end_kyoku(), end_game()]
+        discarded = base + [tsumo(0, "5mr"), dahai(0, "2m")]
+        cases = {
+            # 立直宣言の後は打牌だけ（reach→自摸horaを受理しない）。
+            "reach_then_hora": (
+                base + [tsumo(0, "5mr"), reach(0), hora(0, 0, "5mr")] + tail,
+                "enumerator_action_not_allowed_for_pending",
+            ),
+            "pon_then_ankan": (
+                discarded
+                + [pon(3, 0, "2m", ["2m", "2m"]), ankan(3, ["N", "N", "N", "N"])]
+                + tail,
+                "enumerator_action_not_allowed_for_pending",
+            ),
+            "chi_then_reach": (
+                discarded + [chi(1, 0, "2m", ["1m", "3m"]), reach(1)] + tail,
+                "enumerator_action_not_allowed_for_pending",
+            ),
+            "turn_then_none": (
+                base + [tsumo(0, "5mr"), none(0)] + tail,
+                "enumerator_action_not_allowed_for_pending",
+            ),
+            "turn_then_pon": (
+                base + [tsumo(0, "5mr"), pon(0, 3, "5mr", ["5m", "5m"])] + tail,
+                "enumerator_action_not_allowed_for_pending",
+            ),
+            "turn_hora_on_another_target": (
+                base + [tsumo(0, "5mr"), hora(0, 2, "5mr")] + tail,
+                "enumerator_hora_target_mismatch",
+            ),
+            "response_without_trigger": (
+                base + [none(1)] + tail,
+                "enumerator_response_without_trigger",
+            ),
+            "response_by_trigger_actor": (
+                discarded + [none(0)] + tail,
+                "enumerator_response_by_trigger_actor",
+            ),
+            "call_on_kakan": (
+                base
+                + [
+                    tsumo(0, "5m"),
+                    kakan(0, "5m", ["5m", "5m", "5m"]),
+                    pon(1, 0, "5m", ["5m", "5m"]),
+                ]
+                + tail,
+                "enumerator_call_without_discard",
+            ),
+            "call_after_the_trigger_was_consumed": (
+                discarded
+                + [
+                    daiminkan(3, 0, "2m", ["2m", "2m", "2m"]),
+                    pon(1, 0, "2m", ["2m", "2m"]),
+                ]
+                + tail,
+                "enumerator_response_without_trigger",
+            ),
+            "pon_target_mismatch": (
+                discarded + [pon(3, 1, "2m", ["2m", "2m"])] + tail,
+                "enumerator_response_target_mismatch",
+            ),
+            "ron_target_mismatch": (
+                discarded + [hora(2, 1, "2m")] + tail,
+                "enumerator_response_target_mismatch",
+            ),
+            "hora_without_target": (
+                discarded + [{"type": "hora", "actor": 2}] + tail,
+                "enumerator_target_invalid",
+            ),
+        }
+        for name, (events, reason) in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaises(Hb0Stop) as caught:
+                    enumerate_decisions(tuple(events))
+                self.assertEqual(caught.exception.reason, reason)
+
+    def test_responses_to_kakan_and_after_pass_are_accepted(self) -> None:
+        events = [
+            start_game(),
+            start_kyoku(),
+            tsumo(0, "5m"),
+            kakan(0, "5m", ["5m", "5m", "5m"]),
+            none(1),
+            hora(2, 0, "5m"),
+            end_kyoku(),
+            end_game(),
+        ]
+        self.assertEqual(
+            _keys(events),
+            [
+                (0, 3, 0, "turn", 3),
+                (0, 4, 1, "call_response", 4),
+                (0, 5, 2, "call_response", 4),
+            ],
+        )
+
     def test_triple_ron_draw_creates_no_decision(self) -> None:
         events = [
             start_game(),
@@ -909,6 +1100,31 @@ def _game(game_id="g", teacher_seats=frozenset({0})):
     )
 
 
+def _replace_rows(replay, index, change):
+    decision = replay.decisions[index]
+    hidden = dataclasses.replace(
+        decision.hidden, rows=tuple(change(list(decision.hidden.rows)))
+    )
+    changed = dataclasses.replace(decision, hidden=hidden)
+    decisions = replay.decisions[:index] + (changed,) + replay.decisions[index + 1 :]
+    return dataclasses.replace(replay, decisions=decisions)
+
+
+def _relabel(row, identity):
+    """行の全channelのidentityを同じ値へ付け替える（channel間は整合させる）。"""
+    mechanisms = row.wait_mechanisms
+    return dataclasses.replace(
+        row,
+        expected_counts=dataclasses.replace(row.expected_counts, identity=identity),
+        structural_wait=dataclasses.replace(row.structural_wait, identity=identity),
+        wait_mechanisms=(
+            None
+            if mechanisms is None
+            else dataclasses.replace(mechanisms, identity=identity)
+        ),
+    )
+
+
 def _check(events, *, replay=None, game=None):
     records = _records(events)
     enumeration = enumerate_decisions(records.events)
@@ -919,6 +1135,7 @@ def _check(events, *, replay=None, game=None):
             target_seats=_ALL,
             record_anchors=True,
             include_wait_mechanisms=True,
+            include_red_five_counts=True,
         )
     return check_game(game or _game(), records, enumeration, replay)
 
@@ -936,11 +1153,26 @@ class GameCheckTests(unittest.TestCase):
             target_seats=_ALL,
             record_anchors=True,
             include_wait_mechanisms=True,
+            include_red_five_counts=True,
         )
 
     def test_riichi_game_passes_every_check(self) -> None:
         checked = _check(fx.riichi_game("g"))
         self.assertEqual(len(checked), 6)
+
+    def test_a_game_with_every_action_family_passes_every_check(self) -> None:
+        """副露・槓を含む行でも、R1・R2の検査が正しい対局を止めない。"""
+        events = all_action_families_game()
+        events[0]["game_uuid"] = "g"
+        checked = _check(events)
+        self.assertEqual(len(checked), 24)
+        melded = [
+            row
+            for _, observed in checked
+            for row in observed.hidden.rows
+            if row.meld_count
+        ]
+        self.assertTrue(melded)
 
     def test_producer_key_drop_identity_swap_and_prefix_change_stop(self) -> None:
         replay = self._replay()
@@ -1052,6 +1284,179 @@ class GameCheckTests(unittest.TestCase):
         events[8:8] = [chi(2, 1, "1p", ["2p", "3p"]), dahai(2, "W")]  # 2p・3pを持たない
         self.assertEqual(self._stop(events), "validation_hidden_coverage_incomplete")
 
+    def test_hidden_rows_are_checked_as_values_not_only_by_shape(self) -> None:
+        """R2: 件数と順序が正しくても、席・自風・channel・値の矛盾はSTOP。
+
+        decision 2はseat1のTURN（親はseat0）。行はoffset 1・2・3 =
+        seat2（西）・seat3（北）・seat0（東）。
+        """
+        replay = self._replay()
+        rows = replay.decisions[2].hidden.rows
+        self.assertEqual(
+            [(int(row.identity.seat), row.identity.wind) for row in rows],
+            [(2, Wind.WEST), (3, Wind.NORTH), (0, Wind.EAST)],
+        )
+
+        def at_offset_1(seat: int, wind: Wind) -> OpponentIdentity:
+            return OpponentIdentity(
+                seat=Seat(seat), wind=wind, viewer_relative_offset=1
+            )
+
+        def at_offset_2(seat: int, wind: Wind) -> OpponentIdentity:
+            return OpponentIdentity(
+                seat=Seat(seat), wind=wind, viewer_relative_offset=2
+            )
+
+        unavailable = OpponentStructuralWait(
+            identity=rows[0].identity,
+            mask=None,
+            unavailable_reason=StructuralWaitUnavailableReason.UNSTABLE_HAND_SIZE,
+        )
+        mask = rows[0].structural_wait.mask
+        cases = {
+            "duplicate_seat": (
+                lambda r: [_relabel(r[0], at_offset_1(3, Wind.NORTH)), r[1], r[2]],
+                "hidden_row_identity_mismatch",
+            ),
+            "swapped_seats": (
+                lambda r: [
+                    _relabel(r[0], at_offset_1(3, Wind.NORTH)),
+                    _relabel(r[1], at_offset_2(2, Wind.WEST)),
+                    r[2],
+                ],
+                "hidden_row_identity_mismatch",
+            ),
+            "wrong_wind": (
+                lambda r: [_relabel(r[0], at_offset_1(2, Wind.EAST)), r[1], r[2]],
+                "hidden_row_identity_mismatch",
+            ),
+            "channel_identity": (
+                lambda r: [
+                    dataclasses.replace(
+                        r[0],
+                        structural_wait=dataclasses.replace(
+                            r[0].structural_wait, identity=r[1].identity
+                        ),
+                    ),
+                    r[1],
+                    r[2],
+                ],
+                "hidden_row_channel_identity_mismatch",
+            ),
+            "stable_but_unavailable": (
+                lambda r: [
+                    dataclasses.replace(
+                        r[0],
+                        structural_wait=unavailable,
+                        wait_mechanisms=None,
+                        structural_tenpai=None,
+                    ),
+                    r[1],
+                    r[2],
+                ],
+                "hidden_row_wait_availability_mismatch",
+            ),
+            "tenpai_flag": (
+                lambda r: [
+                    dataclasses.replace(r[0], structural_tenpai=not any(mask)),
+                    r[1],
+                    r[2],
+                ],
+                "hidden_row_tenpai_mismatch",
+            ),
+            "open_meld_count": (
+                lambda r: [dataclasses.replace(r[0], open_meld_count=1), r[1], r[2]],
+                "hidden_row_meld_mismatch",
+            ),
+            "red_counts_missing": (
+                lambda r: [
+                    r[0],
+                    r[1],
+                    dataclasses.replace(r[2], concealed_red_five_counts=None),
+                ],
+                "red_five_counts_missing",
+            ),
+            "red_counts_disagree_with_flag": (
+                lambda r: [
+                    r[0],
+                    r[1],
+                    dataclasses.replace(r[2], concealed_red_five_counts=(0, 0, 0)),
+                ],
+                "red_five_channel_mismatch",
+            ),
+            "more_reds_than_fives": (
+                lambda r: [
+                    r[0],
+                    r[1],
+                    dataclasses.replace(r[2], concealed_red_five_counts=(2, 0, 0)),
+                ],
+                "red_five_count_exceeds_fives",
+            ),
+        }
+        self.assertEqual(rows[2].concealed_red_five_counts, (1, 0, 0))
+        for name, (change, reason) in cases.items():
+            with self.subTest(case=name):
+                changed = _replace_rows(replay, 2, change)
+                self.assertEqual(
+                    self._stop(fx.riichi_game("g"), replay=changed), reason
+                )
+
+    def test_two_reds_in_one_opponent_stop_even_when_wait_is_unavailable(self) -> None:
+        """R2: 赤5の保有flagへ縮約すると同じ他家の2枚目を見落とす。"""
+        replay = self._replay()
+        five_m = _index("5m")
+
+        def doubled(rows):
+            row = rows[2]  # seat0、赤5mを1枚持つ
+            counts = list(row.expected_counts.counts)
+            counts[five_m] += 1
+            return [
+                rows[0],
+                rows[1],
+                dataclasses.replace(
+                    row,
+                    expected_counts=dataclasses.replace(
+                        row.expected_counts,
+                        counts=tuple(counts),
+                        concealed_size=row.expected_counts.concealed_size + 1,
+                    ),
+                    structural_wait=OpponentStructuralWait(
+                        identity=row.identity,
+                        mask=None,
+                        unavailable_reason=(
+                            StructuralWaitUnavailableReason.UNSTABLE_HAND_SIZE
+                        ),
+                    ),
+                    structural_tenpai=None,
+                    wait_mechanisms=None,
+                    concealed_red_five_counts=(2, 0, 0),
+                ),
+            ]
+
+        changed = _replace_rows(replay, 2, doubled)
+        row = changed.decisions[2].hidden.rows[2]
+        self.assertIsNone(row.structural_wait.mask)
+        self.assertEqual(row.expected_counts.red_five_present, (True, False, False))
+        self.assertEqual(
+            self._stop(fx.riichi_game("g"), replay=changed),
+            "physical_inventory_exceeded",
+        )
+
+    def test_two_reds_in_one_stable_hand_fail_closed_in_the_canonical_builder(
+        self,
+    ) -> None:
+        """stable handの赤5重複は、canonical builderが例外で拒否する。
+
+        runnerは例外を`unexpected_error:ValueError`のSTOPにする。builderを呼ばない
+        unavailable行は、上のinventory検査が実枚数で止める。
+        """
+        events = fx.riichi_game("g")
+        seat0 = ["5m" if tile == "5mr" else tile for tile in fx.RIICHI_HAND]
+        seat1 = ["5mr", "5mr"] + list(fx.PLAIN_HAND_B[2:])
+        events[1] = start_kyoku(hands=[seat0, seat1, PLAIN_HAND_C, PLAIN_HAND_D])
+        with self.assertRaisesRegex(ValueError, "red-five"):
+            _check(events)
+
 
 # ---------------------------------------------------------------------------
 # 情報境界（同じ観測prefixならsnapshotは変わらない）
@@ -1083,6 +1488,34 @@ class InformationBoundaryTests(unittest.TestCase):
         self.assertNotEqual(first.decisions[2].snapshot, second.decisions[2].snapshot)
         self.assertEqual(len(first.decisions[0].snapshot.own_concealed_tiles), 14)
 
+    def test_an_earlier_response_to_the_same_trigger_is_not_visible(self) -> None:
+        """同じtriggerへの先行response（horaかnoneか）は、後続の観測席に見えない。"""
+        base = _multi_ron_game()  # record 7: hora(2)、record 8: hora(3)
+        variant = list(base)
+        variant[7] = none(2)
+        options = {
+            "game_id": "g",
+            "target_seats": _ALL,
+            "record_anchors": True,
+            "include_wait_mechanisms": True,
+            "include_red_five_counts": True,
+        }
+        first = replay_game(base, **options)
+        second = replay_game(variant, **options)
+        later = [
+            [d for d in result.decisions if d.anchor.record_index == 8][0]
+            for result in (first, second)
+        ]
+        self.assertEqual(int(later[0].snapshot.viewer_seat), 3)
+        self.assertEqual(later[0].snapshot, later[1].snapshot)
+        self.assertEqual(later[0].hidden, later[1].hidden)
+        self.assertEqual(later[0].anchor, later[1].anchor)
+        earlier = [
+            [d for d in result.decisions if d.anchor.record_index == 7][0]
+            for result in (first, second)
+        ]
+        self.assertNotEqual(earlier[0].mapped, earlier[1].mapped)
+
 
 # ---------------------------------------------------------------------------
 # 集計とsupportの目安
@@ -1100,6 +1533,7 @@ class AggregateTests(unittest.TestCase):
             target_seats=_ALL,
             record_anchors=True,
             include_wait_mechanisms=True,
+            include_red_five_counts=True,
         )
         total = Hb0Aggregate()
         total.add_game(_game(), records, enumeration, replay)
@@ -1127,7 +1561,21 @@ class AggregateTests(unittest.TestCase):
         categories = value["category_episodes"]
         self.assertEqual(categories["riichi_accepted"]["positive_episodes"], 1)
         self.assertEqual(categories["menzen_non_riichi"]["positive_episodes"], 3)
-        self.assertEqual(value["red_five"]["m"], {"rows": 3, "episodes": 1})
+        # 赤5mはseat0だけが持つ（seat1〜3の判断で3行・1 episode）。
+        self.assertEqual(
+            value["red_five"]["m"],
+            {
+                "holding": {"rows": 3, "episodes": 1, "uuids": 1},
+                "not_holding": {"rows": 15, "episodes": 3, "uuids": 1},
+            },
+        )
+        self.assertEqual(
+            value["red_five"]["p"],
+            {
+                "holding": {"rows": 0, "episodes": 0, "uuids": 0},
+                "not_holding": {"rows": 18, "episodes": 4, "uuids": 1},
+            },
+        )
         self.assertEqual(
             value["decision_slices"],
             {
@@ -1137,11 +1585,48 @@ class AggregateTests(unittest.TestCase):
                 "turn_reach": 1,
             },
         )
+        strata = value["strata"]
+        one = {"rows": 3, "episodes": 1, "uuids": 1}
         self.assertEqual(
-            value["row_strata"]["category_turn"]["riichi_accepted/1-6"], {"positive": 3}
+            strata["category_turn"]["riichi_accepted/1-6"], {"positive": one}
+        )
+        self.assertEqual(strata["target_selected"]["teacher_seat"], {"positive": one})
+        self.assertEqual(strata["target_bot"]["100"], {"positive": one})
+        self.assertEqual(
+            strata["target_bot"]["non_teacher"],
+            {"positive": {"rows": 15, "episodes": 3, "uuids": 1}},
+        )
+        # target席（絶対）: seat0は他3席の判断で3行、seat1〜3は各5行。
+        self.assertEqual(
+            {
+                seat: entry["positive"]["rows"]
+                for seat, entry in strata["target_seat"].items()
+            },
+            {"0": 3, "1": 5, "2": 5, "3": 5},
+        )
+        # 待ち牌区分（正例行のmulti-label）: seat0は3s・6s、seat1はE・S、
+        # seat2はW・N、seat3は5s。
+        self.assertEqual(
+            strata["wait_class"],
+            {
+                "3_7": {"positive": one},
+                "4_6": {"positive": one},
+                "5": {"positive": {"rows": 5, "episodes": 1, "uuids": 1}},
+                "wind": {"positive": {"rows": 10, "episodes": 2, "uuids": 1}},
+            },
         )
         self.assertEqual(
-            value["row_strata"]["target_selected"]["teacher_seat"], {"positive": 3}
+            strata["target_category"]["riichi_accepted"], {"positive": one}
+        )
+        wait = value["surfaces"]["structural_wait"]
+        self.assertEqual((wait["all_rows"], wait["stable_rows"]), (18, 18))
+        self.assertEqual(
+            wait["by_observer_seat"]["0"],
+            {"all_rows": 9, "positive": 9, "negative": 0, "unavailable": 0},
+        )
+        self.assertEqual(
+            value["surfaces"]["hidden_counts_red"]["exact_rows_by_observer_seat"],
+            {"0": 9, "1": 3, "2": 3, "3": 3},
         )
 
     def test_support_guide_thresholds(self) -> None:
@@ -1181,6 +1666,18 @@ class RunnerTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def _replace_raw(self, index: int, data: bytes):
+        """HB0順でindex番目の卓の原本を差し替え、manifestとidentityを合わせる。"""
+        game_id = self.order[index]
+        (self.source / "raw" / "games" / f"{game_id}.jsonl.gz").write_bytes(data)
+        document_path = self.source / "manifest.json"
+        document = json.loads(document_path.read_bytes())
+        for game in document["games"]:
+            if game["game_id"] == game_id:
+                game["log"]["sha256"] = hashlib.sha256(data).hexdigest()
+                game["log"]["bytes"] = len(data)
+        return fx.rewrite_manifest(self.source, fx.encode_manifest(document), document)
+
     def test_run_completes_with_independent_denominators_and_no_uuids(self) -> None:
         document = runner.run_stage(self.source, Stage.HB0_2, _BIG)
         self.assertEqual(document["verdict"], "COMPLETED", document.get("stop_reason"))
@@ -1190,32 +1687,31 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(results["denominators"]["opponent_rows"], 180)
         self.assertEqual(results["riichi_accepted_support"]["positive_uuids"], 10)
         self.assertEqual(document["progress"]["completed_games"], 10)
+        audit = document["audit"]
+        self.assertEqual(audit["stop_phase"], None)
+        self.assertEqual(audit["stopped_game"], None)
+        self.assertEqual(audit["completed_games"]["decisions"], 60)
+        self.assertEqual(audit["completed_games"]["opponent_rows"], 180)
+        self.assertEqual(
+            audit["completed_games"]["decisions_by_observer_seat"],
+            results["denominators"]["decisions_by_observer_seat"],
+        )
+        self.assertEqual(audit["selection"], document["selection"])
         encoded = runner.encode_document(document).decode()
         for game_id in self.order:
             self.assertNotIn(game_id, encoded)
         self.assertNotIn(str(self.source), encoded)
 
     def test_a_bad_game_stops_the_whole_run_without_partial_results(self) -> None:
-        bad = self.order[2]
-        events = fx.riichi_game(bad)
+        events = fx.riichi_game(self.order[2])
         events[6] = tsumo(1, "?")
-        path = self.source / "raw" / "games" / f"{bad}.jsonl.gz"
-        data = fx.gzip_events(events)
-        path.write_bytes(data)
-        document_path = self.source / "manifest.json"
-        document = json.loads(document_path.read_bytes())
-        for game in document["games"]:
-            if game["game_id"] == bad:
-                game["log"]["sha256"] = hashlib.sha256(data).hexdigest()
-                game["log"]["bytes"] = len(data)
-        identity = fx.rewrite_manifest(
-            self.source, fx.encode_manifest(document), document
-        )
+        identity = self._replace_raw(2, fx.gzip_events(events))
         with mock.patch.object(manifest, "EXPECTED", identity):
             result = runner.run_stage(self.source, Stage.HB0_2, _BIG)
         self.assertEqual(result["verdict"], "STOP")
         self.assertEqual(result["stop_reason"], "validation_masked_or_missing_tsumo")
         self.assertNotIn("results", result)
+        self.assertNotIn("selection", result)
         self.assertEqual(
             result["progress"],
             {
@@ -1223,6 +1719,85 @@ class RunnerTests(unittest.TestCase):
                 "started_games": 3,
                 "completed_games": 2,
                 "not_started_games": 7,
+            },
+        )
+        # R4: 列挙後の照合で止まった卓は、独立列挙の分母を拒否分として残す。
+        audit = result["audit"]
+        self.assertEqual(audit["use"], "audit_only_not_for_rates_or_go")
+        self.assertEqual(audit["stop_phase"], "check")
+        self.assertEqual(audit["selection"]["planned_games"], 10)
+        self.assertEqual(
+            audit["selection"]["selection_digest"], identity.prefix10_digest
+        )
+        self.assertEqual(
+            audit["completed_games"],
+            {
+                "games": 2,
+                "rounds": 2,
+                "decisions": 12,
+                "opponent_rows": 36,
+                "decisions_by_observer_seat": {"0": 6, "1": 2, "2": 2, "3": 2},
+            },
+        )
+        self.assertEqual(
+            audit["stopped_game"],
+            {
+                "position_in_plan": 3,
+                "denominators_known": True,
+                "enumerated": {
+                    "games": 1,
+                    "rounds": 1,
+                    "decisions": 6,
+                    "opponent_rows": 18,
+                    "decisions_by_observer_seat": {"0": 3, "1": 1, "2": 1, "3": 1},
+                },
+            },
+        )
+        self.assertEqual(
+            audit["unknown"],
+            {
+                "selection_unknown": False,
+                "not_started_games": 7,
+                "stopped_game_denominators": False,
+            },
+        )
+
+    def test_a_game_that_cannot_be_enumerated_leaves_its_denominator_unknown(
+        self,
+    ) -> None:
+        original = (
+            self.source / "raw" / "games" / f"{self.order[4]}.jsonl.gz"
+        ).read_bytes()
+        identity = self._replace_raw(4, original[:-8])  # gzip切断
+        with mock.patch.object(manifest, "EXPECTED", identity):
+            result = runner.run_stage(self.source, Stage.HB0_2, _BIG)
+        self.assertEqual(result["stop_reason"], "gzip_truncated")
+        audit = result["audit"]
+        self.assertEqual(audit["stop_phase"], "read")
+        self.assertEqual(audit["completed_games"]["games"], 4)
+        self.assertEqual(
+            audit["stopped_game"],
+            {"position_in_plan": 5, "denominators_known": False, "enumerated": None},
+        )
+        self.assertEqual(audit["unknown"]["not_started_games"], 5)
+        self.assertTrue(audit["unknown"]["stopped_game_denominators"])
+
+    def test_a_manifest_stop_leaves_everything_unknown(self) -> None:
+        wrong = dataclasses.replace(self.identity, manifest_sha256="0" * 64)
+        with mock.patch.object(manifest, "EXPECTED", wrong):
+            result = runner.run_stage(self.source, Stage.HB0_2, _BIG)
+        self.assertEqual(result["verdict"], "STOP")
+        audit = result["audit"]
+        self.assertEqual(audit["stop_phase"], "manifest")
+        self.assertIsNone(audit["selection"])
+        self.assertIsNone(audit["stopped_game"])
+        self.assertEqual(audit["completed_games"]["games"], 0)
+        self.assertEqual(
+            audit["unknown"],
+            {
+                "selection_unknown": True,
+                "not_started_games": None,
+                "stopped_game_denominators": False,
             },
         )
 
