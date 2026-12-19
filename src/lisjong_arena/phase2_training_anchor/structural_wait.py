@@ -137,9 +137,138 @@ def structural_wait_for_hand(
     )
 
 
+WAIT_MECHANISM_NAMES = (
+    "tanki",
+    "shanpon",
+    "kanchan",
+    "penchan",
+    "ryanmen_low_side",
+    "ryanmen_high_side",
+    "kokushi",
+)
+"""`OpponentWaitMechanisms`のfield順。lisjong `HandBelief`のmechanism table順と同じ。"""
+
+_MECHANISM_RAW_FIELDS = {
+    "tanki": "tanki_wait_probability_raw",
+    "shanpon": "shanpon_wait_probability_raw",
+    "kanchan": "kanchan_wait_probability_raw",
+    "penchan": "penchan_wait_probability_raw",
+    "ryanmen_low_side": "ryanmen_low_side_probability_raw",
+    "ryanmen_high_side": "ryanmen_high_side_probability_raw",
+    "kokushi": "kokushi_wait_probability_raw",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class OpponentWaitMechanisms:
+    """1 opponentのexact structural waitを、7つのwait mechanismへ分けたbinary table。
+
+    lisjong-arena#647 HB0のopt-in診断専用である。意味はlisjong
+    `exact_hand_belief_with_waits()`のmechanism tableをそのまま使い、Arenaでは
+    再定義しない（七対子の待ちは`tanki`、国士の待ちは`kokushi`、両面は待ち牌の
+    rankが元のtaatsuより低い側か高い側か）。multi-labelであり、同じ牌種が複数の
+    mechanismで1になってよい。各tableは34 base tile kindの0 / 1で、7 tableの
+    論理和は同じhandの`OpponentStructuralWait.mask`と一致する（作成側で検査する）。
+    既存のstructural wait targetやschemaには含めない。
+    """
+
+    identity: OpponentIdentity
+    tanki: tuple[int, ...]
+    shanpon: tuple[int, ...]
+    kanchan: tuple[int, ...]
+    penchan: tuple[int, ...]
+    ryanmen_low_side: tuple[int, ...]
+    ryanmen_high_side: tuple[int, ...]
+    kokushi: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.identity, OpponentIdentity):
+            raise TypeError("identity must be an OpponentIdentity")
+        for name in WAIT_MECHANISM_NAMES:
+            table = getattr(self, name)
+            if type(table) is not tuple or len(table) != TILE_TYPE_COUNT:
+                raise ValueError(
+                    f"{name} must be a tuple of exactly {TILE_TYPE_COUNT} values"
+                )
+            for value in table:
+                if type(value) is not int or value not in (0, 1):
+                    raise ValueError(f"{name} values must be exactly 0 or 1")
+
+    def union(self) -> tuple[int, ...]:
+        """7 mechanismの論理和（34 base tile kind）。"""
+        return tuple(
+            1 if any(getattr(self, name)[index] for name in WAIT_MECHANISM_NAMES) else 0
+            for index in range(TILE_TYPE_COUNT)
+        )
+
+
+def _binary_table(raw_table: object, name: str) -> tuple[int, ...]:
+    """exact builderのraw table（0 / SCALE）を0 / 1へ変換する。それ以外は拒否する。"""
+    if raw_table is None:
+        raise ValueError(f"exact structural wait ground truth must provide {name}")
+    values = tuple(raw_table)
+    if len(values) != TILE_TYPE_COUNT:
+        raise ValueError(f"{name} must contain exactly {TILE_TYPE_COUNT} values")
+    for raw in values:
+        if type(raw) is not int or raw not in (0, SCALE):
+            raise ValueError(
+                f"exact structural wait ground truth {name} must be binary 0 / SCALE"
+            )
+    return tuple(1 if raw == SCALE else 0 for raw in values)
+
+
+def structural_wait_with_mechanisms_for_hand(
+    identity: OpponentIdentity,
+    concealed_tiles: tuple,
+    own_melds: tuple,
+) -> tuple[OpponentStructuralWait, OpponentWaitMechanisms | None]:
+    """structural wait maskと7 mechanism tableを、builderの1回の呼び出しから作る。
+
+    lisjong-arena#647 HB0のopt-in診断である。stable 13-equivalentでないhandは
+    `structural_wait_for_hand()`と同じreason codeのunavailableで、mechanismは
+    `None`にする。stableなhandでは、wait / mechanismのraw値がすべて0 / SCALEで
+    あること、7 tableがそろっていること、7 tableの論理和がwait maskと一致する
+    ことを検査し、満たさなければ`ValueError`をそのまま伝播させる。
+    `structural_wait_for_hand()`の挙動は変えない。
+    """
+    structural_size = len(concealed_tiles) + _MELD_STRUCTURAL_EQUIVALENT_COUNT * len(
+        own_melds
+    )
+    if structural_size != _STABLE_EQUIVALENT_TILE_COUNT:
+        return (
+            OpponentStructuralWait(
+                identity=identity,
+                mask=None,
+                unavailable_reason=StructuralWaitUnavailableReason.UNSTABLE_HAND_SIZE,
+            ),
+            None,
+        )
+
+    belief = exact_hand_belief_with_waits(concealed_tiles, own_melds)
+    mask = _binary_table(belief.wait_probability_raw, "wait_probability_raw")
+    mechanisms = OpponentWaitMechanisms(
+        identity=identity,
+        **{
+            name: _binary_table(getattr(belief, field), field)
+            for name, field in _MECHANISM_RAW_FIELDS.items()
+        },
+    )
+    if mechanisms.union() != mask:
+        raise ValueError(
+            "the union of the wait mechanism tables must equal the structural wait mask"
+        )
+    return (
+        OpponentStructuralWait(identity=identity, mask=mask, unavailable_reason=None),
+        mechanisms,
+    )
+
+
 __all__ = [
+    "WAIT_MECHANISM_NAMES",
     "OpponentIdentity",
     "OpponentStructuralWait",
+    "OpponentWaitMechanisms",
     "StructuralWaitUnavailableReason",
     "structural_wait_for_hand",
+    "structural_wait_with_mechanisms_for_hand",
 ]

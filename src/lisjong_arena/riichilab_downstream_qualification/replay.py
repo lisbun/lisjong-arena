@@ -98,13 +98,41 @@ _REPEATABLE_RESPONSE_TYPES = frozenset({"hora", "none"})
 
 
 @dataclass(frozen=True, slots=True)
+class DecisionAnchor:
+    """decisionをraw record位置へ結び付けるopt-in metadata（lisjong-arena#647 HB0）。
+
+    `replay_game(..., record_anchors=True)`のときだけ、freezeの時点でreplay loop
+    自身のcounterから採取する。player-safe snapshotやhidden truthの値は変えない。
+
+    - `round_ordinal`: そのgameで何番目の`start_kyoku`の局か（0始まり）。
+    - `record_index`: 行動eventが`events`の何番目か（0始まり）。
+    - `actor`: decisionを行ったseat（= viewer）。
+    - `applied_prefix_length`: freeze時点でseat stateへ適用済みのrecord数。
+      同じtriggerへの`hora` / `none`は適用を遅延させるため、multi-ronや連続する
+      `none`の後続responseは先行responseと同じ値になる。
+    - `response_batch_start`: CALL_RESPONSEのとき、同じtriggerへのresponse
+      batchの先頭record位置（= `applied_prefix_length`）。それ以外は`None`。
+    """
+
+    round_ordinal: int
+    record_index: int
+    actor: Seat
+    applied_prefix_length: int
+    response_batch_start: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class ObservedDecision:
-    """1件のtarget-bot decision point。"""
+    """1件のtarget-bot decision point。
+
+    `anchor`は`record_anchors=True`のときだけ設定され、既定は`None`である。
+    """
 
     bot_id: int
     snapshot: PlayerSafeDecisionSnapshot
     mapped: MappedAction
     hidden: HiddenStateTruth
+    anchor: DecisionAnchor | None = None
 
     @property
     def viewer_seat(self) -> Seat:
@@ -188,12 +216,22 @@ def replay_game(
     *,
     game_id: str,
     target_seats: Mapping[Seat, int],
+    record_anchors: bool = False,
+    include_wait_mechanisms: bool = False,
 ) -> GameReplayResult:
     """1 raw gameをforward replayし、target seatのdecisionを収集する。
 
     `target_seats`はseat -> bot_idであり、shared gameでは複数entryを持つ。
     raw gameはtarget bot数にかかわらず1回だけ処理する。
+
+    `record_anchors` / `include_wait_mechanisms`はlisjong-arena#647 HB0の
+    opt-inである（`DecisionAnchor`、`HiddenOpponentRow.wait_mechanisms`）。
+    既定のFalseでは、従来の挙動と結果をそのまま保つ。
     """
+    if type(record_anchors) is not bool:
+        raise TypeError("record_anchors must be a bool")
+    if type(include_wait_mechanisms) is not bool:
+        raise TypeError("include_wait_mechanisms must be a bool")
     for seat in target_seats:
         if not isinstance(seat, Seat):
             raise TypeError("target_seats keys must be Seat values")
@@ -208,7 +246,7 @@ def replay_game(
     deferred: list[tuple] = []
 
     try:
-        for event in events:
+        for record_index, event in enumerate(events):
             kind = event_type(event)
             # tsumo牌はprojectionより先に検証する。projectionは他家のdraw牌を
             # 読まないため、masked drawをここで先にfail closedにしないと、
@@ -253,6 +291,20 @@ def replay_game(
                         snapshot = state.snapshot(decision_kind)
                         if not _public_views_agree(seat_states):
                             consistency_failures += 1
+                        anchor = None
+                        if record_anchors:
+                            applied = record_index - len(deferred)
+                            anchor = DecisionAnchor(
+                                round_ordinal=rounds - 1,
+                                record_index=record_index,
+                                actor=actor,
+                                applied_prefix_length=applied,
+                                response_batch_start=(
+                                    applied
+                                    if decision_kind is DecisionKind.CALL_RESPONSE
+                                    else None
+                                ),
+                            )
                         decisions.append(
                             ObservedDecision(
                                 bot_id=target_seats[actor],
@@ -264,7 +316,12 @@ def replay_game(
                                     trigger=_current_trigger(trigger, actor),
                                     decision_kind=decision_kind,
                                 ),
-                                hidden=join_hidden_state_truth(seat_states, snapshot),
+                                hidden=join_hidden_state_truth(
+                                    seat_states,
+                                    snapshot,
+                                    include_wait_mechanisms=include_wait_mechanisms,
+                                ),
+                                anchor=anchor,
                             )
                         )
             elif pending is not None and kind not in _INTERLEAVABLE_EVENT_TYPES:
@@ -434,4 +491,4 @@ def _advance_context(
     return (pending, trigger)
 
 
-__all__ = ["GameReplayResult", "ObservedDecision", "replay_game"]
+__all__ = ["DecisionAnchor", "GameReplayResult", "ObservedDecision", "replay_game"]

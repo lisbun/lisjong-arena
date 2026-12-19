@@ -245,6 +245,17 @@ decision単位のmapping不能           -> unsupported reasonとして計上す
 unsupported gameが1件でもあれば、両surfaceともQUALIFIEDにはなりません。成功分だけを採って
 QUALIFIEDへ寄せる経路はありません。
 
+## #647 HB0専用のopt-in
+
+`replay_game(..., record_anchors=..., include_wait_mechanisms=...)`と
+`join_hidden_state_truth(..., include_wait_mechanisms=...)`は、
+[HB0 adapter](riichilab-hb0-feasibility.md)だけが使うopt-inです。どちらも既定はFalseです。
+既定のままなら、`ObservedDecision.anchor`と`HiddenOpponentRow.wait_mechanisms`は`None`になり、
+本qualificationの挙動・出力・reportは変わりません。
+
+- 回帰testの固定対象：既存fixtureのreplay結果と#203 reportのdigest
+- 本qualificationのrunnerはopt-inを使いません
+
 ## Operator flow (post-merge only)
 
 以下はPR merge後にoperatorがlocalで実行する想定です。本PR / CIではlive commandを実行せず、

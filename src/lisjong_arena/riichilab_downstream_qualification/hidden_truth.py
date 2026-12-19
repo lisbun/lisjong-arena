@@ -37,6 +37,10 @@ from lisjong.belief import TILE_TYPE_COUNT, tile_type_index, wind_for_seat
 from lisjong.policy_contract.meld import MeldKind, PublicMeld
 from lisjong.policy_contract.seat import Seat
 
+from lisjong_arena.phase2_training_anchor.structural_wait import (
+    OpponentWaitMechanisms,
+    structural_wait_with_mechanisms_for_hand,
+)
 from lisjong_arena.phase2_training_anchor.training_labels import (
     OPPONENT_COUNT,
     OpponentExpectedCounts,
@@ -63,6 +67,10 @@ class HiddenOpponentRow:
 
     `structural_tenpai`は`structural_wait`のmaskからのみ導出する。maskが
     unavailableな場合は`None`であり、「非聴牌」と混同しない。
+
+    `wait_mechanisms`はlisjong-arena#647 HB0のopt-in診断だけが設定する
+    （`join_hidden_state_truth(..., include_wait_mechanisms=True)`）。既定は
+    `None`で、#203の集計・reportには使わない。
     """
 
     expected_counts: OpponentExpectedCounts
@@ -70,6 +78,7 @@ class HiddenOpponentRow:
     structural_tenpai: bool | None
     meld_count: int
     open_meld_count: int
+    wait_mechanisms: OpponentWaitMechanisms | None = None
 
     @property
     def identity(self) -> OpponentIdentity:
@@ -175,12 +184,21 @@ def _open_meld_count(melds: tuple[PublicMeld, ...]) -> int:
 def join_hidden_state_truth(
     seat_states: tuple[PlayerSafeRoundState, ...],
     snapshot: PlayerSafeDecisionSnapshot,
+    *,
+    include_wait_mechanisms: bool = False,
 ) -> HiddenStateTruth:
     """完成済みplayer-safe snapshotへ、同じdecision時点のhidden truthをjoinする。
 
     `seat_states`はこのdecision時点の4 seat分のstateである。viewer側の
     snapshotは既にfreeze済みであり、この関数はsnapshotを変更しない。
+
+    `include_wait_mechanisms=True`はlisjong-arena#647 HB0のopt-in診断である。
+    各rowのstructural waitを、同じbuilder呼び出しから7 mechanism tableと一緒に
+    作る（maskとunavailable reasonは既定と同じ値になる）。既定では従来どおり
+    `structural_wait_for_hand()`だけを使い、`wait_mechanisms`は`None`のままにする。
     """
+    if type(include_wait_mechanisms) is not bool:
+        raise TypeError("include_wait_mechanisms must be a bool")
     if not isinstance(snapshot, PlayerSafeDecisionSnapshot):
         raise TypeError("snapshot must be a PlayerSafeDecisionSnapshot")
     if len(seat_states) != _SEAT_COUNT:
@@ -202,7 +220,13 @@ def join_hidden_state_truth(
         )
         concealed = state.own_concealed_tiles
         melds = state.own_melds
-        structural_wait = structural_wait_for_hand(identity, concealed, melds)
+        if include_wait_mechanisms:
+            structural_wait, wait_mechanisms = structural_wait_with_mechanisms_for_hand(
+                identity, concealed, melds
+            )
+        else:
+            structural_wait = structural_wait_for_hand(identity, concealed, melds)
+            wait_mechanisms = None
         rows.append(
             HiddenOpponentRow(
                 expected_counts=expected_counts_for_concealed_hand(identity, concealed),
@@ -212,6 +236,7 @@ def join_hidden_state_truth(
                 else any(structural_wait.mask),
                 meld_count=len(melds),
                 open_meld_count=_open_meld_count(melds),
+                wait_mechanisms=wait_mechanisms,
             )
         )
     rows.sort(key=lambda row: row.identity.viewer_relative_offset)
