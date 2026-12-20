@@ -811,7 +811,16 @@ def _service_stdout(plan_sha256: str, *, hold=False, tamper=None) -> bytes:
         "verdict": verdict["verdict"],
         "stop_reason": None,
         "hold_reasons": verdict["hold_reasons"],
-        "checks": {"preflight_pass": True},
+        "checks": {
+            "limits_live_before_input": True,
+            "network_only_lo": True,
+            "environment_identity": True,
+            "preflight_pass": True,
+            "run_completed_and_consistent": True,
+        },
+        "watch": {"ticks": 100, "latched": None},
+        "resources": {"cpu_usage_usec": 1, "memory_peak": 1, "memory_swap_peak": 0},
+        "elapsed_at_record": 10.0,
         "phases": {
             "preflight": {"start": 1.0, "end": 2.0, "exit": 0},
             "run": {"start": 2.0, "end": 9.0, "exit": 0},
@@ -1358,6 +1367,28 @@ class StartAndAcceptTests(unittest.TestCase):
         )
         self.assertEqual(again.started, 0)
 
+    def test_cpu_spent_after_the_service_ended_makes_the_acceptance_invalid(
+        self,
+    ) -> None:
+        calls = {"n": 0}
+
+        def usage():
+            calls["n"] += 1
+            # the first reading is the baseline; later ones include parsing and writing
+            cpu = 0.0 if calls["n"] == 1 else 25.0
+            return {
+                "cpu_seconds": cpu,
+                "max_rss_bytes": 30 * launch.MIB,
+                "children_max_rss_bytes": 0,
+            }
+
+        with mock.patch.object(launch, "outer_usage", side_effect=usage):
+            acceptance = launch.start_and_accept(self.data, self.sha, self._systemd())
+        self.assertEqual(acceptance["verdict"], "INVALID")
+        self.assertIn("outer_cpu_over_limit_final", acceptance["reasons"])
+        evidence = self.base / "launch"
+        self.assertTrue((evidence / "acceptance.late.json").exists())
+
     def test_failed_unit_is_invalid(self) -> None:
         acceptance = launch.start_and_accept(
             self.data, self.sha, self._systemd(result="exit-code", status="2")
@@ -1526,6 +1557,75 @@ class FakeRunnerTests(unittest.TestCase):
             launch.synthetic_selection(),
         )
         self.assertEqual(verdict["verdict"], "PASS")
+
+
+class AcceptanceBudgetTests(unittest.TestCase):
+    """R2: the accept budget covers parsing, writing and the independent field checks."""
+
+    setUp = AcceptanceTests.setUp
+    _evaluate = AcceptanceTests._evaluate
+
+    def test_launch_record_fields_are_checked_independently(self) -> None:
+        cases = {
+            "launch_check_failed": lambda r: r["checks"].update(
+                environment_identity=False
+            ),
+            "launch_watch_latched": lambda r: r["watch"].update(latched="deadline"),
+            "launch_unknown_key": lambda r: r.update(free_text="x"),
+            "launch_kind_mismatch": lambda r: r.update(kind="rehearsal"),
+            "launch_checks_not_bool": lambda r: r["checks"].update(preflight_pass=1),
+            "launch_elapsed_invalid": lambda r: r.update(elapsed_at_record=9999.0),
+        }
+        for reason, tamper in cases.items():
+            with self.subTest(reason=reason):
+                acceptance = self._evaluate(
+                    stdout=_service_stdout(self.sha, tamper=tamper)
+                )
+                self.assertEqual(acceptance["verdict"], "INVALID")
+                self.assertIn(f"records:{reason}", acceptance["reasons"])
+
+    def test_final_counters_taken_after_the_last_step_can_only_worsen(self) -> None:
+        good = self._evaluate()
+        base = {
+            "start_exit": 0,
+            "accept_elapsed": 2.0,
+            "total_elapsed": 400.0,
+            "cpu_seconds": 1.0,
+            "max_rss_bytes": 30 * launch.MIB,
+            "clock_ok": True,
+        }
+        self.assertEqual(
+            launch.apply_final_budget(good, base, self.limits)["verdict"], "ACCEPTED"
+        )
+        worse = {
+            "accept_elapsed": launch.ACCEPT_WALL_LIMIT + 0.1,
+            "total_elapsed": launch.total_wall_limit(self.limits) + 0.1,
+            "cpu_seconds": launch.OUTER_CPU_LIMIT + 0.1,
+            "max_rss_bytes": launch.OUTER_RSS_LIMIT + 1,
+            "clock_ok": False,
+            "start_exit": 1,
+        }
+        for name, value in worse.items():
+            with self.subTest(name=name):
+                result = launch.apply_final_budget(
+                    good, base | {name: value}, self.limits
+                )
+                self.assertEqual(result["verdict"], "INVALID")
+        self.assertEqual(
+            launch.apply_final_budget(good, {}, self.limits)["verdict"], "INVALID"
+        )
+
+    def test_systemctl_calls_are_bounded_in_time_and_output(self) -> None:
+        systemd = launch.Systemd()
+        self.assertEqual(
+            _stop(self, systemd.run, ["sleep", "10"], 1.0), "systemctl_timeout"
+        )
+        with mock.patch.object(launch, "SYSTEMCTL_OUTPUT_CAP", 1024):
+            self.assertEqual(
+                _stop(self, systemd.run, ["yes"], 10.0), "systemctl_output_over_cap"
+            )
+        done = systemd.run(["echo", "ok"], 5.0)
+        self.assertEqual((done.returncode, done.stdout), (0, "ok\n"))
 
 
 class IsolationProbeTests(unittest.TestCase):

@@ -200,6 +200,7 @@ REHEARSAL_CPU_LIMIT = 300.0
 REHEARSAL_OUTER_CPU_RLIMIT = 120
 SMALL_FILE_CAP = 1 * MIB  # plan, latch, acceptance
 TICK = 0.5
+SYSTEMCTL_OUTPUT_CAP = 64 * 1024  # bytes of stdout or stderr of one systemctl call
 MAX_GAP = 5.0
 MAX_SUSPEND = 1.0
 MAX_UTC_STEP = 30.0
@@ -2514,12 +2515,61 @@ class Systemd:
     """`systemctl --user` / `systemd-run --user` with bounded time and output."""
 
     def run(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess:
-        return subprocess.run(
+        """Run with a hard wall deadline and at most SYSTEMCTL_OUTPUT_CAP bytes of output.
+
+        Exceeding either kills the child and is a Stop: a call never outlives the time
+        its caller has left, and its output never grows without bound.
+        """
+        import selectors
+
+        limit = max(timeout, 1.0)
+        process = subprocess.Popen(
             argv,
-            capture_output=True,
-            text=True,
-            timeout=max(timeout, 1.0),
             stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ, "out")
+        selector.register(process.stderr, selectors.EVENT_READ, "err")
+        chunks = {"out": bytearray(), "err": bytearray()}
+        end = time.monotonic() + limit
+        failure = None
+        try:
+            while selector.get_map():
+                left = end - time.monotonic()
+                if left <= 0:
+                    failure = "systemctl_timeout"
+                    break
+                for key, _ in selector.select(min(left, 0.2)):
+                    data = os.read(key.fileobj.fileno(), 65536)
+                    if not data:
+                        selector.unregister(key.fileobj)
+                        continue
+                    chunks[key.data] += data
+                    if len(chunks[key.data]) > SYSTEMCTL_OUTPUT_CAP:
+                        failure = "systemctl_output_over_cap"
+                        break
+                if failure:
+                    break
+            if failure is None:
+                process.wait(timeout=max(end - time.monotonic(), 0.1))
+        except subprocess.TimeoutExpired:
+            failure = "systemctl_timeout"
+        finally:
+            selector.close()
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            process.stdout.close()
+            process.stderr.close()
+        if failure:
+            raise Stop(failure)
+        return subprocess.CompletedProcess(
+            argv,
+            process.returncode,
+            chunks["out"].decode("utf-8", "replace"),
+            chunks["err"].decode("utf-8", "replace"),
         )
 
     def show(self, unit: str, names=SHOW_PROPERTIES, timeout: float = 10.0) -> dict:
@@ -2532,9 +2582,14 @@ class Systemd:
         )
 
     def stop(self, unit: str, timeout: float = 20.0) -> int:
-        """Stop the unit, then forget a failed result so that systemd unloads it."""
+        """Stop the unit, then forget a failed result so that systemd unloads it.
+
+        The two calls share `timeout`; whether the unit is gone is judged from `show`.
+        """
+        begin = time.monotonic()
         code = self.run(["systemctl", "--user", "stop", unit], timeout).returncode
-        self.run(["systemctl", "--user", "reset-failed", unit], 10.0)
+        left = max(timeout - (time.monotonic() - begin), 1.0)
+        self.run(["systemctl", "--user", "reset-failed", unit], left)
         return code
 
     def cgroup(self, control_group: str) -> Path:
@@ -2627,6 +2682,86 @@ def on_mains() -> bool:
     supplies = sorted(power.iterdir()) if power.is_dir() else []
     mains = [p for p in supplies if read_text(p / "type") == "Mains"]
     return any(read_text(p / "online") == "1" for p in mains)
+
+
+LAUNCH_KEYS = frozenset(
+    (
+        "schema", "plan_sha256", "invocation_id", "kind", "verdict", "stop_reason",
+        "hold_reasons", "coverage", "checks", "phases", "warnings", "watch",
+        "resources", "elapsed_at_record", "preflight_sha256", "run_summary_sha256",
+        "run_output_sha256", "unit", "probe",
+    )
+)  # fmt: skip
+
+
+def launch_fields_problem(launch: dict, plan: dict, isolation_only: bool) -> str | None:
+    """Independent check of the launch record's own fields (None when sound).
+
+    A launch record that says PASS / HOLD must show every check true, no latched watch,
+    the plan's kind and finite, ordered phase times. Unknown keys are refused.
+    """
+    if not set(launch) <= LAUNCH_KEYS:
+        return "launch_unknown_key"
+    if launch.get("kind") != plan["kind"]:
+        return "launch_kind_mismatch"
+    checks = launch.get("checks")
+    if (
+        type(checks) is not dict
+        or not checks
+        or not all(type(v) is bool for v in checks.values())
+    ):
+        return "launch_checks_not_bool"
+    required = {"limits_live_before_input", "network_only_lo"}
+    if not isolation_only:
+        required |= {
+            "environment_identity",
+            "preflight_pass",
+            "run_completed_and_consistent",
+        }
+    if not required <= set(checks) or not all(checks.values()):
+        return "launch_check_failed"
+    watch = launch.get("watch")
+    if type(watch) is not dict or watch.get("latched") is not None:
+        return "launch_watch_latched"
+    elapsed = launch.get("elapsed_at_record")
+    if (
+        type(elapsed) not in (int, float)
+        or not 0 <= elapsed < plan_limits(plan).self_stop_deadline
+    ):
+        return "launch_elapsed_invalid"
+    phases = launch.get("phases")
+    if type(phases) is not dict:
+        return "launch_phases_invalid"
+    return None
+
+
+def total_wall_limit(limits: Limits) -> float:
+    """start + the service's own limit + the wait margin + accept, in RAW seconds."""
+    return (
+        START_WALL_LIMIT + limits.service_wall_limit + WAIT_MARGIN + ACCEPT_WALL_LIMIT
+    )
+
+
+def apply_final_budget(acceptance: dict, final: dict, limits: Limits) -> dict:
+    """Judge the counters taken after the last step; only ever worsens the verdict."""
+    reasons = []
+    if final.get("accept_elapsed", ACCEPT_WALL_LIMIT + 1) > ACCEPT_WALL_LIMIT:
+        reasons.append("accept_over_time_final")
+    if final.get("total_elapsed", math.inf) > total_wall_limit(limits):
+        reasons.append("total_wall_over_limit")
+    if final.get("cpu_seconds", math.inf) > OUTER_CPU_LIMIT:
+        reasons.append("outer_cpu_over_limit_final")
+    if final.get("max_rss_bytes", math.inf) > OUTER_RSS_LIMIT:
+        reasons.append("outer_memory_over_limit_final")
+    if final.get("clock_ok") is not True:
+        reasons.append("outer_clock_invalid_final")
+    if final.get("start_exit") != 0:
+        reasons.append("start_exit_nonzero")
+    result = dict(acceptance, outer=final)
+    if reasons:
+        result["verdict"] = "INVALID"
+        result["reasons"] = [*acceptance["reasons"], *reasons]
+    return result
 
 
 def evaluate_acceptance(
@@ -2786,10 +2921,13 @@ def evaluate_acceptance(
                 and launch.get("stop_reason") is None,
                 "launch_not_pass",
             )
-            if (
+            isolation_only = (
                 plan["kind"] == "rehearsal"
                 and PROBE_PLAN[plan["probe"]][2] == "isolation"
-            ):
+            )
+            problem = launch_fields_problem(launch, plan, isolation_only)
+            require(problem is None, problem or "launch_invalid")
+            if isolation_only:
                 require(
                     frames["preflight"] is None and frames["run"] is None,
                     "frame_sequence_invalid",
@@ -2933,6 +3071,23 @@ def start_and_accept(
     evidence = latch(plan, plan_bytes, plan_sha256, origin["utc"])
 
     outer: dict = {}
+
+    def outer_final() -> dict:
+        """Counters at this very moment: nothing is fixed before the last step."""
+        usage = outer_usage()
+        now = elapsed()
+        outer.update(
+            cpu_seconds=round(usage["cpu_seconds"] - usage_before["cpu_seconds"], 3),
+            max_rss_bytes=usage["max_rss_bytes"],
+            children_max_rss_bytes=usage["children_max_rss_bytes"],
+            accept_elapsed=round(now - end_mark["t"], 3),
+            total_elapsed=round(now, 3),
+            clock_ok=clock_ok,
+            clock=clock.summary(),
+        )
+        return dict(outer)
+
+    end_mark = {"t": 0.0}
     try:
         argv = unit_argv(plan, plan_sha256)
         remaining = START_WALL_LIMIT - elapsed()
@@ -2953,13 +3108,20 @@ def start_and_accept(
                 break
             time.sleep(TICK)
         end_elapsed = elapsed()
+        end_mark["t"] = end_elapsed
         outer["service_observed_seconds"] = round(end_elapsed - start_elapsed, 3)
 
-        properties = systemd.show(service)
+        def left() -> float:
+            """Seconds of the accept budget that remain (never below one second)."""
+            return max(ACCEPT_WALL_LIMIT - (elapsed() - end_elapsed), 1.0)
+
+        properties = systemd.show(service, timeout=min(10.0, left()))
         group = systemd.cgroup(properties.get("ControlGroup") or "/missing")
         snapshot = cgroup_snapshot(group) if group.is_dir() else None
-        stop_code = systemd.stop(service)
-        after_stop = systemd.show(service, ("LoadState", "ActiveState"))
+        stop_code = systemd.stop(service, min(20.0, left()))
+        after_stop = systemd.show(
+            service, ("LoadState", "ActiveState"), timeout=min(10.0, left())
+        )
         files = sorted(os.listdir(evidence))
         try:
             stdout = _read_bounded(
@@ -2971,16 +3133,6 @@ def start_and_accept(
             stderr_size = os.lstat(evidence / "service.err").st_size
         except OSError:
             stderr_size = None
-        usage = outer_usage()
-        outer.update(
-            cpu_seconds=round(usage["cpu_seconds"] - usage_before["cpu_seconds"], 3),
-            max_rss_bytes=usage["max_rss_bytes"],
-            children_max_rss_bytes=usage["children_max_rss_bytes"],
-            accept_elapsed=round(elapsed() - end_elapsed, 3),
-            total_elapsed=round(elapsed(), 3),
-            clock_ok=clock_ok,
-            clock=clock.summary(),
-        )
         acceptance = evaluate_acceptance(
             plan=plan,
             plan_sha256=plan_sha256,
@@ -2991,8 +3143,11 @@ def start_and_accept(
             files=files,
             stdout=stdout,
             stderr_size=stderr_size,
-            outer=outer,
+            outer=outer_final(),
         )
+        # Parsing, the coverage re-validation and building the record are inside the
+        # measurement: it is taken after evaluate_acceptance returns and judged again.
+        acceptance = apply_final_budget(acceptance, outer_final(), limits)
     except Exception as error:  # noqa: BLE001 - recorded as a fixed code, never retried
         code = error.reason if isinstance(error, Stop) else type(error).__name__.lower()
         try:
@@ -3015,8 +3170,26 @@ def start_and_accept(
             "outer": outer,
         }
     if write_acceptance:
-        _write_exclusive(evidence / "acceptance.json", canonical(acceptance))
+        payload = canonical(acceptance)
+        _write_exclusive(evidence / "acceptance.json", payload)
         _fsync_dir(evidence)
+        # The write and fsync are part of the accept budget. acceptance.json cannot be
+        # rewritten, so a late write is recorded next to it and decides the result.
+        final = outer_final()
+        late = (
+            final["accept_elapsed"] > ACCEPT_WALL_LIMIT
+            or final["total_elapsed"] > total_wall_limit(limits)
+            or final["cpu_seconds"] > OUTER_CPU_LIMIT
+            or not clock_ok
+        )
+        if late:
+            _write_exclusive(
+                evidence / "acceptance.late.json",
+                canonical({"schema": ACCEPTANCE_SCHEMA, "late": final}),
+            )
+            _fsync_dir(evidence)
+            acceptance = dict(acceptance, verdict="INVALID")
+            acceptance["reasons"] = [*acceptance["reasons"], "accept_written_late"]
     return acceptance
 
 
