@@ -355,6 +355,20 @@ def encode_frame(kind: str, payload: bytes) -> bytes:
     return header + payload + b"\n"
 
 
+def first_frame(data: bytes) -> tuple[str, bytes]:
+    """The first frame alone, fully verified, whatever follows it (or fails to parse)."""
+    end = data.find(b"\n", 0, FRAME_HEADER_MAX + 1)
+    require(end >= 0, "begin_invalid")
+    match = _FRAME_HEADER.fullmatch(data[:end])
+    require(match is not None, "begin_invalid")
+    start = end + 1
+    stop = start + int(match.group(2))
+    require(stop + 1 <= len(data) and data[stop : stop + 1] == b"\n", "begin_invalid")
+    payload = data[start:stop]
+    require(sha256_hex(payload) == match.group(3).decode("ascii"), "begin_invalid")
+    return match.group(1).decode("ascii"), payload
+
+
 def parse_frames(data: bytes) -> list[tuple[str, bytes]]:
     """Every byte of the stdout file belongs to exactly one complete frame, in order."""
     frames = []
@@ -606,6 +620,7 @@ DECISION_SLICES = frozenset(
         "turn_kakan",
         "turn_reach",
         "turn_hora",
+        "turn_ryukyoku",  # kyushukyuhai, recorded by the adapter as a turn decision
     }
     | {f"call_response_{r}" for r in ("chi", "pon", "daiminkan", "hora", "none")}
 )
@@ -3179,7 +3194,9 @@ def verify_cap_slice(systemd: "Systemd") -> dict:
     return snapshot
 
 
-def enter_cap_slice(systemd: "Systemd", argv: list[str]) -> None:
+def enter_cap_slice(
+    systemd: "Systemd", argv: list[str], runtime_max: float | None = None
+) -> None:
     """Re-run this command inside the cap slice (does not return), or return if inside."""
     if in_cap_slice():
         return
@@ -3195,6 +3212,7 @@ def enter_cap_slice(systemd: "Systemd", argv: list[str]) -> None:
         "--scope",
         f"--slice={CAP_SLICE}",
         "--quiet",
+        *([f"--property=RuntimeMaxSec={int(runtime_max)}"] if runtime_max else []),
         "--",
         sys.executable,
         "-I",
@@ -3602,21 +3620,21 @@ def evaluate_acceptance(
     frames_seen = frame_summary(stdout)
     if stdout is not None:
         try:
-            parsed = parse_frames(stdout)
-            # The begin record is bound to this plan and invocation before any later
-            # structure is judged, so a truncated stream of another run never passes as
-            # the expected truncation of this one.
-            if parsed and parsed[0][0] == "begin":
-                require(
-                    strict_loads(parsed[0][1], "begin_invalid")
-                    == {
-                        "schema": FRAME_SCHEMA,
-                        "plan_sha256": plan_sha256,
-                        "invocation_id": invocation,
-                    },
-                    "begin_mismatch",
-                )
-            frames = frame_sequence(parsed)
+            # The first (begin) frame is verified alone and bound to this plan and
+            # invocation before the rest of the stream is parsed, so a stream that later
+            # fails to parse (a cut frame, the stdout_fsize fill) never skips the binding.
+            kind, first = first_frame(stdout)
+            require(kind == "begin", "begin_invalid")
+            require(
+                strict_loads(first, "begin_invalid")
+                == {
+                    "schema": FRAME_SCHEMA,
+                    "plan_sha256": plan_sha256,
+                    "invocation_id": invocation,
+                },
+                "begin_mismatch",
+            )
+            frames = frame_sequence(parse_frames(stdout))
             require((frames_seen or {}).get("events_valid") is True, "events_invalid")
             begin = strict_loads(frames["begin"], "begin_invalid")
             launch = strict_loads(frames["launch"], "launch_invalid")
@@ -4371,6 +4389,17 @@ def probe_expectation(probe: str, acceptance: dict) -> bool:
     return False
 
 
+def tree_cpu(own_and_service: float, slice_start: float | None) -> float | None:
+    """CPU seconds charged: the larger of our own count and the cap slice's counter.
+
+    None (a failure) when the slice counter is missing or went backwards.
+    """
+    now = slice_cpu_seconds()
+    if slice_start is None or now is None or now < slice_start:
+        return None
+    return max(own_and_service, now - slice_start)
+
+
 def command_rehearse(arguments) -> int:
     """Every probe in a real unit, with synthetic inputs only. The root is used once."""
     origin = clocks()
@@ -4393,12 +4422,16 @@ def command_rehearse(arguments) -> int:
         limits = probe_limits(probe)
         spent = clocks()["raw"] - origin["raw"]
         worst = limits.runtime_max_sec + limits.timeout_stop_sec + WAIT_MARGIN + 60
-        used_cpu = service_cpu_s + outer_usage()["cpu_seconds"]
         # The cap slice's own counter (every process of the tree, from the first
-        # measurement on) is a second, independent measure: the larger one is charged.
-        slice_now = slice_cpu_seconds()
-        if slice_cpu_start is not None and slice_now is not None:
-            used_cpu = max(used_cpu, slice_now - slice_cpu_start)
+        # measurement on) is a second, independent measure: the larger one is charged;
+        # a missing or decreasing counter stops the rehearsal.
+        used_cpu = tree_cpu(
+            service_cpu_s + outer_usage()["cpu_seconds"], slice_cpu_start
+        )
+        if used_cpu is None:
+            results.append({"probe": probe, "met": False, "stop": "slice_cpu_unknown"})
+            verdict = "FAIL"
+            break
         disk_worst = 2 * limits.fsize + limits.work_size + SMALL_FILE_CAP
         if (
             spent + worst > REHEARSAL_WALL_LIMIT
@@ -4460,15 +4493,17 @@ def command_rehearse(arguments) -> int:
             break
 
     def budget() -> dict:
+        cpu = tree_cpu(service_cpu_s + outer_usage()["cpu_seconds"], slice_cpu_start)
         return {
             "wall_seconds": round(clocks()["raw"] - origin["raw"], 3),
-            "cpu_seconds": round(service_cpu_s + outer_usage()["cpu_seconds"], 3),
+            "cpu_seconds": None if cpu is None else round(cpu, 3),
             "disk_bytes": tree_bytes(root),
         }
 
     def over(value: dict) -> bool:
         return (
             value["wall_seconds"] > REHEARSAL_WALL_LIMIT
+            or value["cpu_seconds"] is None
             or value["cpu_seconds"] > REHEARSAL_CPU_LIMIT
             or value["disk_bytes"] > REHEARSAL_DISK_LIMIT
         )
@@ -4500,8 +4535,13 @@ def command_rehearse(arguments) -> int:
         "final": final,
     }
     _write_exclusive(root / "rehearsal.done.json", canonical(done))
-    if late:
+    # The done write is inside the budget as well (like the production accept): a late
+    # finish is FAIL (non-zero exit) even though the done marker says late=false.
+    final_again = budget()
+    final_again["disk_bytes"] += SMALL_FILE_CAP
+    if late or over(final_again):
         verdict = "FAIL"
+        final = final_again
     sys.stdout.write(
         json.dumps(
             {**summary, "verdict": verdict, "final": final}, sort_keys=True, indent=1
@@ -4598,7 +4638,14 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command in ("check", "rehearse", "start"):
             # The kernel-enforced 2 GiB / 1 CPU boundary of the whole tree: re-run inside
             # the cap slice first (identity measurement included), or stop.
-            enter_cap_slice(Systemd(), list(sys.argv[1:] if argv is None else argv))
+            # check / rehearse run under a scope that systemd itself ends at the first
+            # approval's 10 minutes (including the environment fingerprint), not only a
+            # verdict taken afterwards.
+            enter_cap_slice(
+                Systemd(),
+                list(sys.argv[1:] if argv is None else argv),
+                REHEARSAL_WALL_LIMIT if arguments.command != "start" else None,
+            )
             verify_cap_slice(Systemd())
         return handlers[arguments.command](arguments)
     except Stop as stop:

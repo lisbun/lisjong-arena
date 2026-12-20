@@ -527,6 +527,23 @@ class ReadbackSchemaTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertTrue(self._reason(change))
 
+    def test_the_nine_kinds_slice_is_a_legal_decision_slice(self) -> None:
+        self.assertEqual(len(launch.DECISION_SLICES), 14)
+        document = copy.deepcopy(self.document)
+        results = document["results"]
+        total = results["decision_slices"]["turn_discard"]
+        results["decision_slices"] = {
+            "turn_discard": total - 1,
+            "turn_ryukyoku": 1,
+        }
+        results["strata"] = {
+            "decision_slice": {
+                "turn_ryukyoku": {"positive": {"rows": 1, "episodes": 1, "uuids": 1}}
+            }
+        }
+        summary, output = _run_parts(document)
+        launch.check_run(summary, 0, output, self.selection)
+
     def test_a_sparse_stratum_is_legal(self) -> None:
         def sparse(d):
             d["results"]["strata"] = {
@@ -1245,6 +1262,26 @@ class AcceptanceTests(unittest.TestCase):
             },
         }
         return launch.evaluate_acceptance(**values)
+
+    def test_begin_is_bound_even_when_the_rest_of_the_stream_is_garbage(self) -> None:
+        def stream(sha: str) -> bytes:
+            begin = launch.canonical(
+                {
+                    "schema": launch.FRAME_SCHEMA,
+                    "plan_sha256": sha,
+                    "invocation_id": INVOCATION,
+                }
+            )
+            return launch.encode_frame("begin", begin) + b"\0" * 4096
+
+        own = self._evaluate(stdout=stream(self.sha))["reasons"]
+        self.assertIn("records:frame_header_invalid", own)
+        self.assertNotIn("records:begin_mismatch", own)
+        other = self._evaluate(stdout=stream("f" * 64))["reasons"]
+        self.assertIn("records:begin_mismatch", other)
+        self.assertNotIn("records:frame_header_invalid", other)
+        broken = self._evaluate(stdout=b"\0" * 4096)["reasons"]
+        self.assertIn("records:begin_invalid", broken)
 
     def test_production_acceptance_needs_a_confirmed_recovery(self) -> None:
         self.assertEqual(self._evaluate()["verdict"], "ACCEPTED")
@@ -2579,6 +2616,23 @@ class CapSliceTests(unittest.TestCase):
         self.assertEqual(command[-3:], ["rehearse", "--python", "p"])
         self.assertIn("-I", command)
 
+    def test_check_and_rehearse_run_under_a_scope_that_systemd_ends_at_ten_minutes(
+        self,
+    ) -> None:
+        systemd, _ = self._systemd({})
+        with (
+            mock.patch.object(
+                launch, "own_cgroup_text", return_value="0::/user.slice/x"
+            ),
+            mock.patch.object(launch.os, "execvp") as execvp,
+        ):
+            launch.enter_cap_slice(systemd, ["check"], launch.REHEARSAL_WALL_LIMIT)
+            bounded = execvp.call_args.args[1]
+            launch.enter_cap_slice(systemd, ["start"])
+            unbounded = execvp.call_args.args[1]
+        self.assertIn("--property=RuntimeMaxSec=600", bounded)
+        self.assertFalse(any("RuntimeMaxSec" in item for item in unbounded))
+
     def test_already_inside_does_nothing_and_failures_stop(self) -> None:
         systemd, calls = self._systemd({})
         with (
@@ -2703,6 +2757,17 @@ class CheckWiringTests(unittest.TestCase):
         self.assertFalse(self._check("", cpu=(None, 1.0))["within_cpu_budget"])
 
 
+def _slice_counter(step: float = 0.01, jump_at: int | None = None, jump: float = 0.0):
+    """A cap-slice CPU counter that grows by `step` per read (and once by `jump`)."""
+    state = {"n": 0}
+
+    def read():
+        state["n"] += 1
+        return state["n"] * step + (jump if jump_at and state["n"] >= jump_at else 0.0)
+
+    return read
+
+
 class BudgetTests(unittest.TestCase):
     """R3: memory of the whole tree and the cumulative rehearsal budget."""
 
@@ -2754,7 +2819,7 @@ class BudgetTests(unittest.TestCase):
         )
         self.assertEqual(done.stdout.strip(), str(launch.CHILD_DATA_LIMIT))
 
-    def _rehearse(self, cpu_nsec) -> dict:
+    def _rehearse(self, cpu_nsec, slice_counter=None) -> dict:
         base = _temp(self)
         os.chmod(base, 0o700)
         root = base / "rh"
@@ -2779,6 +2844,11 @@ class BudgetTests(unittest.TestCase):
         with (
             mock.patch.object(launch, "measure_full_environment", return_value={}),
             mock.patch.object(launch, "limit_outer"),
+            mock.patch.object(
+                launch,
+                "slice_cpu_seconds",
+                side_effect=slice_counter or _slice_counter(),
+            ),
             # the unittest process's own CPU says nothing about the launcher
             mock.patch.object(
                 launch,
@@ -2854,6 +2924,29 @@ class BudgetTests(unittest.TestCase):
         )
         self.assertEqual(done.stdout.strip(), "ok")
 
+    def test_the_slice_counter_is_charged_to_the_final_budget_too(self) -> None:
+        # a cheap first read, then the slice alone jumps over 300 CPU seconds: only the
+        # final measurement (after the last probe and the done write) can see it
+        probes = len(launch.PROBES)
+        # reads: start, one per probe, then the three final budget() takes
+        for name, at in {
+            "after_last_probe": probes + 2,
+            "after_the_done_write": probes + 4,
+        }.items():
+            with self.subTest(name=name):
+                late = _slice_counter(jump_at=at, jump=launch.REHEARSAL_CPU_LIMIT + 1)
+                result = self._rehearse(1 * 10**9, slice_counter=late)
+                self.assertEqual(result["code"], 2)
+
+    def test_a_missing_or_backwards_slice_counter_fails_the_rehearsal(self) -> None:
+        for name, counter in {
+            "missing": lambda: None,
+            "backwards": iter([5.0, 1.0] + [0.5] * 200).__next__,
+        }.items():
+            with self.subTest(name=name):
+                result = self._rehearse(1 * 10**9, slice_counter=counter)
+                self.assertEqual(result["code"], 2)
+
     def test_a_missing_counter_with_a_known_wall_is_charged_by_that_wall(self) -> None:
         limits = launch.probe_limits("normal")
         base = _temp(self)
@@ -2878,6 +2971,9 @@ class BudgetTests(unittest.TestCase):
         with (
             mock.patch.object(launch, "measure_full_environment", return_value={}),
             mock.patch.object(launch, "limit_outer"),
+            mock.patch.object(
+                launch, "slice_cpu_seconds", side_effect=_slice_counter()
+            ),
             mock.patch.object(
                 launch,
                 "outer_usage",

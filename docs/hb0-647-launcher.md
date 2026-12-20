@@ -224,3 +224,9 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 - rehearsalの期待故障: killされたserviceが残してよいrecords理由は、終端record欠損・frame途中切断の2つだけ。beginはplanとInvocationIDに束縛し、他の理由は全てFAIL。
 - readback: decision_sliceはadapterの固定表、teacher IDは245/357/358/552/non_teacherの固定集合。残っていた緩い数値比較（run_limit・audit・player_safe・hidden_counts・mechanism rows・launch coverage）を型厳密比較へ。
 - 実機でのみ確認できる事項（sliceの階層・実効値・scopeの回収、64/32 MiBの実用性、20秒の十分性、WSL/systemd 255の機能）はrehearsalで確認し、不成立はFAIL/HOLD（無断の再試行・時間延長なし）。
+## 最終残件（#649 comment 7886773503）への対応
+
+- rehearsalの予算: probe開始前・最後・done保存後の全てで、自身＋service計数とsliceのCPU差分の大きい方を課金する。sliceの計数が欠損・減少した場合はFAIL。done保存後にも取り直し、超過は（doneがlate=falseでも）非0終了。外部終了statusも採用条件に含める。
+- 実効wall停止線: check/rehearseは、`systemd-run --scope`に`RuntimeMaxSec=600`を付けて起動する（systemd自身が10分で止める。環境fingerprintも範囲内）。CPUの300秒は、probe開始前の残枠判定とsliceの実測による事後判定で閉じ、CPUQuota 100%により壁時計600秒がCPU 600秒を超えない上限になる。CPU 300秒の事前強制は行わない（事後INVALIDに留まる点を明記）。planの環境測定は`plan`コマンドで行い、第一承認の範囲外のため承認枠は第2承認で明示する。
+- beginの束縛: 最初の完全なbegin frameだけを単独で検証し、plan・InvocationIDに束縛する。後続が解析できない（stdout_fsizeの充填など）場合も迂回しない。begin欠損・不正は`records:begin_invalid`。
+- 九種九牌: `turn_ryukyoku`を固定語彙に追加（14値）。
