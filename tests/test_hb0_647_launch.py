@@ -1635,6 +1635,169 @@ class AcceptanceBudgetTests(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout), (0, "ok\n"))
 
 
+class ProbeExpectationTests(unittest.TestCase):
+    """R4: an expected failure must show its own cause and a real recovery."""
+
+    GONE = {
+        "stop_exit": 0,
+        "unit_inactive": True,
+        "cgroup_dir_exists": False,
+        "procs_after": None,
+        "populated_after": None,
+    }
+
+    def _acceptance(self, probe: str) -> dict:
+        limits = launch.probe_limits(probe)
+        base = {
+            "verdict": "INVALID",
+            "reasons": ["unit_result_not_success", "main_exit_nonzero"],
+            "systemd": {"result": "exit-code", "exec_main_status": "2"},
+            "launch": {},
+            "outer": {},
+            "cgroup": None,
+            "recovery": dict(self.GONE),
+            "frame_kinds": ["begin", "preflight"],
+            "stdout": {"bytes": 100},
+        }
+        if probe == "normal":
+            return base | {"verdict": "ACCEPTED", "reasons": []}
+        if probe == "hold":
+            return base | {
+                "verdict": "HOLD",
+                "reasons": [],
+                "launch": {"hold_reasons": ["structural_wait_below_95_seat_2"]},
+            }
+        if probe == "isolation":
+            names = (
+                "network_only_lo socket_inet_denied socket_unix_denied "
+                "evidence_dir_read_only evidence_parent_read_only "
+                "launcher_dir_read_only venv_read_only home_read_only "
+                "source_filesystem_reachable source_filesystem_read_only "
+                "work_is_tmpfs_of_size tmp_is_tmpfs_of_size "
+                "single_file_bounded_by_fsize work_total_bounded_by_tmpfs "
+                "tmp_total_bounded_by_tmpfs"
+            ).split()
+            return base | {
+                "verdict": "ACCEPTED",
+                "reasons": [],
+                "launch": {"checks": dict.fromkeys(names, True)},
+            }
+        if probe == "preflight_stop":
+            return base | {
+                "reasons": ["records:launch_not_pass", "unit_result_not_success"],
+                "launch": {
+                    "stop_reason": "preflight_exit_nonzero",
+                    "phases": {"preflight": {"exit": 2}},
+                },
+            }
+        if probe == "late_deadline":
+            return base | {
+                "reasons": ["records:launch_not_pass", "unit_result_not_success"],
+                "launch": {
+                    "stop_reason": "readback_deadline",
+                    "phases": {"run": {"exit": 0}},
+                    "elapsed_at_record": limits.readback_deadline + 0.5,
+                },
+            }
+        if probe == "late_exit":
+            return base | {
+                "reasons": ["main_runtime_over_limit"],
+                "launch": {"verdict": "PASS", "elapsed_at_record": 5.0},
+            }
+        if probe == "runtime_timeout":
+            return base | {
+                "systemd": {"result": "timeout"},
+                "outer": {"service_observed_seconds": limits.runtime_max_sec + 1.0},
+            }
+        if probe == "launcher_kill":
+            return base | {
+                "systemd": {"result": "signal", "exec_main_status": "9"},
+                "outer": {"max_procs_seen": 3},
+            }
+        if probe == "oom":
+            return base | {"systemd": {"result": "oom-kill"}}
+        return base | {"stdout": {"bytes": limits.fsize}}
+
+    def test_each_probe_passes_with_its_own_evidence(self) -> None:
+        for probe in launch.PROBES:
+            with self.subTest(probe=probe):
+                self.assertTrue(
+                    launch.probe_expectation(probe, self._acceptance(probe))
+                )
+
+    def test_missing_or_unrecovered_state_fails_every_failure_probe(self) -> None:
+        failure_probes = [
+            p for p in launch.PROBES if p not in ("normal", "hold", "isolation")
+        ]
+        recoveries = {
+            "missing": None,
+            "stop_failed": self.GONE | {"stop_exit": 5},
+            "still_active": self.GONE | {"unit_inactive": False},
+            "procs_left": self.GONE
+            | {"cgroup_dir_exists": True, "procs_after": [7], "populated_after": 1},
+            "procs_unknown": self.GONE | {"cgroup_dir_exists": True},
+        }
+        for probe in failure_probes:
+            for name, recovery in recoveries.items():
+                with self.subTest(probe=probe, recovery=name):
+                    acceptance = self._acceptance(probe) | {"recovery": recovery}
+                    self.assertFalse(launch.probe_expectation(probe, acceptance))
+
+    def test_unrelated_invalid_reasons_do_not_satisfy_a_probe(self) -> None:
+        for probe in launch.PROBES:
+            if probe in ("normal", "hold", "isolation"):
+                continue
+            with self.subTest(probe=probe):
+                acceptance = self._acceptance(probe)
+                acceptance["reasons"] = [*acceptance["reasons"], "settings_mismatch"]
+                self.assertFalse(launch.probe_expectation(probe, acceptance))
+
+    def test_probe_specific_evidence_is_required(self) -> None:
+        def broken(probe, **change):
+            acceptance = self._acceptance(probe)
+            for key, value in change.items():
+                acceptance[key] = value
+            return launch.probe_expectation(probe, acceptance)
+
+        self.assertFalse(broken("stdout_fsize", stdout={"bytes": 0}))
+        self.assertFalse(broken("stdout_fsize", stdout=None))
+        self.assertFalse(broken("launcher_kill", outer={"max_procs_seen": 2}))
+        self.assertFalse(broken("launcher_kill", outer={}))
+        self.assertFalse(
+            broken(
+                "launcher_kill", systemd={"result": "signal", "exec_main_status": "15"}
+            )
+        )
+        self.assertFalse(broken("launcher_kill", frame_kinds=["begin"]))
+        self.assertFalse(
+            broken("runtime_timeout", outer={"service_observed_seconds": 2.0})
+        )
+        self.assertFalse(broken("runtime_timeout", systemd={"result": "exit-code"}))
+        self.assertFalse(broken("oom", systemd={"result": "exit-code"}))
+        self.assertFalse(broken("oom", cgroup={"memory_events": {"oom_kill": 0}}))
+        self.assertFalse(broken("late_deadline", launch={"stop_reason": "deadline"}))
+        self.assertFalse(
+            broken("late_exit", launch={"verdict": "PASS", "elapsed_at_record": 99.0})
+        )
+        self.assertFalse(broken("preflight_stop", launch={"stop_reason": "x"}))
+        self.assertFalse(
+            broken("isolation", launch={"checks": {}}),
+        )
+        self.assertFalse(
+            launch.probe_expectation("unknown_probe", self._acceptance("oom"))
+        )
+
+    def test_an_empty_isolation_check_set_is_not_a_pass(self) -> None:
+        acceptance = self._acceptance("isolation")
+        acceptance["launch"]["checks"]["tmp_total_bounded_by_tmpfs"] = False
+        self.assertFalse(launch.probe_expectation("isolation", acceptance))
+
+    def test_runtime_timeout_has_its_own_fixture_limits(self) -> None:
+        limits = launch.probe_limits("runtime_timeout")
+        self.assertEqual(limits.runtime_max_sec, 20)
+        self.assertLess(limits.runtime_max_sec, limits.self_stop_deadline)
+
+
 class BudgetTests(unittest.TestCase):
     """R3: memory of the whole tree and the cumulative rehearsal budget."""
 

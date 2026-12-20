@@ -2081,7 +2081,7 @@ def probe_limits(probe: str) -> Limits:
             "service_wall_limit": 20.0,
             "runtime_max_sec": 40,
         },
-        "runtime_timeout": {"runtime_max_sec": 5, "timeout_stop_sec": 2},
+        "runtime_timeout": {"runtime_max_sec": 20, "timeout_stop_sec": 2},
         "oom": {"memory_max": 256 * MIB},
     }.get(probe, {})
     return dataclasses.replace(_PROBE_BASE, **changes)
@@ -2801,6 +2801,7 @@ def evaluate_acceptance(
     stderr_size: int | None,
     outer: dict,
     expected: Expected = None,
+    recovery: dict | None = None,
 ) -> dict:
     """Independent acceptance from systemd's own values and the framed records."""
     limits = plan_limits(plan)
@@ -2932,7 +2933,12 @@ def evaluate_acceptance(
 
     launch = None
     readback = None
+    frame_kinds = None
     if stdout is not None:
+        try:
+            frame_kinds = [kind for kind, _ in parse_frames(stdout)]
+        except Stop:
+            frame_kinds = None
         try:
             frames = frame_sequence(parse_frames(stdout))
             begin = strict_loads(frames["begin"], "begin_invalid")
@@ -3051,6 +3057,8 @@ def evaluate_acceptance(
             "restrict_address_families": properties.get("RestrictAddressFamilies"),
         },
         "cgroup": cgroup,
+        "recovery": recovery,
+        "frame_kinds": frame_kinds,
         "stdout": None
         if stdout is None
         else {"bytes": len(stdout), "sha256": sha256_hex(stdout)},
@@ -3139,7 +3147,10 @@ def start_and_accept(
             shown = systemd.show(service, ("ControlGroup",))
             group = systemd.cgroup(shown.get("ControlGroup") or "/missing")
         deadline = start_elapsed + limits.service_wall_limit + WAIT_MARGIN
+        seen = 0
         while group is not None and elapsed() < deadline:
+            listed = read_text(group / "cgroup.procs")
+            seen = max(seen, len((listed or "").split()))
             events = flat_counters(read_text(group / "cgroup.events"))
             if events is None or events.get("populated") == 0:
                 break
@@ -3147,6 +3158,7 @@ def start_and_accept(
         end_elapsed = elapsed()
         end_mark["t"] = end_elapsed
         outer["service_observed_seconds"] = round(end_elapsed - start_elapsed, 3)
+        outer["max_procs_seen"] = seen
 
         def left() -> float:
             """Seconds of the accept budget that remain (never below one second)."""
@@ -3159,6 +3171,18 @@ def start_and_accept(
         after_stop = systemd.show(
             service, ("LoadState", "ActiveState"), timeout=min(10.0, left())
         )
+        recovery = {
+            "stop_exit": stop_code,
+            "unit_inactive": after_stop.get("ActiveState") == "inactive",
+            "cgroup_dir_exists": group.is_dir(),
+            "procs_after": None,
+            "populated_after": None,
+        }
+        if recovery["cgroup_dir_exists"]:
+            later = cgroup_snapshot(group)
+            recovery.update(
+                procs_after=later["procs"], populated_after=later["populated"]
+            )
         files = sorted(os.listdir(evidence))
         try:
             stdout = _read_bounded(
@@ -3181,6 +3205,7 @@ def start_and_accept(
             stdout=stdout,
             stderr_size=stderr_size,
             outer=outer_final(),
+            recovery=recovery,
         )
         # Parsing, the coverage re-validation and building the record are inside the
         # measurement: it is taken after evaluate_acceptance returns and judged again.
@@ -3202,6 +3227,8 @@ def start_and_accept(
             "launch": None,
             "systemd": {"result": None, "stop_exit_after_error": stop_code},
             "cgroup": None,
+            "recovery": None,
+            "frame_kinds": None,
             "stdout": None,
             "stderr_bytes": None,
             "outer": outer,
@@ -3417,12 +3444,81 @@ def tree_bytes(root: Path) -> int:
     return total
 
 
+_SYSTEMD_END = frozenset(
+    ("unit_not_exited", "unit_result_not_success", "main_exit_nonzero")
+)
+_KILLED = _SYSTEMD_END | {
+    "timestamps_unreadable",
+    "cgroup_unreadable",
+    "memory_events_nonzero_or_unreadable",
+    "memory_peak_over_or_unreadable",
+    "stdout_unreadable_or_over",
+}
+# The only reasons an expected-failure probe may carry. Anything else (settings,
+# cgroup limits, outer budgets, evidence files, clocks, ...) is a rehearsal failure.
+PROBE_ALLOWED_REASONS = {
+    "normal": frozenset(),
+    "hold": frozenset(),
+    "isolation": frozenset(),
+    "preflight_stop": _SYSTEMD_END | {"records:launch_not_pass"},
+    "late_deadline": _SYSTEMD_END | {"records:launch_not_pass"},
+    "late_exit": frozenset(("main_runtime_over_limit", "service_wall_over_limit")),
+    "runtime_timeout": _KILLED,
+    "launcher_kill": _KILLED,
+    "oom": _KILLED,
+    "stdout_fsize": _KILLED,
+}
+
+
+def _recovered(acceptance: dict) -> bool:
+    """Real recovery evidence: stopped, inactive, and no process left. Unknown is False."""
+    recovery = acceptance.get("recovery")
+    if type(recovery) is not dict or recovery.get("stop_exit") != 0:
+        return False
+    if recovery.get("unit_inactive") is not True:
+        return False
+    if recovery.get("cgroup_dir_exists") is False:
+        return True
+    return recovery.get("procs_after") == [] and recovery.get("populated_after") == 0
+
+
+def _only_reasons(probe: str, acceptance: dict) -> bool:
+    reasons = acceptance["reasons"]
+    allowed = PROBE_ALLOWED_REASONS[probe]
+    return all(
+        reason in allowed or (reason.startswith("records:") and probe in _RECORDS_OK)
+        for reason in reasons
+    )
+
+
+_RECORDS_OK = frozenset(("runtime_timeout", "launcher_kill", "oom", "stdout_fsize"))
+_PRE_RUN = ["begin", "preflight"]
+
+
+def _frames_reached_run(acceptance: dict) -> bool:
+    """The framed stdout shows the preflight passed and no later record was written."""
+    kinds = acceptance.get("frame_kinds")
+    if type(kinds) is not list:
+        return False
+    core = [kind for kind in kinds if kind != "event"]
+    return core == _PRE_RUN
+
+
 def probe_expectation(probe: str, acceptance: dict) -> bool:
-    """What each rehearsal probe must show (expected failures are not rehearsal failures)."""
+    """What each rehearsal probe must show. Unknown or missing evidence is a failure.
+
+    An expected-failure probe must show its own cause (the manager's result, the phase it
+    reached, the counters), carry only the reasons that cause implies, and show a real
+    recovery (unit stopped and inactive, no process left).
+    """
+    if probe not in PROBE_ALLOWED_REASONS:
+        return False
     verdict = acceptance["verdict"]
     systemd_value = acceptance["systemd"]
     launch = acceptance.get("launch") or {}
-    gone = acceptance["cgroup"] is None or acceptance["cgroup"].get("procs") == []
+    phases = launch.get("phases") or {}
+    outer = acceptance.get("outer") or {}
+    limits = probe_limits(probe)
     if probe == "normal":
         return verdict == "ACCEPTED"
     if probe == "hold":
@@ -3430,41 +3526,82 @@ def probe_expectation(probe: str, acceptance: dict) -> bool:
             "structural_wait_below_95_seat_2"
         ]
     if probe == "isolation":
-        return verdict == "ACCEPTED" and all((launch.get("checks") or {}).values())
+        checks = launch.get("checks") or {}
+        required = {
+            "network_only_lo",
+            "socket_inet_denied",
+            "socket_unix_denied",
+            "evidence_dir_read_only",
+            "evidence_parent_read_only",
+            "launcher_dir_read_only",
+            "venv_read_only",
+            "home_read_only",
+            "source_filesystem_reachable",
+            "source_filesystem_read_only",
+            "work_is_tmpfs_of_size",
+            "tmp_is_tmpfs_of_size",
+            "single_file_bounded_by_fsize",
+            "work_total_bounded_by_tmpfs",
+            "tmp_total_bounded_by_tmpfs",
+        }
+        return (
+            verdict == "ACCEPTED"
+            and required <= set(checks)
+            and all(checks[name] is True for name in required)
+        )
+    if verdict != "INVALID" or not _only_reasons(probe, acceptance):
+        return False
+    if not _recovered(acceptance):
+        return False
+    result = systemd_value.get("result")
     if probe == "preflight_stop":
         return (
-            verdict == "INVALID"
-            and launch.get("stop_reason") == "preflight_exit_nonzero"
-            and "run" not in (launch.get("phases") or {})
-            and gone
+            launch.get("stop_reason") == "preflight_exit_nonzero"
+            and "run" not in phases
+            and (phases.get("preflight") or {}).get("exit") not in (None, 0)
         )
     if probe == "late_deadline":
+        elapsed = launch.get("elapsed_at_record")
         return (
-            verdict == "INVALID"
-            and launch.get("stop_reason") == "readback_deadline"
-            and gone
+            launch.get("stop_reason") == "readback_deadline"
+            and (phases.get("run") or {}).get("exit") == 0
+            and type(elapsed) in (int, float)
+            and elapsed >= limits.readback_deadline
         )
     if probe == "late_exit":
+        elapsed = launch.get("elapsed_at_record")
         return (
-            verdict == "INVALID"
-            and launch.get("verdict") == "PASS"
+            launch.get("verdict") == "PASS"
             and "main_runtime_over_limit" in acceptance["reasons"]
-            and gone
+            and type(elapsed) in (int, float)
+            and elapsed < limits.self_stop_deadline
         )
     if probe == "runtime_timeout":
-        return verdict == "INVALID" and systemd_value["result"] == "timeout" and gone
+        observed = outer.get("service_observed_seconds")
+        return (
+            result == "timeout"
+            and _frames_reached_run(acceptance)
+            and type(observed) in (int, float)
+            and observed >= limits.runtime_max_sec - 1
+        )
     if probe == "launcher_kill":
-        return verdict == "INVALID" and systemd_value["result"] == "signal" and gone
+        return (
+            result == "signal"
+            and systemd_value.get("exec_main_status") == "9"
+            and _frames_reached_run(acceptance)
+            and type(outer.get("max_procs_seen")) is int
+            and outer["max_procs_seen"] >= 3
+        )
     if probe == "oom":
-        return verdict == "INVALID" and systemd_value["result"] == "oom-kill" and gone
+        events = (acceptance.get("cgroup") or {}).get("memory_events")
+        return (
+            result == "oom-kill"
+            and _frames_reached_run(acceptance)
+            and (events is None or (events.get("oom_kill") or 0) >= 1)
+        )
     if probe == "stdout_fsize":
         out = acceptance.get("stdout") or {}
-        return (
-            verdict == "INVALID"
-            and out.get("bytes") is not None
-            and out["bytes"] <= probe_limits(probe).fsize
-            and gone
-        )
+        return result != "success" and out.get("bytes") == limits.fsize
     return False
 
 
