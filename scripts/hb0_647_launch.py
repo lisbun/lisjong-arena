@@ -159,7 +159,7 @@ AUDIT_USE = "audit_only_not_for_rates_or_go"
 class Limits:
     """Every effective limit. Production values are fixed; rehearsal probes shrink them."""
 
-    memory_max: int = 1920 * MIB  # plus OUTER_DATA_LIMIT for start/accept = 2 GiB
+    memory_max: int = 1920 * MIB  # + OUTER_DATA_LIMIT + CHILD_DATA_LIMIT <= 2 GiB
     tasks_max: int = 32
     runtime_max_sec: int = 840
     timeout_stop_sec: int = 10
@@ -187,10 +187,18 @@ class Limits:
 
 PRODUCTION_LIMITS = Limits()
 CPU_MAX = "100000 100000"  # CPUQuota=100% with the default 100 ms period
-OUTER_DATA_LIMIT = 128 * MIB  # RLIMIT_DATA of start / accept, inherited by its children
+OUTER_DATA_LIMIT = (
+    64 * MIB
+)  # RLIMIT_DATA of the start / accept / rehearse process itself
+CHILD_DATA_LIMIT = (
+    32 * MIB
+)  # RLIMIT_DATA of each systemctl / systemd-run it runs (one at a time)
+CHILD_RSS_LIMIT = 32 * MIB  # accept: peak RSS of the largest reaped child
+MEMORY_TREE_LIMIT = 2048 * MIB  # service peak + outer RSS + child RSS, judged at accept
+REHEARSAL_DISK_LIMIT = 128 * MIB  # bytes of everything the rehearsal root holds
 OUTER_CPU_RLIMIT = 15  # seconds, RLIMIT_CPU soft limit of start / accept
 OUTER_CPU_LIMIT = 10.0  # accept: self + children CPU seconds of start / accept
-OUTER_RSS_LIMIT = 128 * MIB
+OUTER_RSS_LIMIT = 64 * MIB
 START_WALL_LIMIT = 30.0  # latch and service start, RAW seconds
 ACCEPT_WALL_LIMIT = 30.0  # from the end of the service to acceptance.json
 WAIT_MARGIN = 20.0  # extra RAW seconds start waits past the service's own limit
@@ -198,6 +206,7 @@ FREE_DISK_MIN = 3 * GIB
 REHEARSAL_WALL_LIMIT = 600.0  # the first approval: check / rehearse 10 min, 5 CPU min
 REHEARSAL_CPU_LIMIT = 300.0
 REHEARSAL_OUTER_CPU_RLIMIT = 120
+CHECK_OUTER_CPU_RLIMIT = 60
 SMALL_FILE_CAP = 1 * MIB  # plan, latch, acceptance
 TICK = 0.5
 SYSTEMCTL_OUTPUT_CAP = 64 * 1024  # bytes of stdout or stderr of one systemctl call
@@ -886,6 +895,9 @@ def build_plan(
         "cpu_max": CPU_MAX,
         "outer": {
             "data_limit": OUTER_DATA_LIMIT,
+            "child_data_limit": CHILD_DATA_LIMIT,
+            "child_rss_limit": CHILD_RSS_LIMIT,
+            "memory_tree_limit": MEMORY_TREE_LIMIT,
             "cpu_rlimit": OUTER_CPU_RLIMIT,
             "cpu_limit": OUTER_CPU_LIMIT,
             "rss_limit": OUTER_RSS_LIMIT,
@@ -2511,6 +2523,13 @@ def unit_argv(plan: dict, plan_sha256: str) -> list[str]:
     return argv
 
 
+def _limit_child() -> None:
+    """In the forked child before exec: it alone may use CHILD_DATA_LIMIT of heap."""
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_DATA, (CHILD_DATA_LIMIT, CHILD_DATA_LIMIT))
+
+
 class Systemd:
     """`systemctl --user` / `systemd-run --user` with bounded time and output."""
 
@@ -2528,6 +2547,7 @@ class Systemd:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            preexec_fn=_limit_child,
         )
         selector = selectors.DefaultSelector()
         selector.register(process.stdout, selectors.EVENT_READ, "out")
@@ -2667,8 +2687,10 @@ def outer_usage() -> dict:
 def limit_outer(cpu_rlimit: int = OUTER_CPU_RLIMIT) -> None:
     """start / accept and every child it runs stay small (inherited rlimits).
 
-    RLIMIT_DATA bounds the heap of this process and of each systemctl / systemd-run it
-    runs, so that it and the service (MemoryMax) stay within 2 GiB together.
+    RLIMIT_DATA bounds the heap of this process (OUTER_DATA_LIMIT); each systemctl /
+    systemd-run it runs is limited to CHILD_DATA_LIMIT before exec and runs alone. With
+    the service's MemoryMax this is 1920 + 64 + 32 = 2016 MiB <= 2 GiB, and accept checks
+    the measured peaks (service peak + outer RSS + largest child RSS) against 2 GiB.
     """
     import resource
 
@@ -2753,6 +2775,8 @@ def apply_final_budget(acceptance: dict, final: dict, limits: Limits) -> dict:
         reasons.append("outer_cpu_over_limit_final")
     if final.get("max_rss_bytes", math.inf) > OUTER_RSS_LIMIT:
         reasons.append("outer_memory_over_limit_final")
+    if final.get("children_max_rss_bytes", math.inf) > CHILD_RSS_LIMIT:
+        reasons.append("outer_child_memory_over_limit_final")
     if final.get("clock_ok") is not True:
         reasons.append("outer_clock_invalid_final")
     if final.get("start_exit") != 0:
@@ -2892,6 +2916,19 @@ def evaluate_acceptance(
         "outer_memory_over_limit",
     )
     need(outer.get("clock_ok") is True, "outer_clock_invalid")
+    children_rss = outer.get("children_max_rss_bytes")
+    need(
+        type(children_rss) is int and children_rss <= CHILD_RSS_LIMIT,
+        "outer_child_memory_over_limit",
+    )
+    peak = (cgroup or {}).get("memory_peak")
+    need(
+        type(peak) is int
+        and type(children_rss) is int
+        and type(outer.get("max_rss_bytes")) is int
+        and peak + outer["max_rss_bytes"] + children_rss <= MEMORY_TREE_LIMIT,
+        "tree_memory_over_2gib_or_unknown",
+    )
 
     launch = None
     readback = None
@@ -3246,6 +3283,15 @@ def command_plan(arguments) -> int:
 
 def command_check(arguments) -> int:
     """Environment and systemd checks. Starts no unit, reads no input, writes nothing."""
+    # The identity probe imports the native module in a child: measured before the
+    # outer limits, like rehearse. Everything after it runs under limit_outer.
+    environment = None
+    environment_stop = None
+    try:
+        environment = measure_full_environment(arguments.python, arguments.native_wheel)
+    except Stop as stop:
+        environment_stop = stop.reason
+    limit_outer(CHECK_OUTER_CPU_RLIMIT)
     systemd = Systemd()
     checks: dict[str, object] = {}
 
@@ -3312,8 +3358,7 @@ def command_check(arguments) -> int:
         if checks["launcher_revision_format"]
         else None
     }
-    try:
-        environment = measure_full_environment(arguments.python, arguments.native_wheel)
+    if environment is not None:
         checks["environment_identity"] = True
         report["environment"] = {
             "probe": environment["probe"],
@@ -3323,9 +3368,9 @@ def command_check(arguments) -> int:
             },
             "native": environment["native"],
         }
-    except Stop as stop:
+    else:
         checks["environment_identity"] = False
-        report["environment_stop"] = stop.reason
+        report["environment_stop"] = environment_stop
     if arguments.plan is not None:
         try:
             plan = validate_plan(
@@ -3344,10 +3389,32 @@ def command_check(arguments) -> int:
             checks["plan_valid"] = False
             report["plan_stop"] = stop.reason
     report["load_average_1m"] = round(os.getloadavg()[0], 2)
+    usage = outer_usage()
+    report["outer"] = {
+        "cpu_seconds": round(usage["cpu_seconds"], 3),
+        "max_rss_bytes": usage["max_rss_bytes"],
+        "children_max_rss_bytes": usage["children_max_rss_bytes"],
+    }
     report["checks"] = checks
     report["verdict"] = "PASS" if all(checks.values()) else "FAIL"
     sys.stdout.write(json.dumps(report, sort_keys=True, indent=1) + "\n")
     return 0 if report["verdict"] == "PASS" else 2
+
+
+def tree_bytes(root: Path) -> int:
+    """Bytes held under `root` (regular files, not following links); unreadable = cap."""
+    total = 0
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    try:
+        for current, _, names in os.walk(root, onerror=fail):
+            for name in names:
+                total += os.lstat(os.path.join(current, name)).st_size
+    except OSError:
+        return REHEARSAL_DISK_LIMIT + 1
+    return total
 
 
 def probe_expectation(probe: str, acceptance: dict) -> bool:
@@ -3417,14 +3484,17 @@ def command_rehearse(arguments) -> int:
     systemd = Systemd()
     results = []
     verdict = "PASS"
-    service_cpu_ns = 0
+    service_cpu_s = 0.0
     for probe in PROBES:
         limits = probe_limits(probe)
         spent = clocks()["raw"] - origin["raw"]
         worst = limits.runtime_max_sec + limits.timeout_stop_sec + WAIT_MARGIN + 60
+        used_cpu = service_cpu_s + outer_usage()["cpu_seconds"]
+        disk_worst = 2 * limits.fsize + limits.work_size + SMALL_FILE_CAP
         if (
             spent + worst > REHEARSAL_WALL_LIMIT
-            or service_cpu_ns / 1e9 + worst > REHEARSAL_CPU_LIMIT
+            or used_cpu + worst > REHEARSAL_CPU_LIMIT
+            or tree_bytes(root) + disk_worst > REHEARSAL_DISK_LIMIT
         ):
             results.append({"probe": probe, "met": False, "stop": "rehearsal_budget"})
             verdict = "FAIL"
@@ -3444,8 +3514,12 @@ def command_rehearse(arguments) -> int:
         data = canonical(plan)
         try:
             acceptance = start_and_accept(data, sha256_hex(data), systemd)
-            service_cpu_ns += int(
-                (acceptance.get("systemd") or {}).get("cpu_usage_nsec") or 0
+            counted = (acceptance.get("systemd") or {}).get("cpu_usage_nsec")
+            # A missing counter (a failed unit loses it) is charged at its full limit.
+            service_cpu_s += (
+                counted / 1e9
+                if type(counted) is int
+                else min(limits.service_cpu_limit, limits.runtime_max_sec)
             )
             met = probe_expectation(probe, acceptance)
             results.append(
@@ -3467,14 +3541,28 @@ def command_rehearse(arguments) -> int:
         if not met:
             verdict = "FAIL"
             break
+    final_wall = clocks()["raw"] - origin["raw"]
+    final_cpu = service_cpu_s + outer_usage()["cpu_seconds"]
+    final_disk = tree_bytes(root)
+    if (
+        final_wall > REHEARSAL_WALL_LIMIT
+        or final_cpu > REHEARSAL_CPU_LIMIT
+        or final_disk > REHEARSAL_DISK_LIMIT
+    ):
+        verdict = "FAIL"
     summary = {
         "schema": "lisjong-arena-647-hb02-rehearsal/1",
+        "budget": {
+            "wall_seconds": round(final_wall, 3),
+            "cpu_seconds": round(final_cpu, 3),
+            "disk_bytes": final_disk,
+        },
         "verdict": verdict,
         "launcher_sha256": digest,
         "launcher_revision": arguments.launcher_revision,
         "probes": results,
         "elapsed": round(clocks()["raw"] - origin["raw"], 3),
-        "service_cpu_seconds": round(service_cpu_ns / 1e9, 3),
+        "service_cpu_seconds": round(service_cpu_s, 3),
         "outer": outer_usage(),
     }
     _write_exclusive(root / "rehearsal.json", canonical(summary))

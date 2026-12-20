@@ -468,8 +468,12 @@ class PlanTests(unittest.TestCase):
         )
         self.assertEqual(plan["limits"]["runtime_max_sec"], 840)
         self.assertEqual(
-            plan["limits"]["memory_max"] + launch.OUTER_DATA_LIMIT, 2 * launch.GIB
+            plan["limits"]["memory_max"]
+            + launch.OUTER_DATA_LIMIT
+            + launch.CHILD_DATA_LIMIT,
+            2016 * launch.MIB,
         )
+        self.assertLessEqual(2016 * launch.MIB, launch.MEMORY_TREE_LIMIT)
         self.assertEqual(plan["run_byte_limit"], 24 * launch.MIB)
 
     def test_digest_canonical_form_and_rebuild_are_enforced(self) -> None:
@@ -928,6 +932,7 @@ class AcceptanceTests(unittest.TestCase):
                 "accept_elapsed": 2.0,
                 "cpu_seconds": 1.0,
                 "max_rss_bytes": 30 * launch.MIB,
+                "children_max_rss_bytes": 20 * launch.MIB,
                 "clock_ok": True,
             },
         }
@@ -1592,6 +1597,7 @@ class AcceptanceBudgetTests(unittest.TestCase):
             "total_elapsed": 400.0,
             "cpu_seconds": 1.0,
             "max_rss_bytes": 30 * launch.MIB,
+            "children_max_rss_bytes": 20 * launch.MIB,
             "clock_ok": True,
         }
         self.assertEqual(
@@ -1602,6 +1608,7 @@ class AcceptanceBudgetTests(unittest.TestCase):
             "total_elapsed": launch.total_wall_limit(self.limits) + 0.1,
             "cpu_seconds": launch.OUTER_CPU_LIMIT + 0.1,
             "max_rss_bytes": launch.OUTER_RSS_LIMIT + 1,
+            "children_max_rss_bytes": launch.CHILD_RSS_LIMIT + 1,
             "clock_ok": False,
             "start_exit": 1,
         }
@@ -1626,6 +1633,121 @@ class AcceptanceBudgetTests(unittest.TestCase):
             )
         done = systemd.run(["echo", "ok"], 5.0)
         self.assertEqual((done.returncode, done.stdout), (0, "ok\n"))
+
+
+class BudgetTests(unittest.TestCase):
+    """R3: memory of the whole tree and the cumulative rehearsal budget."""
+
+    setUp = AcceptanceTests.setUp
+    _evaluate = AcceptanceTests._evaluate
+
+    def _outer(self, **change) -> dict:
+        outer = {
+            "start_elapsed": 1.0,
+            "accept_elapsed": 2.0,
+            "cpu_seconds": 1.0,
+            "max_rss_bytes": 30 * launch.MIB,
+            "children_max_rss_bytes": 20 * launch.MIB,
+            "clock_ok": True,
+        }
+        return outer | change
+
+    def test_child_and_tree_memory_are_judged_from_measured_peaks(self) -> None:
+        big_child = self._evaluate(
+            outer=self._outer(children_max_rss_bytes=launch.CHILD_RSS_LIMIT + 1)
+        )
+        self.assertIn("outer_child_memory_over_limit", big_child["reasons"])
+        missing = self._evaluate(outer=self._outer(children_max_rss_bytes=None))
+        self.assertIn("tree_memory_over_2gib_or_unknown", missing["reasons"])
+        cgroup = _cgroup(self.limits) | {
+            "memory_peak": launch.MEMORY_TREE_LIMIT - 40 * launch.MIB
+        }
+        over = self._evaluate(cgroup=cgroup)
+        self.assertIn("tree_memory_over_2gib_or_unknown", over["reasons"])
+        self.assertEqual(self._evaluate()["verdict"], "ACCEPTED")
+
+    def test_the_outer_tree_fits_beside_the_service_cap(self) -> None:
+        total = (
+            launch.PRODUCTION_LIMITS.memory_max
+            + launch.OUTER_DATA_LIMIT
+            + launch.CHILD_DATA_LIMIT
+        )
+        self.assertLessEqual(total, launch.MEMORY_TREE_LIMIT)
+
+    def test_systemctl_children_carry_their_own_heap_limit(self) -> None:
+        done = launch.Systemd().run(
+            [
+                sys.executable,
+                "-c",
+                "import resource;print(resource.getrlimit(resource.RLIMIT_DATA)[0])",
+            ],
+            10.0,
+        )
+        self.assertEqual(done.stdout.strip(), str(launch.CHILD_DATA_LIMIT))
+
+    def _rehearse(self, cpu_nsec) -> dict:
+        base = _temp(self)
+        os.chmod(base, 0o700)
+        root = base / "rh"
+        calls = []
+
+        def accepted(data, sha, systemd, **kwargs):
+            calls.append(1)
+            return {
+                "verdict": "ACCEPTED",
+                "reasons": [],
+                "systemd": {"result": "success", "cpu_usage_nsec": cpu_nsec},
+                "cgroup": None,
+                "outer": {},
+            }
+
+        arguments = types.SimpleNamespace(
+            python="/x/python",
+            native_wheel=None,
+            launcher_revision="a" * 40,
+            root=str(root),
+        )
+        with (
+            mock.patch.object(launch, "measure_full_environment", return_value={}),
+            mock.patch.object(launch, "limit_outer"),
+            mock.patch.object(launch, "build_plan", return_value={}),
+            mock.patch.object(launch, "start_and_accept", side_effect=accepted),
+            mock.patch.object(launch, "probe_expectation", return_value=True),
+            redirect_stdout(io.StringIO()),
+        ):
+            code = launch.command_rehearse(arguments)
+        summary = json.loads((root / "rehearsal.json").read_bytes())
+        return {"code": code, "summary": summary, "calls": len(calls)}
+
+    def test_cumulative_service_cpu_stops_the_rehearsal(self) -> None:
+        result = self._rehearse(200 * 10**9)
+        self.assertEqual(result["code"], 2)
+        self.assertEqual(result["summary"]["verdict"], "FAIL")
+        self.assertLess(result["calls"], len(launch.PROBES))
+        self.assertEqual(result["summary"]["probes"][-1]["stop"], "rehearsal_budget")
+
+    def test_a_missing_cpu_counter_is_charged_at_the_limit(self) -> None:
+        result = self._rehearse(None)
+        self.assertGreater(result["summary"]["service_cpu_seconds"], 0)
+        self.assertIn("budget", result["summary"])
+
+    def test_a_cheap_rehearsal_passes_and_records_its_budget(self) -> None:
+        result = self._rehearse(1 * 10**9)
+        self.assertEqual(result["summary"]["verdict"], "PASS", result["summary"])
+        budget = result["summary"]["budget"]
+        self.assertLessEqual(budget["wall_seconds"], launch.REHEARSAL_WALL_LIMIT)
+        self.assertLessEqual(budget["cpu_seconds"], launch.REHEARSAL_CPU_LIMIT)
+        self.assertLessEqual(budget["disk_bytes"], launch.REHEARSAL_DISK_LIMIT)
+
+    def test_disk_is_counted_under_the_root(self) -> None:
+        base = _temp(self)
+        (base / "a").write_bytes(b"x" * 10)
+        (base / "d").mkdir()
+        (base / "d" / "b").write_bytes(b"y" * 5)
+        self.assertEqual(launch.tree_bytes(base), 15)
+        self.assertGreater(
+            launch.tree_bytes(base / "missing"), launch.REHEARSAL_DISK_LIMIT
+        )
 
 
 class IsolationProbeTests(unittest.TestCase):
