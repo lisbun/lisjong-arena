@@ -1102,6 +1102,15 @@ def _service_stdout(plan_sha256: str, *, hold=False, tamper=None) -> bytes:
     )
 
 
+GOOD_CAP = {
+    "memory_max": str(launch.CAP_MEMORY),
+    "memory_swap_max": "0",
+    "cpu_max": launch.CPU_MAX,
+    "pids_max": str(launch.CAP_TASKS),
+    "memory_peak": 600 * launch.MIB,
+}
+
+
 def _properties(limits: launch.Limits) -> dict:
     span = {
         1_000_000: "1s",
@@ -1165,6 +1174,7 @@ class AcceptanceTests(unittest.TestCase):
         files=None,
         stop_code=0,
         evidence=None,
+        cap=None,
     ):
         values = {
             "plan": self.plan,
@@ -1187,6 +1197,7 @@ class AcceptanceTests(unittest.TestCase):
                 "start_control_group": "/user.slice/hb02-launch.service",
                 "start_invocation": INVOCATION,
             },
+            "cap_slice": GOOD_CAP if cap is None else cap,
             "evidence_check": evidence
             or {
                 "latch_ok": True,
@@ -1591,6 +1602,9 @@ class StartAndAcceptTests(unittest.TestCase):
         self.sha = hashlib.sha256(self.data).hexdigest()
         patches = [
             mock.patch.object(launch, "on_mains", return_value=True),
+            mock.patch.object(launch, "verify_cap_slice", return_value=GOOD_CAP),
+            mock.patch.object(launch, "cap_slice_dir", return_value=self.base),
+            mock.patch.object(launch, "cap_slice_snapshot", return_value=GOOD_CAP),
             mock.patch.object(launch, "TICK", 0.01),
             # The unittest process is far larger than the launcher; its own peak
             # RSS says nothing about start / accept, so the outer usage is fixed.
@@ -2319,6 +2333,209 @@ class EvidenceVerificationTests(unittest.TestCase):
         self.assertIsNone(self._verify()["stderr"])
 
 
+class CapSliceTests(unittest.TestCase):
+    """R3: the whole tree (outer, children, service) sits under one kernel-enforced cap."""
+
+    INSIDE = (
+        "0::/user.slice/user-1000.slice/user@1000.service/hb02-cap.slice/run-r1.scope"
+    )
+
+    def test_membership_is_read_from_the_cgroup_path(self) -> None:
+        self.assertTrue(launch.in_cap_slice(self.INSIDE))
+        self.assertFalse(launch.in_cap_slice("0::/user.slice/app.slice/x.scope"))
+        self.assertFalse(launch.in_cap_slice("0::/x/hb02-cap.slice.evil/y"))
+        self.assertFalse(launch.in_cap_slice(None))
+        self.assertFalse(launch.in_cap_slice("1:name=x:/hb02-cap.slice"))
+        self.assertEqual(
+            launch.cap_slice_dir(self.INSIDE),
+            launch.CGROUP_ROOT
+            / "user.slice/user-1000.slice/user@1000.service/hb02-cap.slice",
+        )
+        self.assertEqual(
+            _stop(self, launch.cap_slice_dir, "0::/user.slice/x"),
+            "cap_slice_not_entered",
+        )
+
+    def test_the_slice_limits_must_be_exactly_the_fixed_ones(self) -> None:
+        self.assertIsNone(launch.cap_slice_problem(GOOD_CAP))
+        self.assertEqual(launch.cap_slice_problem(None), "cap_slice_unreadable")
+        for change, reason in (
+            ({"memory_max": "max"}, "cap_slice_limits_wrong"),
+            ({"memory_max": str(launch.CAP_MEMORY + 1)}, "cap_slice_limits_wrong"),
+            ({"memory_swap_max": "max"}, "cap_slice_limits_wrong"),
+            ({"cpu_max": "max 100000"}, "cap_slice_limits_wrong"),
+            ({"pids_max": "max"}, "cap_slice_limits_wrong"),
+            ({"memory_peak": None}, "cap_slice_peak_unreadable"),
+            ({"memory_peak": launch.CAP_MEMORY + 1}, "cap_slice_peak_over_limit"),
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(launch.cap_slice_problem(GOOD_CAP | change), reason)
+
+    def test_acceptance_needs_a_sound_slice(self) -> None:
+        case = AcceptanceTests()
+        case.setUp()
+        case._evaluate = types.MethodType(AcceptanceTests._evaluate, case)
+        self.assertEqual(case._evaluate()["verdict"], "ACCEPTED")
+        for cap, reason in (
+            ({}, "cap_slice_limits_wrong"),
+            (GOOD_CAP | {"memory_max": "max"}, "cap_slice_limits_wrong"),
+            (GOOD_CAP | {"memory_peak": None}, "cap_slice_peak_unreadable"),
+            (
+                GOOD_CAP | {"memory_peak": launch.CAP_MEMORY + 5},
+                "cap_slice_peak_over_limit",
+            ),
+        ):
+            with self.subTest(reason=reason):
+                result = case._evaluate(cap=cap)
+                self.assertEqual(result["verdict"], "INVALID")
+                self.assertIn(reason, result["reasons"])
+
+    def test_the_unit_joins_the_slice_and_systemd_must_say_so(self) -> None:
+        plan = _production_plan()
+        argv = launch.unit_argv(plan, "d" * 64)
+        self.assertIn(f"--slice={launch.CAP_SLICE}", argv)
+        self.assertEqual(
+            launch.expected_settings(launch.PRODUCTION_LIMITS)["Slice"],
+            launch.CAP_SLICE,
+        )
+        self.assertIn(
+            "Slice",
+            launch.settings_mismatch(
+                _properties(launch.PRODUCTION_LIMITS) | {"Slice": "app.slice"},
+                launch.PRODUCTION_LIMITS,
+            ),
+        )
+        self.assertEqual(plan["outer"]["cap_slice"], launch.CAP_SLICE)
+        self.assertEqual(plan["outer"]["cap_memory"], launch.CAP_MEMORY)
+
+    def _systemd(self, shown, returncode=0):
+        calls = []
+
+        class Fake(launch.Systemd):
+            def run(self, argv, timeout):
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, returncode, "", "")
+
+            def show(self, unit, names=launch.SHOW_PROPERTIES, timeout=10.0):
+                return shown
+
+        return Fake(), calls
+
+    def test_verify_reads_systemd_and_the_kernel_files(self) -> None:
+        base = _temp(self)
+        for name, text in {
+            "memory.max": str(launch.CAP_MEMORY),
+            "memory.swap.max": "0",
+            "cpu.max": launch.CPU_MAX,
+            "pids.max": str(launch.CAP_TASKS),
+            "memory.peak": "1000",
+        }.items():
+            (base / name).write_text(text)
+        shown = {
+            "MemoryMax": str(launch.CAP_MEMORY),
+            "MemorySwapMax": "0",
+            "CPUQuotaPerSecUSec": "1s",
+            "CPUQuotaPeriodUSec": "100ms",
+            "TasksMax": str(launch.CAP_TASKS),
+        }
+        systemd, _ = self._systemd(shown)
+        with (
+            mock.patch.object(launch, "cap_slice_dir", return_value=base),
+        ):
+            self.assertEqual(launch.verify_cap_slice(systemd)["memory_peak"], 1000)
+            (base / "memory.max").write_text("max")
+            self.assertEqual(
+                _stop(self, launch.verify_cap_slice, systemd), "cap_slice_limits_wrong"
+            )
+            (base / "memory.max").write_text(str(launch.CAP_MEMORY))
+            wrong, _ = self._systemd(shown | {"MemoryMax": "infinity"})
+            self.assertEqual(
+                _stop(self, launch.verify_cap_slice, wrong),
+                "cap_slice_settings_mismatch",
+            )
+
+    def test_outside_the_slice_the_command_sets_it_and_re_executes_inside(self) -> None:
+        systemd, calls = self._systemd({})
+        with (
+            mock.patch.object(
+                launch, "own_cgroup_text", return_value="0::/user.slice/x"
+            ),
+            mock.patch.object(launch.os, "execvp") as execvp,
+        ):
+            launch.enter_cap_slice(systemd, ["rehearse", "--python", "p"])
+        self.assertEqual(
+            calls[0][:5],
+            ["systemctl", "--user", "set-property", "--runtime", launch.CAP_SLICE],
+        )
+        self.assertIn(f"MemoryMax={launch.CAP_MEMORY}", calls[0])
+        self.assertIn("MemorySwapMax=0", calls[0])
+        self.assertIn("CPUQuota=100%", calls[0])
+        name, command = execvp.call_args.args
+        self.assertEqual(name, "systemd-run")
+        self.assertEqual(
+            command[:5],
+            [
+                "systemd-run",
+                "--user",
+                "--scope",
+                f"--slice={launch.CAP_SLICE}",
+                "--quiet",
+            ],
+        )
+        self.assertEqual(command[-3:], ["rehearse", "--python", "p"])
+        self.assertIn("-I", command)
+
+    def test_already_inside_does_nothing_and_failures_stop(self) -> None:
+        systemd, calls = self._systemd({})
+        with (
+            mock.patch.object(launch, "own_cgroup_text", return_value=self.INSIDE),
+            mock.patch.object(launch.os, "execvp") as execvp,
+        ):
+            launch.enter_cap_slice(systemd, ["check"])
+        self.assertEqual((calls, execvp.called), ([], False))
+        failing, _ = self._systemd({}, returncode=1)
+        with mock.patch.object(launch, "own_cgroup_text", return_value="0::/x"):
+            self.assertEqual(
+                _stop(self, launch.enter_cap_slice, failing, ["check"]),
+                "cap_slice_set_property_failed",
+            )
+        with (
+            mock.patch.object(launch, "own_cgroup_text", return_value="0::/x"),
+            mock.patch.object(launch.os, "execvp", side_effect=OSError),
+        ):
+            self.assertEqual(
+                _stop(self, launch.enter_cap_slice, systemd, ["check"]),
+                "cap_slice_exec_failed",
+            )
+
+    def test_only_check_rehearse_and_start_enter_the_slice(self) -> None:
+        for command, expected in (
+            ("plan", 0),
+            ("check", 1),
+            ("rehearse", 1),
+            ("start", 1),
+        ):
+            with self.subTest(command=command):
+                handlers = {
+                    name: (lambda arguments: 0)
+                    for name in ("plan", "check", "rehearse", "start")
+                }
+                with (
+                    mock.patch.object(launch, "enter_cap_slice") as enter,
+                    mock.patch.object(launch, "verify_cap_slice"),
+                    mock.patch.object(launch, "_parser") as parser,
+                    mock.patch.object(launch, "command_plan", handlers["plan"]),
+                    mock.patch.object(launch, "command_check", handlers["check"]),
+                    mock.patch.object(launch, "command_rehearse", handlers["rehearse"]),
+                    mock.patch.object(launch, "command_start", handlers["start"]),
+                ):
+                    parser.return_value.parse_args.return_value = types.SimpleNamespace(
+                        command=command
+                    )
+                    launch.main([command])
+                self.assertEqual(enter.call_count, expected)
+
+
 class BudgetTests(unittest.TestCase):
     """R3: memory of the whole tree and the cumulative rehearsal budget."""
 
@@ -2410,8 +2627,11 @@ class BudgetTests(unittest.TestCase):
             redirect_stdout(io.StringIO()),
         ):
             code = launch.command_rehearse(arguments)
-        summary = json.loads((root / "rehearsal.json").read_bytes())
-        return {"code": code, "summary": summary, "calls": len(calls)}
+        stored = (root / "rehearsal.json").read_bytes()
+        summary = json.loads(stored)
+        done = json.loads((root / "rehearsal.done.json").read_bytes())
+        self.assertEqual(done["rehearsal_sha256"], hashlib.sha256(stored).hexdigest())
+        return {"code": code, "summary": summary, "calls": len(calls), "done": done}
 
     def test_cumulative_service_cpu_stops_the_rehearsal(self) -> None:
         result = self._rehearse(200 * 10**9)
@@ -2423,15 +2643,94 @@ class BudgetTests(unittest.TestCase):
     def test_a_missing_cpu_counter_is_charged_at_the_limit(self) -> None:
         result = self._rehearse(None)
         self.assertGreater(result["summary"]["service_cpu_seconds"], 0)
-        self.assertIn("budget", result["summary"])
+        self.assertIn("final", result["done"])
 
     def test_a_cheap_rehearsal_passes_and_records_its_budget(self) -> None:
         result = self._rehearse(1 * 10**9)
         self.assertEqual(result["summary"]["verdict"], "PASS", result["summary"])
-        budget = result["summary"]["budget"]
+        self.assertFalse(result["done"]["late"])
+        budget = result["done"]["final"]
         self.assertLessEqual(budget["wall_seconds"], launch.REHEARSAL_WALL_LIMIT)
         self.assertLessEqual(budget["cpu_seconds"], launch.REHEARSAL_CPU_LIMIT)
         self.assertLessEqual(budget["disk_bytes"], launch.REHEARSAL_DISK_LIMIT)
+
+    def test_a_budget_that_only_the_final_save_exceeds_is_late_and_fails(self) -> None:
+        # the disk limit is just above what the probes held: the done marker's own room
+        # (counted before it is written) is what tips it over
+        with mock.patch.object(
+            launch, "REHEARSAL_DISK_LIMIT", launch.SMALL_FILE_CAP - 1
+        ):
+            result = self._rehearse(1 * 10**9)
+        self.assertTrue(result["done"]["late"])
+        self.assertEqual(result["code"], 2)
+
+    def test_the_identity_probe_child_is_bounded_in_time_and_output(self) -> None:
+        systemd = launch.Systemd()
+        self.assertEqual(
+            _stop(self, systemd.run, ["sleep", "5"], 1.0, data_limit=False),
+            "systemctl_timeout",
+        )
+        self.assertEqual(
+            _stop(
+                self,
+                systemd.run,
+                ["yes"],
+                10.0,
+                data_limit=False,
+                output_cap=2048,
+            ),
+            "systemctl_output_over_cap",
+        )
+        done = systemd.run(
+            [sys.executable, "-c", "print('ok')"], 10.0, data_limit=False, cwd="/"
+        )
+        self.assertEqual(done.stdout.strip(), "ok")
+
+    def test_a_missing_counter_with_a_known_wall_is_charged_by_that_wall(self) -> None:
+        limits = launch.probe_limits("normal")
+        base = _temp(self)
+        os.chmod(base, 0o700)
+        root = base / "rh"
+
+        def accepted(data, sha, systemd, **kwargs):
+            return {
+                "verdict": "ACCEPTED",
+                "reasons": [],
+                "systemd": {"result": "success", "cpu_usage_nsec": None},
+                "cgroup": None,
+                "outer": {"service_observed_seconds": 10.0},
+            }
+
+        arguments = types.SimpleNamespace(
+            python="/x/python",
+            native_wheel=None,
+            launcher_revision="a" * 40,
+            root=str(root),
+        )
+        with (
+            mock.patch.object(launch, "measure_full_environment", return_value={}),
+            mock.patch.object(launch, "limit_outer"),
+            mock.patch.object(
+                launch,
+                "outer_usage",
+                return_value={
+                    "cpu_seconds": 1.0,
+                    "max_rss_bytes": 1,
+                    "children_max_rss_bytes": 0,
+                },
+            ),
+            mock.patch.object(launch, "build_plan", return_value={}),
+            mock.patch.object(launch, "start_and_accept", side_effect=accepted),
+            mock.patch.object(launch, "probe_expectation", return_value=True),
+            mock.patch.object(launch, "PROBES", ("normal",)),
+            redirect_stdout(io.StringIO()),
+        ):
+            launch.command_rehearse(arguments)
+        summary = json.loads((root / "rehearsal.json").read_bytes())
+        self.assertEqual(
+            summary["service_cpu_seconds"],
+            10.0 + limits.timeout_stop_sec + limits.timeout_start_sec,
+        )
 
     def test_disk_is_counted_under_the_root(self) -> None:
         base = _temp(self)

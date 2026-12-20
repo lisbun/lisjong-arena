@@ -230,6 +230,30 @@ SOURCE_FILESYSTEM_PROBE = "/mnt/c/Dev/lisjong-artifacts"
 WORK = "/work"  # the tmpfs of the unit (TemporaryFileSystem); its working directory
 TMP_DIR = "/tmp"  # the second tmpfs of the unit
 DONE_SCHEMA = "lisjong-arena-647-hb02-done/1"
+REHEARSAL_DONE_SCHEMA = "lisjong-arena-647-hb02-rehearsal-done/1"
+# One slice holds the outer process (start / accept / rehearse / check), every child it
+# runs and the service. The kernel enforces its limits on the whole tree (R3): the
+# service's own MemoryMax stays 1920 MiB, so the outer side has at most 128 MiB.
+CAP_SLICE = "hb02-cap.slice"
+CAP_MEMORY = 2048 * MIB
+CAP_TASKS = 64
+CAP_SLICE_PROPERTIES = (
+    "MemoryAccounting=yes",
+    f"MemoryMax={CAP_MEMORY}",
+    "MemorySwapMax=0",
+    "CPUAccounting=yes",
+    "CPUQuota=100%",
+    "CPUQuotaPeriodSec=100ms",
+    f"TasksMax={CAP_TASKS}",
+)
+CAP_SLICE_EXPECTED = {
+    "MemoryMax": str(CAP_MEMORY),
+    "MemorySwapMax": "0",
+    "CPUQuotaPerSecUSec": 1_000_000,
+    "CPUQuotaPeriodUSec": 100_000,
+    "TasksMax": str(CAP_TASKS),
+}
+CAP_SLICE_SHOW = tuple(CAP_SLICE_EXPECTED)
 PRODUCTION_UNIT = "hb02-launch"
 EVIDENCE_FILES = ("latch.json", "plan.json", "service.out", "service.err")
 
@@ -1093,6 +1117,9 @@ def build_plan(
         "cpu_max": CPU_MAX,
         "outer": {
             "data_limit": OUTER_DATA_LIMIT,
+            "cap_slice": CAP_SLICE,
+            "cap_memory": CAP_MEMORY,
+            "cap_tasks": CAP_TASKS,
             "child_data_limit": CHILD_DATA_LIMIT,
             "child_rss_limit": CHILD_RSS_LIMIT,
             "memory_tree_limit": MEMORY_TREE_LIMIT,
@@ -2627,6 +2654,7 @@ SHOW_PROPERTIES = (
     "CPUUsageNSec",
     "NRestarts",
     "ControlGroup",
+    "Slice",
     "Type",
     "Restart",
     "RemainAfterExit",
@@ -2656,6 +2684,7 @@ def expected_settings(limits: Limits) -> dict:
     """systemd's view of the unit's effective settings, as `systemctl show` prints them."""
     return {
         "Type": "exec",
+        "Slice": CAP_SLICE,
         "Restart": "no",
         "RemainAfterExit": "yes",
         "KillMode": "control-group",
@@ -2745,6 +2774,7 @@ def unit_argv(plan: dict, plan_sha256: str) -> list[str]:
         "systemd-run",
         "--user",
         f"--unit={plan['unit']}",
+        f"--slice={CAP_SLICE}",
         "--remain-after-exit",
         "--quiet",
     ]
@@ -2764,7 +2794,16 @@ def _limit_child() -> None:
 class Systemd:
     """`systemctl --user` / `systemd-run --user` with bounded time and output."""
 
-    def run(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess:
+    def run(
+        self,
+        argv: list[str],
+        timeout: float,
+        *,
+        env: dict | None = None,
+        cwd: str | None = None,
+        data_limit: bool = True,
+        output_cap: int | None = None,
+    ) -> subprocess.CompletedProcess:
         """Run with a hard wall deadline and at most SYSTEMCTL_OUTPUT_CAP bytes of output.
 
         Exceeding either kills the child and is a Stop: a call never outlives the time
@@ -2778,8 +2817,11 @@ class Systemd:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            preexec_fn=_limit_child,
+            env=env,
+            cwd=cwd,
+            preexec_fn=_limit_child if data_limit else None,
         )
+        cap = SYSTEMCTL_OUTPUT_CAP if output_cap is None else output_cap
         selector = selectors.DefaultSelector()
         selector.register(process.stdout, selectors.EVENT_READ, "out")
         selector.register(process.stderr, selectors.EVENT_READ, "err")
@@ -2798,7 +2840,7 @@ class Systemd:
                         selector.unregister(key.fileobj)
                         continue
                     chunks[key.data] += data
-                    if len(chunks[key.data]) > SYSTEMCTL_OUTPUT_CAP:
+                    if len(chunks[key.data]) > cap:
                         failure = "systemctl_output_over_cap"
                         break
                 if failure:
@@ -3008,6 +3050,112 @@ def on_mains() -> bool:
     supplies = sorted(power.iterdir()) if power.is_dir() else []
     mains = [p for p in supplies if read_text(p / "type") == "Mains"]
     return any(read_text(p / "online") == "1" for p in mains)
+
+
+def _mismatch(properties: dict, expected: dict) -> list[str]:
+    wrong = []
+    for name, value in expected.items():
+        actual = properties.get(name)
+        if name in _SPAN_SETTINGS:
+            try:
+                actual = parse_timespan(actual) if type(actual) is str else None
+            except Stop:
+                actual = None
+        if actual != value:
+            wrong.append(name)
+    return wrong
+
+
+def own_cgroup_text() -> str | None:
+    return read_text(Path("/proc/self/cgroup"))
+
+
+def in_cap_slice(text: str | None = None) -> bool:
+    """This process runs inside the cap slice (from its own cgroup path, not a flag)."""
+    text = own_cgroup_text() if text is None else text
+    return (
+        text is not None
+        and text.startswith("0::/")
+        and "\n" not in text
+        and CAP_SLICE in text[len("0::/") :].split("/")
+    )
+
+
+def cap_slice_dir(text: str | None = None) -> Path:
+    text = own_cgroup_text() if text is None else text
+    require(in_cap_slice(text), "cap_slice_not_entered")
+    parts = text[len("0::/") :].split("/")
+    return CGROUP_ROOT.joinpath(*parts[: parts.index(CAP_SLICE) + 1])
+
+
+def cap_slice_snapshot(group: Path) -> dict:
+    peak = read_text(group / "memory.peak")
+    return {
+        "memory_max": read_text(group / "memory.max"),
+        "memory_swap_max": read_text(group / "memory.swap.max"),
+        "cpu_max": read_text(group / "cpu.max"),
+        "pids_max": read_text(group / "pids.max"),
+        "memory_peak": int(peak) if peak is not None and peak.isdigit() else None,
+    }
+
+
+def cap_slice_problem(snapshot: dict | None) -> str | None:
+    """None when the slice's kernel-level limits are exactly the fixed ones."""
+    if snapshot is None:
+        return "cap_slice_unreadable"
+    if (
+        snapshot.get("memory_max") != str(CAP_MEMORY)
+        or snapshot.get("memory_swap_max") != "0"
+        or snapshot.get("cpu_max") != CPU_MAX
+        or snapshot.get("pids_max") != str(CAP_TASKS)
+    ):
+        return "cap_slice_limits_wrong"
+    peak = snapshot.get("memory_peak")
+    if type(peak) is not int:
+        return "cap_slice_peak_unreadable"
+    if peak > CAP_MEMORY:
+        return "cap_slice_peak_over_limit"
+    return None
+
+
+def verify_cap_slice(systemd: "Systemd") -> dict:
+    """Before anything starts: the slice exists with the fixed limits, in force."""
+    group = cap_slice_dir()
+    shown = systemd.show(CAP_SLICE, CAP_SLICE_SHOW, timeout=10.0)
+    require(not _mismatch(shown, CAP_SLICE_EXPECTED), "cap_slice_settings_mismatch")
+    snapshot = cap_slice_snapshot(group)
+    problem = cap_slice_problem(snapshot)
+    require(problem is None, problem or "cap_slice_unreadable")
+    return snapshot
+
+
+def enter_cap_slice(systemd: "Systemd", argv: list[str]) -> None:
+    """Re-run this command inside the cap slice (does not return), or return if inside."""
+    if in_cap_slice():
+        return
+    done = systemd.run(
+        ["systemctl", "--user", "set-property", "--runtime", CAP_SLICE]
+        + list(CAP_SLICE_PROPERTIES),
+        20.0,
+    )
+    require(done.returncode == 0, "cap_slice_set_property_failed")
+    command = [
+        "systemd-run",
+        "--user",
+        "--scope",
+        f"--slice={CAP_SLICE}",
+        "--quiet",
+        "--",
+        sys.executable,
+        "-I",
+        "-B",
+        os.path.realpath(__file__),
+        *argv,
+    ]
+    try:
+        os.execvp("systemd-run", command)
+    except OSError:
+        raise Stop("cap_slice_exec_failed") from None
 
 
 LAUNCH_KEYS = frozenset(
@@ -3237,6 +3385,7 @@ def evaluate_acceptance(
     expected: Expected = None,
     recovery: dict | None = None,
     evidence_check: dict | None = None,
+    cap_slice: dict | None = None,
 ) -> dict:
     """Independent acceptance from systemd's own values and the framed records."""
     limits = plan_limits(plan)
@@ -3364,6 +3513,8 @@ def evaluate_acceptance(
         and outer.get("start_invocation") == invocation,
         "invocation_changed",
     )
+    cap_problem = cap_slice_problem(cap_slice)
+    need(cap_problem is None, cap_problem or "cap_slice_unreadable")
     check = evidence_check or {}
     need(check.get("latch_ok") is True, "latch_changed")
     need(check.get("plan_ok") is True, "plan_changed")
@@ -3511,6 +3662,7 @@ def evaluate_acceptance(
         },
         "cgroup": cgroup,
         "recovery": recovery,
+        "cap_slice": cap_slice,
         "frames": frames_seen,
         "evidence": evidence_check,
         "stdout": None
@@ -3565,6 +3717,7 @@ def start_and_accept(
         "unit_already_loaded",
     )
     require(on_mains(), "not_on_mains_power")
+    verify_cap_slice(systemd)
     parent = Path(plan["evidence_dir"]).parent
     require(shutil.disk_usage(parent).free >= FREE_DISK_MIN, "free_disk_below_minimum")
     evidence = latch(plan, plan_bytes, plan_sha256, origin["utc"])
@@ -3633,6 +3786,7 @@ def start_and_accept(
         outer["service_memory_peak"] = (
             None if snapshot is None else snapshot["memory_peak"]
         )
+        cap_after = cap_slice_snapshot(cap_slice_dir())
         stop_code = systemd.stop(service, min(20.0, left()))
         after_stop = systemd.show(
             service, ("LoadState", "ActiveState"), timeout=min(10.0, left())
@@ -3674,6 +3828,7 @@ def start_and_accept(
             outer=outer_final(),
             recovery=recovery,
             evidence_check=evidence_check,
+            cap_slice=cap_after,
         )
         # Parsing, the coverage re-validation and building the record are inside the
         # measurement: it is taken after evaluate_acceptance returns and judged again.
@@ -3696,6 +3851,7 @@ def start_and_accept(
             "systemd": {"result": None, "stop_exit_after_error": stop_code},
             "cgroup": None,
             "recovery": None,
+            "cap_slice": None,
             "frames": None,
             "evidence": None,
             "stdout": None,
@@ -3748,16 +3904,20 @@ def measure_full_environment(python: str, native_wheel: str | None) -> dict:
     measured = measure_environment(
         site, venv, Path(native_wheel) if native_wheel else None
     )
-    done = subprocess.run(
+    # Bounded in time and output; the native import needs more heap than a systemctl
+    # child, so no RLIMIT_DATA here: the cap slice bounds the whole tree instead.
+    done = Systemd().run(
         [python, "-I", "-B", "-c", IDENTITY_PROBE],
-        capture_output=True,
-        timeout=120,
-        cwd="/",
+        120.0,
         env=_child_environment(),
-        stdin=subprocess.DEVNULL,
+        cwd="/",
+        data_limit=False,
+        output_cap=64 * 1024,
     )
     require(done.returncode == 0, "identity_probe_failed")
-    probe = check_probe(strict_loads(done.stdout, "identity_probe_invalid"), site)
+    probe = check_probe(
+        strict_loads(done.stdout.encode("utf-8"), "identity_probe_invalid"), site
+    )
     return {**measured, "native_wheel_path": native_wheel, "probe": probe}
 
 
@@ -4148,11 +4308,19 @@ def command_rehearse(arguments) -> int:
         try:
             acceptance = start_and_accept(data, sha256_hex(data), systemd)
             counted = (acceptance.get("systemd") or {}).get("cpu_usage_nsec")
-            # A missing counter (a failed unit loses it) is charged at its full limit.
+            observed = (acceptance.get("outer") or {}).get("service_observed_seconds")
+            # CPUQuota=100%: CPU never exceeds wall time. A missing counter (a failed
+            # unit loses it) is charged at the observed wall plus the stop and start
+            # grace, or, if even that is unknown, at the probe's whole worst case.
             service_cpu_s += (
                 counted / 1e9
                 if type(counted) is int
-                else min(limits.service_cpu_limit, limits.runtime_max_sec)
+                else (observed + limits.timeout_stop_sec + limits.timeout_start_sec)
+                if type(observed) in (int, float)
+                else limits.runtime_max_sec
+                + limits.timeout_stop_sec
+                + limits.timeout_start_sec
+                + WAIT_MARGIN
             )
             met = probe_expectation(probe, acceptance)
             results.append(
@@ -4174,32 +4342,56 @@ def command_rehearse(arguments) -> int:
         if not met:
             verdict = "FAIL"
             break
-    final_wall = clocks()["raw"] - origin["raw"]
-    final_cpu = service_cpu_s + outer_usage()["cpu_seconds"]
-    final_disk = tree_bytes(root)
-    if (
-        final_wall > REHEARSAL_WALL_LIMIT
-        or final_cpu > REHEARSAL_CPU_LIMIT
-        or final_disk > REHEARSAL_DISK_LIMIT
-    ):
+
+    def budget() -> dict:
+        return {
+            "wall_seconds": round(clocks()["raw"] - origin["raw"], 3),
+            "cpu_seconds": round(service_cpu_s + outer_usage()["cpu_seconds"], 3),
+            "disk_bytes": tree_bytes(root),
+        }
+
+    def over(value: dict) -> bool:
+        return (
+            value["wall_seconds"] > REHEARSAL_WALL_LIMIT
+            or value["cpu_seconds"] > REHEARSAL_CPU_LIMIT
+            or value["disk_bytes"] > REHEARSAL_DISK_LIMIT
+        )
+
+    if over(budget()):
         verdict = "FAIL"
     summary = {
         "schema": "lisjong-arena-647-hb02-rehearsal/1",
-        "budget": {
-            "wall_seconds": round(final_wall, 3),
-            "cpu_seconds": round(final_cpu, 3),
-            "disk_bytes": final_disk,
-        },
         "verdict": verdict,
         "launcher_sha256": digest,
         "launcher_revision": arguments.launcher_revision,
         "probes": results,
-        "elapsed": round(clocks()["raw"] - origin["raw"], 3),
         "service_cpu_seconds": round(service_cpu_s, 3),
         "outer": outer_usage(),
     }
-    _write_exclusive(root / "rehearsal.json", canonical(summary))
-    sys.stdout.write(json.dumps(summary, sort_keys=True, indent=1) + "\n")
+    payload = canonical(summary)
+    _write_exclusive(root / "rehearsal.json", payload)
+    # rehearsal.json alone is not the result: the budget is taken again after its write
+    # (and after the done marker's own room is counted), and rehearsal.done.json says
+    # whether the whole rehearsal, saving included, stayed inside the first approval.
+    final = budget()
+    final["disk_bytes"] += SMALL_FILE_CAP
+    late = over(final)
+    done = {
+        "schema": REHEARSAL_DONE_SCHEMA,
+        "rehearsal_sha256": sha256_hex(payload),
+        "verdict_written": verdict,
+        "late": late,
+        "final": final,
+    }
+    _write_exclusive(root / "rehearsal.done.json", canonical(done))
+    if late:
+        verdict = "FAIL"
+    sys.stdout.write(
+        json.dumps(
+            {**summary, "verdict": verdict, "final": final}, sort_keys=True, indent=1
+        )
+        + "\n"
+    )
     return 0 if verdict == "PASS" else 2
 
 
@@ -4287,6 +4479,12 @@ def main(argv: list[str] | None = None) -> int:
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, signal.SIG_IGN)
     try:
+        if arguments.command in ("check", "rehearse", "start"):
+            # The kernel-enforced 2 GiB / 1 CPU boundary of the whole tree: re-run inside
+            # the cap slice first (identity measurement included), or stop.
+            enter_cap_slice(Systemd(), list(sys.argv[1:] if argv is None else argv))
+            if arguments.command != "check":
+                verify_cap_slice(Systemd())
         return handlers[arguments.command](arguments)
     except Stop as stop:
         sys.stdout.write(

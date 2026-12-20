@@ -184,6 +184,27 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
   - byte計上は`upper_bound_charged <= run_charged`と`max_game_charged <= run_charged`を要求します。
   - archive由来のwheelは、台帳（`VCS_WHEEL_LEDGER`、この版では空）に載らない限りidentity不明で拒否します。受け付けるのは、固定のrepository URLとcommitを持つVCS `direct_url`だけです。
 
+## 差分再レビュー（#649 comment 7883945892）への対応
+
+- **R3：2 GiBをkernelが強制する境界にする**
+  - `check`・`rehearse`・`start`は、まず`hb02-cap.slice`の中で再実行します（`systemctl --user set-property --runtime`でsliceの上限を設定し、`systemd-run --user --scope --slice=hb02-cap.slice`で入り直す）。入ったかどうかは自分のcgroup pathで判定し、環境変数は信用しません。
+  - sliceの上限は、`MemoryMax`2048 MiB・`MemorySwapMax=0`・`CPUQuota=100%`・`TasksMax=64`です。外側のprocess、各子、serviceの全体にkernelが課します。serviceの`MemoryMax`は1920 MiBのままなので、外側と子は合わせて最大128 MiBです。
+  - 開始前に、`systemctl show`の値とsliceのcgroupファイル（memory.max・memory.swap.max・cpu.max・pids.max）が固定値と一致することを確かめます。受理では、sliceのpeakと上限をもう一度確かめます。unitは`--slice=hb02-cap.slice`で入り、systemdの`Slice`が一致しなければ`settings_mismatch`です。
+  - identity測定の子（native import）もsliceの中で動き、時間（120秒）と出力（64 KiB）を縛ります。`RLIMIT_DATA`は補助として残し、上限の根拠にはしません。
+  - これは、承認済みの「単一service」設計に、親の共有sliceを加える変更です。WSL・systemd 255で成立しなければ、`cap_slice_*`で止まり、runもrehearsalも始まりません（HOLD）。
+- **R2：受理の証拠結合**
+  - 開始時の`ControlGroup`・`InvocationID`を保持し、受理時に同一であることを要求します。取れなかった場合は不明として扱います。
+  - latch・planは内容を再照合します。stderrは通常ファイルであることと、サイズ・sha256を、`O_NOFOLLOW`のchunk読みで確認します。
+  - launch記録は、plan種別ごとの`checks`の厳密な集合、`watch`、時刻順のphase（全て`exit`0）、既知のeventだけを許します。serveは`preflight_passed`と`run_started`のphase eventを出します。
+  - `acceptance.json`だけは成功の証拠ではありません。最終の測定は書込み後に取り、`acceptance.done.json`（受理ファイルのsha256、最終counter、late判定）が最後に書かれます。`start`は、done markerの判定を含む結果を返します。
+- **R4：回収と固有原因**
+  - 回収の証拠は、開始時に取ったcgroupだけです。不明（pathなし）はFAILで、正常・hold・isolationにも適用します。
+  - `frames`はpreflightの内容を再検証し、run開始のphase eventを要求します。`oom`はsliceのsampleまたはcgroupのoom_killを、`stdout_fsize`はstderrの固有marker（`stdout_fsize_efbig`）を要求します。
+- **R5：語彙と型**
+  - strataの各次元の値は、adapterの表（座席・巡目帯・待ち種別・立直状態など）で固定しました。必須mapは、実adapter出力と同じ形のキーと整数を要求します。
+  - 選択・identity・audit・exit codeの比較は、型まで含めて厳密です。
+- **rehearseの予算**：失敗unitのCPU欠損は、観測した壁時計＋stop・start猶予で計上します。最終保存の後に予算を取り直し、`rehearsal.done.json`にlate判定を残します。
+
 ## 未確認（rehearsalとv2で確認する）
 
 - WSL・systemd 255での次の挙動
