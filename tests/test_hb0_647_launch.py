@@ -1057,6 +1057,7 @@ def _service_stdout(plan_sha256: str, *, hold=False, tamper=None) -> bytes:
         "checks": {
             "limits_live_before_input": True,
             "network_only_lo": True,
+            "source_read_only": True,
             "environment_identity": True,
             "preflight_pass": True,
             "run_completed_and_consistent": True,
@@ -1065,8 +1066,10 @@ def _service_stdout(plan_sha256: str, *, hold=False, tamper=None) -> bytes:
         "resources": {"cpu_usage_usec": 1, "memory_peak": 1, "memory_swap_peak": 0},
         "elapsed_at_record": 10.0,
         "phases": {
+            "identity": {"end": 0.5},
             "preflight": {"start": 1.0, "end": 2.0, "exit": 0},
             "run": {"start": 2.0, "end": 9.0, "exit": 0},
+            "readback": {"end": 9.5},
         },
         "preflight_sha256": hashlib.sha256(preflight).hexdigest(),
         "run_summary_sha256": hashlib.sha256(summary).hexdigest(),
@@ -1085,6 +1088,13 @@ def _service_stdout(plan_sha256: str, *, hold=False, tamper=None) -> bytes:
         [
             launch.encode_frame("begin", _bytes(begin)),
             launch.encode_frame("preflight", preflight),
+            launch.encode_frame(
+                "event",
+                _bytes({"kind": "phase", "name": "preflight_passed", "t": 2.0}),
+            ),
+            launch.encode_frame(
+                "event", _bytes({"kind": "phase", "name": "run_started", "t": 2.0})
+            ),
             launch.encode_frame("runsum", summary),
             launch.encode_frame("run", output),
             launch.encode_frame("launch", _bytes(record)),
@@ -1154,6 +1164,7 @@ class AcceptanceTests(unittest.TestCase):
         outer=None,
         files=None,
         stop_code=0,
+        evidence=None,
     ):
         values = {
             "plan": self.plan,
@@ -1173,6 +1184,15 @@ class AcceptanceTests(unittest.TestCase):
                 "max_rss_bytes": 30 * launch.MIB,
                 "children_max_rss_bytes": 20 * launch.MIB,
                 "clock_ok": True,
+                "start_control_group": "/user.slice/hb02-launch.service",
+                "start_invocation": INVOCATION,
+            },
+            "evidence_check": evidence
+            or {
+                "latch_ok": True,
+                "plan_ok": True,
+                "stderr": {"bytes": 0, "sha256": "0" * 64},
+                "stderr_marker": None,
             },
         }
         return launch.evaluate_acceptance(**values)
@@ -1303,7 +1323,7 @@ class AcceptanceTests(unittest.TestCase):
             "records:run_output_digest_mismatch": _service_stdout(
                 self.sha, tamper=lambda r: r.update(run_output_sha256="0" * 64)
             ),
-            "records:run_exit_nonzero": _service_stdout(
+            "records:launch_phases_invalid": _service_stdout(
                 self.sha, tamper=lambda r: r["phases"]["run"].update(exit=2)
             ),
         }
@@ -1631,7 +1651,71 @@ class StartAndAcceptTests(unittest.TestCase):
         self.assertEqual(acceptance["verdict"], "INVALID")
         self.assertIn("outer_cpu_over_limit_final", acceptance["reasons"])
         evidence = self.base / "launch"
-        self.assertTrue((evidence / "acceptance.late.json").exists())
+        done = json.loads((evidence / "acceptance.done.json").read_bytes())
+        self.assertTrue(done["late"])
+        stored = (evidence / "acceptance.json").read_bytes()
+        self.assertEqual(done["acceptance_sha256"], hashlib.sha256(stored).hexdigest())
+
+    def test_a_success_is_only_complete_with_the_done_marker(self) -> None:
+        acceptance = launch.start_and_accept(self.data, self.sha, self._systemd())
+        evidence = self.base / "launch"
+        done = json.loads((evidence / "acceptance.done.json").read_bytes())
+        stored = (evidence / "acceptance.json").read_bytes()
+        self.assertEqual(acceptance["verdict"], "ACCEPTED", acceptance["reasons"])
+        self.assertFalse(done["late"])
+        self.assertEqual(done["acceptance_sha256"], hashlib.sha256(stored).hexdigest())
+        self.assertEqual(done["verdict_written"], "ACCEPTED")
+
+    def test_an_unknown_control_group_at_start_is_never_an_acceptance(self) -> None:
+        systemd = self._systemd()
+        original = systemd.show
+
+        def show(unit, names=launch.SHOW_PROPERTIES, timeout=10.0):
+            result = original(unit, names, timeout)
+            if "ControlGroup" in result:
+                result["ControlGroup"] = ""
+            return result
+
+        systemd.show = show
+        acceptance = launch.start_and_accept(self.data, self.sha, systemd)
+        self.assertEqual(acceptance["verdict"], "INVALID")
+        self.assertIn("control_group_changed", acceptance["reasons"])
+        self.assertFalse(acceptance["recovery"]["group_known"])
+        self.assertIsNone(acceptance["recovery"]["cgroup_dir_exists"])
+
+    def test_a_changed_invocation_after_start_is_invalid(self) -> None:
+        systemd = self._systemd()
+        original = systemd.show
+        calls = {"n": 0}
+
+        def show(unit, names=launch.SHOW_PROPERTIES, timeout=10.0):
+            result = original(unit, names, timeout)
+            if "InvocationID" in result:
+                calls["n"] += 1
+                # the first call (start) sees one id, the final read another
+                result["InvocationID"] = ("a" if calls["n"] == 1 else "b") * 32
+            return result
+
+        systemd.show = show
+        acceptance = launch.start_and_accept(self.data, self.sha, systemd)
+        self.assertEqual(acceptance["verdict"], "INVALID")
+        self.assertIn("invocation_changed", acceptance["reasons"])
+
+    def test_a_changed_plan_file_after_start_is_invalid(self) -> None:
+        systemd = self._systemd()
+        original = systemd.run
+
+        def run(argv, timeout):
+            done = original(argv, timeout)
+            if argv[0] == "systemd-run":
+                evidence = Path(argv[argv.index("--evidence") + 1])
+                (evidence / "plan.json").write_bytes(b"{}")
+            return done
+
+        systemd.run = run
+        acceptance = launch.start_and_accept(self.data, self.sha, systemd)
+        self.assertEqual(acceptance["verdict"], "INVALID")
+        self.assertIn("plan_changed", acceptance["reasons"])
 
     def test_failed_unit_is_invalid(self) -> None:
         acceptance = launch.start_and_accept(
@@ -1651,7 +1735,8 @@ class StartAndAcceptTests(unittest.TestCase):
         systemd.run = broken
         acceptance = launch.start_and_accept(self.data, self.sha, systemd)
         self.assertEqual(acceptance["verdict"], "INVALID")
-        self.assertEqual(acceptance["reasons"], ["outer_error:timeoutexpired"])
+        self.assertEqual(acceptance["reasons"][0], "outer_error:timeoutexpired")
+        self.assertIn("start_exit_nonzero", acceptance["reasons"])
         stored = json.loads((self.base / "launch" / "acceptance.json").read_bytes())
         self.assertEqual(stored["verdict"], "INVALID")
         self.assertEqual(systemd.stopped, 1)
@@ -1809,6 +1894,94 @@ class AcceptanceBudgetTests(unittest.TestCase):
     setUp = AcceptanceTests.setUp
     _evaluate = AcceptanceTests._evaluate
 
+    def test_evidence_and_identity_bound_at_start_must_still_hold(self) -> None:
+        good = {
+            "latch_ok": True,
+            "plan_ok": True,
+            "stderr": {"bytes": 0, "sha256": "0" * 64},
+            "stderr_marker": None,
+        }
+        cases = {
+            "latch_changed": good | {"latch_ok": False},
+            "plan_changed": good | {"plan_ok": False},
+            "stderr_unverified": good | {"stderr": None},
+        }
+        for reason, evidence in cases.items():
+            with self.subTest(reason=reason):
+                acceptance = self._evaluate(evidence=evidence)
+                self.assertEqual(acceptance["verdict"], "INVALID")
+                self.assertIn(reason, acceptance["reasons"])
+        mismatch = self._evaluate(
+            evidence=good | {"stderr": {"bytes": 5, "sha256": "0" * 64}}
+        )
+        self.assertIn("stderr_unverified", mismatch["reasons"])
+        for change, reason in (
+            ({"start_control_group": "/elsewhere.service"}, "control_group_changed"),
+            ({"start_control_group": None}, "control_group_changed"),
+            ({"start_invocation": "f" * 32}, "invocation_changed"),
+            ({"start_invocation": None}, "invocation_changed"),
+        ):
+            with self.subTest(reason=reason, change=change):
+                outer = {
+                    "start_elapsed": 1.0,
+                    "accept_elapsed": 2.0,
+                    "cpu_seconds": 1.0,
+                    "max_rss_bytes": 30 * launch.MIB,
+                    "children_max_rss_bytes": 20 * launch.MIB,
+                    "clock_ok": True,
+                    "start_control_group": "/user.slice/hb02-launch.service",
+                    "start_invocation": INVOCATION,
+                } | change
+                self.assertIn(reason, self._evaluate(outer=outer)["reasons"])
+
+    def test_missing_or_contradicting_launch_fields_are_refused(self) -> None:
+        def drop_latched(r):
+            r["watch"] = {"ticks": 3}
+
+        cases = {
+            "launch_watch_latched": [
+                drop_latched,
+                lambda r: r.update(watch={}),
+                lambda r: r["watch"].update(ticks=0),
+            ],
+            "launch_phases_invalid": [
+                lambda r: r.update(phases={}),
+                lambda r: r["phases"].pop("readback"),
+                lambda r: r["phases"]["run"].update(start=1.0),
+                lambda r: r["phases"]["preflight"].update(exit=True),
+                lambda r: r["phases"].update(extra={"end": 1.0}),
+                lambda r: r["phases"]["identity"].update(end=-1),
+            ],
+            "launch_check_failed": [
+                lambda r: r["checks"].pop("source_read_only"),
+                lambda r: r["checks"].update(unknown_check=True),
+                lambda r: r.update(checks={"preflight_pass": True}),
+            ],
+        }
+        for reason, changes in cases.items():
+            for index, change in enumerate(changes):
+                with self.subTest(reason=reason, case=index):
+                    acceptance = self._evaluate(
+                        stdout=_service_stdout(self.sha, tamper=change)
+                    )
+                    self.assertEqual(acceptance["verdict"], "INVALID")
+                    self.assertIn(f"records:{reason}", acceptance["reasons"])
+
+    def test_events_must_be_known_and_well_formed(self) -> None:
+        good = _service_stdout(self.sha)
+        frames = launch.parse_frames(good)
+        free = launch.encode_frame("event", _bytes({"kind": "note", "text": "free"}))
+        rebuilt = b"".join(
+            [launch.encode_frame(k, p) for k, p in frames[:2]]
+            + [free]
+            + [launch.encode_frame(k, p) for k, p in frames[2:]]
+        )
+        acceptance = self._evaluate(stdout=rebuilt)
+        self.assertIn("records:events_invalid", acceptance["reasons"])
+        summary = launch.frame_summary(rebuilt)
+        self.assertFalse(summary["events_valid"])
+        self.assertEqual(summary["kinds"][0], "begin")
+
     def test_launch_record_fields_are_checked_independently(self) -> None:
         cases = {
             "launch_check_failed": lambda r: r["checks"].update(
@@ -1880,6 +2053,7 @@ class ProbeExpectationTests(unittest.TestCase):
     GONE = {
         "stop_exit": 0,
         "unit_inactive": True,
+        "group_known": True,
         "cgroup_dir_exists": False,
         "procs_after": None,
         "populated_after": None,
@@ -1895,7 +2069,13 @@ class ProbeExpectationTests(unittest.TestCase):
             "outer": {},
             "cgroup": None,
             "recovery": dict(self.GONE),
-            "frame_kinds": ["begin", "preflight"],
+            "frames": {
+                "kinds": ["begin", "preflight"],
+                "phase_events": ["preflight_passed", "run_started"],
+                "events_valid": True,
+                "preflight_valid": True,
+            },
+            "evidence": {"stderr_marker": None},
             "stdout": {"bytes": 100},
         }
         if probe == "normal":
@@ -1954,8 +2134,14 @@ class ProbeExpectationTests(unittest.TestCase):
                 "outer": {"max_procs_seen": 3},
             }
         if probe == "oom":
-            return base | {"systemd": {"result": "oom-kill"}}
-        return base | {"stdout": {"bytes": limits.fsize}}
+            return base | {
+                "systemd": {"result": "oom-kill"},
+                "outer": {"max_oom_kill_seen": 1},
+            }
+        return base | {
+            "stdout": {"bytes": limits.fsize},
+            "evidence": {"stderr_marker": "stdout_fsize_efbig"},
+        }
 
     def test_each_probe_passes_with_its_own_evidence(self) -> None:
         for probe in launch.PROBES:
@@ -2007,13 +2193,51 @@ class ProbeExpectationTests(unittest.TestCase):
                 "launcher_kill", systemd={"result": "signal", "exec_main_status": "15"}
             )
         )
-        self.assertFalse(broken("launcher_kill", frame_kinds=["begin"]))
+        self.assertFalse(
+            broken(
+                "launcher_kill",
+                frames={
+                    "kinds": ["begin", "preflight"],
+                    "phase_events": ["preflight_passed"],
+                    "events_valid": True,
+                    "preflight_valid": True,
+                },
+            )
+        )
+        self.assertFalse(
+            broken(
+                "oom",
+                frames={
+                    "kinds": ["begin", "preflight"],
+                    "phase_events": ["preflight_passed", "run_started"],
+                    "events_valid": True,
+                    "preflight_valid": False,
+                },
+            )
+        )
+        self.assertFalse(broken("oom", outer={}))
+        self.assertFalse(broken("stdout_fsize", evidence={"stderr_marker": None}))
+        self.assertFalse(
+            broken(
+                "normal",
+                recovery=dict(self.GONE, group_known=False, cgroup_dir_exists=None),
+            )
+        )
+        self.assertFalse(broken("hold", recovery=None))
         self.assertFalse(
             broken("runtime_timeout", outer={"service_observed_seconds": 2.0})
         )
         self.assertFalse(broken("runtime_timeout", systemd={"result": "exit-code"}))
         self.assertFalse(broken("oom", systemd={"result": "exit-code"}))
-        self.assertFalse(broken("oom", cgroup={"memory_events": {"oom_kill": 0}}))
+        self.assertFalse(
+            broken(
+                "oom",
+                cgroup={"memory_events": {"oom_kill": 0}},
+                outer={"max_oom_kill_seen": 0},
+            )
+        )
+        # an event seen only by the sampler is evidence too, a zero everywhere is not
+        self.assertTrue(broken("oom", cgroup={"memory_events": {"oom_kill": 0}}))
         self.assertFalse(broken("late_deadline", launch={"stop_reason": "deadline"}))
         self.assertFalse(
             broken("late_exit", launch={"verdict": "PASS", "elapsed_at_record": 99.0})
@@ -2035,6 +2259,64 @@ class ProbeExpectationTests(unittest.TestCase):
         limits = launch.probe_limits("runtime_timeout")
         self.assertEqual(limits.runtime_max_sec, 20)
         self.assertLess(limits.runtime_max_sec, limits.self_stop_deadline)
+
+
+class EvidenceVerificationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.base = _temp(self)
+        os.chmod(self.base, 0o700)
+        self.plan = _production_plan(evidence_dir=str(self.base / "launch"))
+        self.data = launch.canonical(self.plan)
+        self.sha = hashlib.sha256(self.data).hexdigest()
+        self.limits = launch.PRODUCTION_LIMITS
+        self.evidence = launch.latch(self.plan, self.data, self.sha, 1000.0)
+
+    def _verify(self) -> dict:
+        return launch.verify_evidence(
+            self.evidence, self.plan, self.data, self.sha, 1000.0, self.limits
+        )
+
+    def test_unchanged_evidence_verifies_and_stderr_is_hashed(self) -> None:
+        (self.evidence / "service.err").write_bytes(b"stdout_fsize_efbig\n")
+        result = self._verify()
+        self.assertTrue(result["latch_ok"] and result["plan_ok"])
+        self.assertEqual(result["stderr"]["bytes"], 19)
+        self.assertEqual(
+            result["stderr"]["sha256"],
+            hashlib.sha256(b"stdout_fsize_efbig\n").hexdigest(),
+        )
+        self.assertEqual(result["stderr_marker"], "stdout_fsize_efbig")
+
+    def test_changed_latch_plan_or_stderr_do_not_verify(self) -> None:
+        for name, key in (("latch.json", "latch_ok"), ("plan.json", "plan_ok")):
+            with self.subTest(name=name):
+                path = self.evidence / name
+                original = path.read_bytes()
+                path.write_bytes(original + b" ")
+                self.assertFalse(self._verify()[key])
+                path.write_bytes(original)
+                self.assertTrue(self._verify()[key])
+        self.assertFalse(
+            launch.verify_evidence(
+                self.evidence, self.plan, self.data, self.sha, 2000.0, self.limits
+            )["latch_ok"]
+        )
+
+    def test_stderr_must_be_a_regular_file_within_the_cap(self) -> None:
+        err = self.evidence / "service.err"
+        err.unlink()
+        os.symlink(self.base / "elsewhere", err)
+        self.assertIsNone(self._verify()["stderr"])
+        err.unlink()
+        err.write_bytes(b"x" * 100)
+        tight = dataclasses.replace(self.limits, fsize=50)
+        result = launch.verify_evidence(
+            self.evidence, self.plan, self.data, self.sha, 1000.0, tight
+        )
+        self.assertIsNone(result["stderr"])
+        self.assertIsNone(result["stderr_marker"])
+        err.unlink()
+        self.assertIsNone(self._verify()["stderr"])
 
 
 class BudgetTests(unittest.TestCase):

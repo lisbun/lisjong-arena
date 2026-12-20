@@ -229,6 +229,7 @@ DEFAULT_SOURCE = "/mnt/c/Dev/lisjong-artifacts/issue-399/strong-bot-pilot-202612
 SOURCE_FILESYSTEM_PROBE = "/mnt/c/Dev/lisjong-artifacts"
 WORK = "/work"  # the tmpfs of the unit (TemporaryFileSystem); its working directory
 TMP_DIR = "/tmp"  # the second tmpfs of the unit
+DONE_SCHEMA = "lisjong-arena-647-hb02-done/1"
 PRODUCTION_UNIT = "hb02-launch"
 EVIDENCE_FILES = ("latch.json", "plan.json", "service.out", "service.err")
 
@@ -2424,9 +2425,16 @@ def serve(arguments, stdout=None, stderr=None) -> int:
                     out.stream.write(block)
                     out.stream.flush()
             except OSError as error:
-                raise Stop(
+                marker = (
                     f"stdout_fsize_{errno.errorcode.get(error.errno, 'other').lower()}"
-                ) from None
+                )
+                # stderr is a separate file with its own room: the cause is left there.
+                try:
+                    err.write(marker.encode("ascii") + b"\n")
+                    err.flush()
+                except OSError, ValueError:
+                    pass
+                raise Stop(marker) from None
 
         if plan["runner"] == "adapter":
             # The Pilot directory is not listed under ReadOnlyPaths: its read-only state is
@@ -2483,8 +2491,10 @@ def serve(arguments, stdout=None, stderr=None) -> int:
         out.frame("preflight", preflight)
         selection = check_preflight(preflight, code)
         record["checks"]["preflight_pass"] = True
+        out.event({"kind": "phase", "name": "preflight_passed", "t": watch.elapsed()})
 
         started = round(watch.elapsed(), 3)
+        out.event({"kind": "phase", "name": "run_started", "t": started})
         child = Child(
             run_argv,
             watch=watch,
@@ -2864,6 +2874,85 @@ def _plain_private_dir(path: Path, reason: str) -> None:
     require(status.st_uid == os.getuid() and not status.st_mode & 0o022, reason)
 
 
+def latch_bytes(plan: dict, plan_sha256: str, started_utc: float) -> bytes:
+    return canonical(
+        {
+            "schema": LATCH_SCHEMA,
+            "plan_sha256": plan_sha256,
+            "kind": plan["kind"],
+            "unit": plan["unit"],
+            "launcher_sha256": plan["launcher"]["sha256"],
+            "started_utc": round(started_utc, 3),
+        }
+    )
+
+
+STDERR_MARKERS = frozenset(("stdout_fsize_efbig",))
+
+
+def stream_digest(path: Path, cap: int) -> tuple[int, str]:
+    """(size, sha256) of a regular file read with O_NOFOLLOW in chunks, never past `cap`."""
+    status = os.lstat(path)
+    require(
+        stat.S_ISREG(status.st_mode) and status.st_size <= cap, "evidence_file_invalid"
+    )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(path, flags)
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        while True:
+            chunk = os.read(descriptor, 1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            require(total <= cap, "evidence_file_invalid")
+            digest.update(chunk)
+    finally:
+        os.close(descriptor)
+    return total, digest.hexdigest()
+
+
+def verify_evidence(
+    evidence: Path,
+    plan: dict,
+    plan_bytes: bytes,
+    plan_sha256: str,
+    started_utc: float,
+    limits: Limits,
+) -> dict:
+    """Re-read what the latch wrote: contents, not names. Anything unreadable is False."""
+    result = {
+        "latch_ok": False,
+        "plan_ok": False,
+        "stderr": None,
+        "stderr_marker": None,
+    }
+    try:
+        stored = _read_bounded(
+            evidence / "latch.json", SMALL_FILE_CAP, "latch_unreadable"
+        )
+        result["latch_ok"] = stored == latch_bytes(plan, plan_sha256, started_utc)
+        stored_plan = _read_bounded(
+            evidence / "plan.json", SMALL_FILE_CAP, "plan_unreadable"
+        )
+        result["plan_ok"] = (
+            stored_plan == plan_bytes and sha256_hex(stored_plan) == plan_sha256
+        )
+    except Stop, OSError:
+        pass
+    try:
+        size, digest = stream_digest(evidence / "service.err", limits.fsize)
+        result["stderr"] = {"bytes": size, "sha256": digest}
+        if size <= 64:
+            text = _read_bounded(evidence / "service.err", 64, "stderr_unreadable")
+            marker = text.decode("ascii", "replace").strip()
+            result["stderr_marker"] = marker if marker in STDERR_MARKERS else None
+    except Stop, OSError:
+        pass
+    return result
+
+
 def latch(plan: dict, plan_bytes: bytes, plan_sha256: str, started_utc: float) -> Path:
     """Consume the one start before anything is read: a directory that exists is used."""
     evidence = Path(plan["evidence_dir"])
@@ -2872,15 +2961,9 @@ def latch(plan: dict, plan_bytes: bytes, plan_sha256: str, started_utc: float) -
         os.mkdir(evidence, 0o700)
     except FileExistsError:
         raise Stop("latch_exists") from None
-    latch_value = {
-        "schema": LATCH_SCHEMA,
-        "plan_sha256": plan_sha256,
-        "kind": plan["kind"],
-        "unit": plan["unit"],
-        "launcher_sha256": plan["launcher"]["sha256"],
-        "started_utc": round(started_utc, 3),
-    }
-    _write_exclusive(evidence / "latch.json", canonical(latch_value))
+    _write_exclusive(
+        evidence / "latch.json", latch_bytes(plan, plan_sha256, started_utc)
+    )
     _write_exclusive(evidence / "plan.json", plan_bytes)
     _write_exclusive(evidence / "service.out", b"")
     _write_exclusive(evidence / "service.err", b"")
@@ -2935,36 +3018,93 @@ LAUNCH_KEYS = frozenset(
         "run_output_sha256", "unit", "probe",
     )
 )  # fmt: skip
+ISOLATION_CHECK_NAMES = frozenset(
+    (
+        "network_only_lo",
+        "socket_inet_denied",
+        "socket_unix_denied",
+        "evidence_dir_read_only",
+        "evidence_parent_read_only",
+        "launcher_dir_read_only",
+        "venv_read_only",
+        "home_read_only",
+        "source_filesystem_reachable",
+        "source_filesystem_read_only",
+        "work_is_tmpfs_of_size",
+        "tmp_is_tmpfs_of_size",
+        "single_file_bounded_by_fsize",
+        "work_total_bounded_by_tmpfs",
+        "tmp_total_bounded_by_tmpfs",
+    )
+)
+_BASE_CHECKS = frozenset(("limits_live_before_input", "network_only_lo"))
+_RUN_CHECKS = frozenset(
+    ("environment_identity", "preflight_pass", "run_completed_and_consistent")
+)
+
+
+def expected_check_names(plan: dict, isolation_only: bool) -> frozenset:
+    """The exact set of checks a complete launch record of this plan carries."""
+    if isolation_only:
+        return _BASE_CHECKS | ISOLATION_CHECK_NAMES
+    names = _BASE_CHECKS | _RUN_CHECKS
+    if plan["kind"] == "hb0.2":
+        names |= {"source_read_only"}
+    return names
+
+
+def _phase_ordering_problem(phases: dict, elapsed: float) -> str | None:
+    shape = {
+        "identity": ("end",),
+        "preflight": ("start", "end", "exit"),
+        "run": ("start", "end", "exit"),
+        "readback": ("end",),
+    }
+    if type(phases) is not dict or set(phases) != set(shape):
+        return "launch_phases_invalid"
+    times = []
+    for name, keys in shape.items():
+        entry = phases[name]
+        if type(entry) is not dict or set(entry) != set(keys):
+            return "launch_phases_invalid"
+        for key in keys:
+            if key == "exit":
+                if type(entry[key]) is not int or entry[key] != 0:
+                    return "launch_phases_invalid"
+            elif type(entry[key]) not in (int, float) or entry[key] < 0:
+                return "launch_phases_invalid"
+        times += [entry[k] for k in keys if k != "exit"]
+    if times != sorted(times) or times[-1] > elapsed:
+        return "launch_phases_invalid"
+    return None
 
 
 def launch_fields_problem(launch: dict, plan: dict, isolation_only: bool) -> str | None:
     """Independent check of the launch record's own fields (None when sound).
 
-    A launch record that says PASS / HOLD must show every check true, no latched watch,
-    the plan's kind and finite, ordered phase times. Unknown keys are refused.
+    A launch record that says PASS / HOLD carries exactly the checks of its plan, all true;
+    a watch that never latched and ticked; ordered phase times each with exit 0; and an
+    elapsed time inside the self-stop deadline. Unknown keys are refused.
     """
     if not set(launch) <= LAUNCH_KEYS:
         return "launch_unknown_key"
     if launch.get("kind") != plan["kind"]:
         return "launch_kind_mismatch"
     checks = launch.get("checks")
-    if (
-        type(checks) is not dict
-        or not checks
-        or not all(type(v) is bool for v in checks.values())
-    ):
+    if type(checks) is not dict or not all(type(v) is bool for v in checks.values()):
         return "launch_checks_not_bool"
-    required = {"limits_live_before_input", "network_only_lo"}
-    if not isolation_only:
-        required |= {
-            "environment_identity",
-            "preflight_pass",
-            "run_completed_and_consistent",
-        }
-    if not required <= set(checks) or not all(checks.values()):
+    if set(checks) != expected_check_names(plan, isolation_only) or not all(
+        checks.values()
+    ):
         return "launch_check_failed"
     watch = launch.get("watch")
-    if type(watch) is not dict or watch.get("latched") is not None:
+    if (
+        type(watch) is not dict
+        or "latched" not in watch
+        or watch["latched"] is not None
+        or type(watch.get("ticks")) is not int
+        or watch["ticks"] <= 0
+    ):
         return "launch_watch_latched"
     elapsed = launch.get("elapsed_at_record")
     if (
@@ -2973,9 +3113,68 @@ def launch_fields_problem(launch: dict, plan: dict, isolation_only: bool) -> str
     ):
         return "launch_elapsed_invalid"
     phases = launch.get("phases")
-    if type(phases) is not dict:
-        return "launch_phases_invalid"
-    return None
+    if isolation_only:
+        return None if phases == {} else "launch_phases_invalid"
+    return _phase_ordering_problem(phases, elapsed)
+
+
+EVENT_PHASES = ("preflight_passed", "run_started")
+EVENT_WARNINGS = frozenset(
+    ("time_over_80_percent", "cpu_over_80_percent", "memory_over_80_percent")
+)
+
+
+def frame_summary(stdout: bytes | None) -> dict | None:
+    """What the framed stdout shows, from known fields only (no free value is kept)."""
+    if stdout is None:
+        return None
+    try:
+        frames = parse_frames(stdout)
+    except Stop:
+        return None
+    kinds = [kind for kind, _ in frames]
+    phase_events, warnings, valid = [], [], True
+    for kind, payload in frames:
+        if kind != "event":
+            continue
+        try:
+            event = strict_loads(payload, "event_invalid")
+        except Stop:
+            valid = False
+            continue
+        if (
+            type(event) is dict
+            and set(event) == {"kind", "name", "t"}
+            and event["kind"] == "phase"
+            and event["name"] in EVENT_PHASES
+            and type(event["t"]) in (int, float)
+        ):
+            phase_events.append(event["name"])
+        elif (
+            type(event) is dict
+            and set(event) == {"kind", "code", "t"}
+            and event["kind"] == "warning"
+            and event["code"] in EVENT_WARNINGS
+            and type(event["t"]) in (int, float)
+        ):
+            warnings.append(event["code"])
+        else:
+            valid = False
+    preflight_valid = False
+    for kind, payload in frames:
+        if kind == "preflight":
+            try:
+                check_preflight(payload, 0)
+                preflight_valid = True
+            except Stop:
+                preflight_valid = False
+    return {
+        "kinds": [k for k in kinds if k != "event"],
+        "phase_events": phase_events,
+        "warnings": warnings,
+        "events_valid": valid,
+        "preflight_valid": preflight_valid,
+    }
 
 
 def total_wall_limit(limits: Limits) -> float:
@@ -2985,8 +3184,7 @@ def total_wall_limit(limits: Limits) -> float:
     )
 
 
-def apply_final_budget(acceptance: dict, final: dict, limits: Limits) -> dict:
-    """Judge the counters taken after the last step; only ever worsens the verdict."""
+def final_budget_reasons(final: dict, limits: Limits) -> list[str]:
     reasons = []
     if final.get("accept_elapsed", ACCEPT_WALL_LIMIT + 1) > ACCEPT_WALL_LIMIT:
         reasons.append("accept_over_time_final")
@@ -3002,6 +3200,21 @@ def apply_final_budget(acceptance: dict, final: dict, limits: Limits) -> dict:
         reasons.append("outer_clock_invalid_final")
     if final.get("start_exit") != 0:
         reasons.append("start_exit_nonzero")
+    peak = final.get("service_memory_peak")
+    if type(peak) is int:  # a missing peak is already judged at accept
+        total = (
+            final.get("max_rss_bytes", math.inf)
+            + final.get("children_max_rss_bytes", math.inf)
+            + peak
+        )
+        if total > MEMORY_TREE_LIMIT:
+            reasons.append("tree_memory_over_2gib_final")
+    return reasons
+
+
+def apply_final_budget(acceptance: dict, final: dict, limits: Limits) -> dict:
+    """Judge the counters taken after the last step; only ever worsens the verdict."""
+    reasons = final_budget_reasons(final, limits)
     result = dict(acceptance, outer=final)
     if reasons:
         result["verdict"] = "INVALID"
@@ -3023,6 +3236,7 @@ def evaluate_acceptance(
     outer: dict,
     expected: Expected = None,
     recovery: dict | None = None,
+    evidence_check: dict | None = None,
 ) -> dict:
     """Independent acceptance from systemd's own values and the framed records."""
     limits = plan_limits(plan)
@@ -3138,6 +3352,27 @@ def evaluate_acceptance(
         "outer_memory_over_limit",
     )
     need(outer.get("clock_ok") is True, "outer_clock_invalid")
+    started_group = outer.get("start_control_group")
+    need(
+        type(started_group) is str
+        and started_group != ""
+        and properties.get("ControlGroup") == started_group,
+        "control_group_changed",
+    )
+    need(
+        re.fullmatch(r"[0-9a-f]{32}", outer.get("start_invocation") or "") is not None
+        and outer.get("start_invocation") == invocation,
+        "invocation_changed",
+    )
+    check = evidence_check or {}
+    need(check.get("latch_ok") is True, "latch_changed")
+    need(check.get("plan_ok") is True, "plan_changed")
+    need(
+        type(check.get("stderr")) is dict
+        and check["stderr"].get("bytes") == stderr_size
+        and type(check["stderr"].get("sha256")) is str,
+        "stderr_unverified",
+    )
     children_rss = outer.get("children_max_rss_bytes")
     need(
         type(children_rss) is int and children_rss <= CHILD_RSS_LIMIT,
@@ -3154,14 +3389,11 @@ def evaluate_acceptance(
 
     launch = None
     readback = None
-    frame_kinds = None
+    frames_seen = frame_summary(stdout)
     if stdout is not None:
         try:
-            frame_kinds = [kind for kind, _ in parse_frames(stdout)]
-        except Stop:
-            frame_kinds = None
-        try:
             frames = frame_sequence(parse_frames(stdout))
+            require((frames_seen or {}).get("events_valid") is True, "events_invalid")
             begin = strict_loads(frames["begin"], "begin_invalid")
             launch = strict_loads(frames["launch"], "launch_invalid")
             require(type(begin) is dict and type(launch) is dict, "launch_invalid")
@@ -3279,7 +3511,8 @@ def evaluate_acceptance(
         },
         "cgroup": cgroup,
         "recovery": recovery,
-        "frame_kinds": frame_kinds,
+        "frames": frames_seen,
+        "evidence": evidence_check,
         "stdout": None
         if stdout is None
         else {"bytes": len(stdout), "sha256": sha256_hex(stdout)},
@@ -3365,13 +3598,21 @@ def start_and_accept(
         )
         group = None
         if started.returncode == 0:
-            shown = systemd.show(service, ("ControlGroup",))
-            group = systemd.cgroup(shown.get("ControlGroup") or "/missing")
+            shown = systemd.show(service, ("ControlGroup", "InvocationID"))
+            outer["start_control_group"] = shown.get("ControlGroup") or None
+            outer["start_invocation"] = shown.get("InvocationID") or None
+            if outer["start_control_group"]:
+                group = systemd.cgroup(outer["start_control_group"])
+        # the cgroup and invocation seen at start: the only ones accepted at the end
+        start_group = group
         deadline = start_elapsed + limits.service_wall_limit + WAIT_MARGIN
         seen = 0
+        oom_seen = 0
         while group is not None and elapsed() < deadline:
             listed = read_text(group / "cgroup.procs")
             seen = max(seen, len((listed or "").split()))
+            memory = flat_counters(read_text(group / "memory.events")) or {}
+            oom_seen = max(oom_seen, memory.get("oom_kill") or 0)
             events = flat_counters(read_text(group / "cgroup.events"))
             if events is None or events.get("populated") == 0:
                 break
@@ -3380,14 +3621,18 @@ def start_and_accept(
         end_mark["t"] = end_elapsed
         outer["service_observed_seconds"] = round(end_elapsed - start_elapsed, 3)
         outer["max_procs_seen"] = seen
+        outer["max_oom_kill_seen"] = oom_seen
 
         def left() -> float:
             """Seconds of the accept budget that remain (never below one second)."""
             return max(ACCEPT_WALL_LIMIT - (elapsed() - end_elapsed), 1.0)
 
         properties = systemd.show(service, timeout=min(10.0, left()))
-        group = systemd.cgroup(properties.get("ControlGroup") or "/missing")
-        snapshot = cgroup_snapshot(group) if group.is_dir() else None
+        group = start_group  # never a path rebuilt from a changed or missing property
+        snapshot = cgroup_snapshot(group) if group and group.is_dir() else None
+        outer["service_memory_peak"] = (
+            None if snapshot is None else snapshot["memory_peak"]
+        )
         stop_code = systemd.stop(service, min(20.0, left()))
         after_stop = systemd.show(
             service, ("LoadState", "ActiveState"), timeout=min(10.0, left())
@@ -3395,7 +3640,8 @@ def start_and_accept(
         recovery = {
             "stop_exit": stop_code,
             "unit_inactive": after_stop.get("ActiveState") == "inactive",
-            "cgroup_dir_exists": group.is_dir(),
+            "group_known": group is not None,
+            "cgroup_dir_exists": None if group is None else group.is_dir(),
             "procs_after": None,
             "populated_after": None,
         }
@@ -3411,10 +3657,10 @@ def start_and_accept(
             )
         except Stop, OSError:
             stdout = None
-        try:
-            stderr_size = os.lstat(evidence / "service.err").st_size
-        except OSError:
-            stderr_size = None
+        evidence_check = verify_evidence(
+            evidence, plan, plan_bytes, plan_sha256, origin["utc"], limits
+        )
+        stderr_size = (evidence_check["stderr"] or {}).get("bytes")
         acceptance = evaluate_acceptance(
             plan=plan,
             plan_sha256=plan_sha256,
@@ -3427,6 +3673,7 @@ def start_and_accept(
             stderr_size=stderr_size,
             outer=outer_final(),
             recovery=recovery,
+            evidence_check=evidence_check,
         )
         # Parsing, the coverage re-validation and building the record are inside the
         # measurement: it is taken after evaluate_acceptance returns and judged again.
@@ -3449,32 +3696,44 @@ def start_and_accept(
             "systemd": {"result": None, "stop_exit_after_error": stop_code},
             "cgroup": None,
             "recovery": None,
-            "frame_kinds": None,
+            "frames": None,
+            "evidence": None,
             "stdout": None,
             "stderr_bytes": None,
             "outer": outer,
         }
     if write_acceptance:
         payload = canonical(acceptance)
+        if len(payload) > SMALL_FILE_CAP:
+            acceptance = {
+                "schema": ACCEPTANCE_SCHEMA,
+                "verdict": "INVALID",
+                "reasons": ["acceptance_over_cap"],
+                "plan_sha256": plan_sha256,
+                "kind": plan["kind"],
+                "probe": plan.get("probe"),
+            }
+            payload = canonical(acceptance)
         _write_exclusive(evidence / "acceptance.json", payload)
         _fsync_dir(evidence)
-        # The write and fsync are part of the accept budget. acceptance.json cannot be
-        # rewritten, so a late write is recorded next to it and decides the result.
+        # acceptance.json alone is never the success evidence: the final counters are
+        # taken after its write and fsync, and acceptance.done.json (written last, with
+        # the digest of the file above) says whether the whole accept stayed in budget.
         final = outer_final()
-        late = (
-            final["accept_elapsed"] > ACCEPT_WALL_LIMIT
-            or final["total_elapsed"] > total_wall_limit(limits)
-            or final["cpu_seconds"] > OUTER_CPU_LIMIT
-            or not clock_ok
-        )
-        if late:
-            _write_exclusive(
-                evidence / "acceptance.late.json",
-                canonical({"schema": ACCEPTANCE_SCHEMA, "late": final}),
-            )
-            _fsync_dir(evidence)
+        reasons = final_budget_reasons(final, limits)
+        done = {
+            "schema": DONE_SCHEMA,
+            "acceptance_sha256": sha256_hex(payload),
+            "verdict_written": acceptance["verdict"],
+            "late": bool(reasons),
+            "reasons": reasons,
+            "final": final,
+        }
+        _write_exclusive(evidence / "acceptance.done.json", canonical(done))
+        _fsync_dir(evidence)
+        if reasons:
             acceptance = dict(acceptance, verdict="INVALID")
-            acceptance["reasons"] = [*acceptance["reasons"], "accept_written_late"]
+            acceptance["reasons"] = [*acceptance.get("reasons", []), *reasons]
     return acceptance
 
 
@@ -3674,6 +3933,7 @@ _KILLED = _SYSTEMD_END | {
     "memory_events_nonzero_or_unreadable",
     "memory_peak_over_or_unreadable",
     "stdout_unreadable_or_over",
+    "tree_memory_over_2gib_or_unknown",
 }
 # The only reasons an expected-failure probe may carry. Anything else (settings,
 # cgroup limits, outer budgets, evidence files, clocks, ...) is a rehearsal failure.
@@ -3696,7 +3956,10 @@ def _recovered(acceptance: dict) -> bool:
     recovery = acceptance.get("recovery")
     if type(recovery) is not dict or recovery.get("stop_exit") != 0:
         return False
-    if recovery.get("unit_inactive") is not True:
+    if (
+        recovery.get("unit_inactive") is not True
+        or recovery.get("group_known") is not True
+    ):
         return False
     if recovery.get("cgroup_dir_exists") is False:
         return True
@@ -3718,11 +3981,14 @@ _PRE_RUN = ["begin", "preflight"]
 
 def _frames_reached_run(acceptance: dict) -> bool:
     """The framed stdout shows the preflight passed and no later record was written."""
-    kinds = acceptance.get("frame_kinds")
-    if type(kinds) is not list:
-        return False
-    core = [kind for kind in kinds if kind != "event"]
-    return core == _PRE_RUN
+    frames = acceptance.get("frames")
+    return (
+        type(frames) is dict
+        and frames.get("kinds") == _PRE_RUN
+        and frames.get("preflight_valid") is True
+        and frames.get("events_valid") is True
+        and frames.get("phase_events") == list(EVENT_PHASES)
+    )
 
 
 def probe_expectation(probe: str, acceptance: dict) -> bool:
@@ -3740,6 +4006,8 @@ def probe_expectation(probe: str, acceptance: dict) -> bool:
     phases = launch.get("phases") or {}
     outer = acceptance.get("outer") or {}
     limits = probe_limits(probe)
+    if not _recovered(acceptance):
+        return False
     if probe == "normal":
         return verdict == "ACCEPTED"
     if probe == "hold":
@@ -3771,8 +4039,6 @@ def probe_expectation(probe: str, acceptance: dict) -> bool:
             and all(checks[name] is True for name in required)
         )
     if verdict != "INVALID" or not _only_reasons(probe, acceptance):
-        return False
-    if not _recovered(acceptance):
         return False
     result = systemd_value.get("result")
     if probe == "preflight_stop":
@@ -3814,15 +4080,24 @@ def probe_expectation(probe: str, acceptance: dict) -> bool:
             and outer["max_procs_seen"] >= 3
         )
     if probe == "oom":
-        events = (acceptance.get("cgroup") or {}).get("memory_events")
+        events = (acceptance.get("cgroup") or {}).get("memory_events") or {}
+        sampled = outer.get("max_oom_kill_seen")
         return (
             result == "oom-kill"
             and _frames_reached_run(acceptance)
-            and (events is None or (events.get("oom_kill") or 0) >= 1)
+            and (
+                (type(events.get("oom_kill")) is int and events["oom_kill"] >= 1)
+                or (type(sampled) is int and sampled >= 1)
+            )
         )
     if probe == "stdout_fsize":
         out = acceptance.get("stdout") or {}
-        return result != "success" and out.get("bytes") == limits.fsize
+        marker = (acceptance.get("evidence") or {}).get("stderr_marker")
+        return (
+            result != "success"
+            and out.get("bytes") == limits.fsize
+            and marker == "stdout_fsize_efbig"
+        )
     return False
 
 
