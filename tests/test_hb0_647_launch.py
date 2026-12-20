@@ -2523,6 +2523,9 @@ class CapSliceTests(unittest.TestCase):
                 with (
                     mock.patch.object(launch, "enter_cap_slice") as enter,
                     mock.patch.object(launch, "verify_cap_slice"),
+                    # main() ignores SIGINT/SIGTERM/SIGHUP for start/rehearse; never let
+                    # that leak into the test process (workers of later tests inherit it)
+                    mock.patch.object(launch.signal, "signal"),
                     mock.patch.object(launch, "_parser") as parser,
                     mock.patch.object(launch, "command_plan", handlers["plan"]),
                     mock.patch.object(launch, "command_check", handlers["check"]),
