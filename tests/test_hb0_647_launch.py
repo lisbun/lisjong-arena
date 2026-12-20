@@ -1,0 +1,1514 @@
+"""lisjong-arena#647 HB0.2 launcher: synthetic tests only (no data, no real systemd).
+
+The real systemd behaviour (limits, namespaces, kills) is the rehearsal's job on the
+user's machine; here the decisions are fixed with fake inputs, a fake systemd and fake
+cgroup files. One test feeds the real adapter's output for the synthetic HB0 fixture
+through the launcher's readback, so the two schemas cannot drift apart unnoticed.
+"""
+
+import base64
+import copy
+import dataclasses
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+# ruff: noqa: E402 -- scripts are standalone entries, outside the installed package.
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import hb0_647_launch as launch
+
+ROOT = Path(__file__).resolve().parents[1]
+POSIX = sys.platform != "win32"
+
+
+def _temp(test: unittest.TestCase) -> Path:
+    directory = tempfile.TemporaryDirectory()
+    test.addCleanup(directory.cleanup)
+    return Path(directory.name)
+
+
+def _stop(test: unittest.TestCase, function, *args, **kwargs) -> str:
+    with test.assertRaises(launch.Stop) as caught:
+        function(*args, **kwargs)
+    return caught.exception.reason
+
+
+def _bytes(document) -> bytes:
+    return launch.canonical(document)
+
+
+# ---------------------------------------------------------------------------
+# frames and strict JSON
+# ---------------------------------------------------------------------------
+
+
+class FrameTests(unittest.TestCase):
+    def _stream(self, *kinds) -> bytes:
+        return b"".join(
+            launch.encode_frame(kind, f"{kind}-payload".encode()) for kind in kinds
+        )
+
+    def test_round_trip_and_sequence(self) -> None:
+        data = self._stream(
+            "begin", "event", "preflight", "runsum", "event", "run", "launch"
+        )
+        frames = launch.parse_frames(data)
+        self.assertEqual(
+            [kind for kind, _ in frames],
+            ["begin", "event", "preflight", "runsum", "event", "run", "launch"],
+        )
+        sequence = launch.frame_sequence(frames)
+        self.assertEqual(sequence["run"], b"run-payload")
+        self.assertEqual(len(sequence["events"]), 2)
+
+    def test_truncation_digest_and_trailing_bytes_fail(self) -> None:
+        data = self._stream("begin", "launch")
+        self.assertEqual(_stop(self, launch.parse_frames, data[:-1]), "frame_truncated")
+        self.assertEqual(
+            _stop(self, launch.parse_frames, data + b"x"), "frame_header_invalid"
+        )
+        tampered = data.replace(b"launch-payload", b"launch-PAYLOAD")
+        self.assertEqual(
+            _stop(self, launch.parse_frames, tampered), "frame_digest_mismatch"
+        )
+        self.assertEqual(
+            _stop(self, launch.parse_frames, b"HB02 other 0 " + b"0" * 64 + b"\n\n"),
+            "frame_header_invalid",
+        )
+
+    def test_sequence_rules(self) -> None:
+        bad = [
+            ("launch",),
+            ("begin",),
+            ("begin", "launch", "launch"),
+            ("begin", "launch", "event"),
+            ("begin", "run", "launch"),
+            ("begin", "preflight", "run", "launch"),
+            ("begin", "runsum", "preflight", "launch"),
+            ("begin", "preflight", "preflight", "launch"),
+        ]
+        for kinds in bad:
+            with self.subTest(kinds=kinds):
+                frames = launch.parse_frames(self._stream(*kinds))
+                self.assertEqual(
+                    _stop(self, launch.frame_sequence, frames), "frame_sequence_invalid"
+                )
+        launch.frame_sequence(
+            launch.parse_frames(self._stream("begin", "preflight", "launch"))
+        )
+
+    def test_strict_json(self) -> None:
+        self.assertEqual(
+            _stop(self, launch.strict_loads, b'{"a":1,"a":2}'), "json_duplicate_key"
+        )
+        self.assertEqual(
+            _stop(self, launch.strict_loads, b'{"a":NaN}'), "json_non_finite"
+        )
+        self.assertEqual(
+            _stop(self, launch.strict_loads, b'{"a":1e999}'), "json_non_finite"
+        )
+        self.assertEqual(_stop(self, launch.strict_loads, b"\xff"), "json_invalid")
+        self.assertEqual(_stop(self, launch.strict_loads, b"{} {}"), "json_invalid")
+
+
+# ---------------------------------------------------------------------------
+# readback of the preflight and run outputs
+# ---------------------------------------------------------------------------
+
+
+def _run_parts(document):
+    output = _bytes(document)
+    summary = _bytes(
+        {
+            "output_sha256": hashlib.sha256(output).hexdigest(),
+            "stop_reason": None,
+            "verdict": "COMPLETED",
+        }
+    )
+    return summary, output
+
+
+def _with_seat_wait(document, seat: str, exact: int) -> dict:
+    """Move rows of one seat between exact and unavailable, keeping every sum consistent."""
+    document = copy.deepcopy(document)
+    wait = document["results"]["surfaces"]["structural_wait"]
+    row = wait["by_observer_seat"][seat]
+    old_exact = row["positive"] + row["negative"]
+    delta = exact - old_exact
+    row["negative"] += delta
+    row["unavailable"] -= delta
+    wait["negative_rows"] += delta
+    wait["exact_rows"] += delta
+    wait["stable_rows"] += delta
+    wait["unavailable_rows"]["unstable_hand_size"] -= delta
+    document["results"]["surfaces"]["wait_mechanisms"]["rows"] = wait["exact_rows"]
+    return document
+
+
+class ReadbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.selection = launch.synthetic_selection()
+        self.document = launch.synthetic_run()
+
+    def _check(self, document, *, summary=None, exit_code=0):
+        default_summary, output = _run_parts(document)
+        return launch.check_run(
+            summary or default_summary, exit_code, output, self.selection
+        )
+
+    def test_synthetic_preflight_and_run_pass(self) -> None:
+        selection = launch.check_preflight(_bytes(launch.synthetic_preflight()), 0)
+        self.assertEqual(selection, self.selection)
+        verdict = self._check(self.document)
+        self.assertEqual(verdict["verdict"], "PASS")
+        self.assertEqual(verdict["hold_reasons"], [])
+        coverage = verdict["coverage"]
+        self.assertEqual(coverage["player_safe"]["exact"], coverage["decisions"])
+        self.assertEqual(
+            coverage["hidden_counts_red"]["all"], 3 * coverage["decisions"]
+        )
+
+    def test_preflight_failures(self) -> None:
+        good = launch.synthetic_preflight()
+        self.assertEqual(
+            _stop(self, launch.check_preflight, _bytes(good), 2),
+            "preflight_exit_nonzero",
+        )
+        cases = {
+            "preflight_schema_invalid": lambda d: d.update(extra=1),
+            "preflight_not_pass": lambda d: d.update(
+                verdict="STOP", stop_reason="file_missing"
+            ),
+            "selection_invalid": lambda d: d["selection"].update(
+                selection_digest="0" * 64
+            ),
+            "preflight_raw_stat_invalid": lambda d: d.update(
+                raw_stat={"regular_size_match": 9}
+            ),
+            "preflight_bytes_invalid": lambda d: d["bytes"].update(run_limit=1),
+        }
+        for reason, change in cases.items():
+            with self.subTest(reason=reason):
+                document = copy.deepcopy(good)
+                change(document)
+                self.assertEqual(
+                    _stop(self, launch.check_preflight, _bytes(document), 0), reason
+                )
+        identity = copy.deepcopy(good)
+        identity["identity"]["order_salt"] = "other"
+        self.assertEqual(
+            _stop(self, launch.check_preflight, _bytes(identity), 0),
+            "preflight_schema_invalid",
+        )
+        uuid = _bytes(good).replace(
+            b'"mode"', b'"0123abcd-0000-4000-8000-00000000abcd":1,"mode"'
+        )
+        self.assertEqual(_stop(self, launch.check_preflight, uuid, 0), "uuid_in_output")
+
+    def test_exactly_95_percent_passes_and_one_seat_below_holds(self) -> None:
+        # integer comparison 20 * exact >= 19 * all: seat 0 has 150 rows, 20*143 >= 19*150
+        at_95 = _with_seat_wait(self.document, "0", 143)
+        self.assertEqual(self._check(at_95)["verdict"], "PASS")
+        exact_boundary = _with_seat_wait(
+            self.document, "1", 114
+        )  # 120 rows: 20*114 == 19*120
+        self.assertEqual(self._check(exact_boundary)["verdict"], "PASS")
+        below = _with_seat_wait(self.document, "1", 113)
+        verdict = self._check(below)
+        self.assertEqual(verdict["verdict"], "HOLD")
+        self.assertEqual(verdict["hold_reasons"], ["structural_wait_below_95_seat_1"])
+
+    def test_hold_document_and_seat_without_decisions(self) -> None:
+        verdict = self._check(launch.synthetic_run(hold=True))
+        self.assertEqual(verdict["hold_reasons"], ["structural_wait_below_95_seat_2"])
+        document = copy.deepcopy(self.document)
+        results = document["results"]
+        moved = results["denominators"]["decisions_by_observer_seat"]["3"]
+        for mapping in (
+            results["denominators"]["decisions_by_observer_seat"],
+            results["surfaces"]["player_safe_snapshot"][
+                "exact_decisions_by_observer_seat"
+            ],
+            document["audit"]["completed_games"]["decisions_by_observer_seat"],
+        ):
+            mapping["0"] += moved
+            mapping["3"] = 0
+        for mapping in (
+            results["denominators"]["opponent_rows_by_observer_seat"],
+            results["surfaces"]["hidden_counts_red"]["exact_rows_by_observer_seat"],
+        ):
+            mapping["0"] += 3 * moved
+            mapping["3"] = 0
+        wait = results["surfaces"]["structural_wait"]["by_observer_seat"]
+        for key in ("all_rows", "positive", "negative", "unavailable"):
+            wait["0"][key] += wait["3"][key]
+            wait["3"][key] = 0
+        verdict = self._check(document)
+        self.assertEqual(verdict["verdict"], "HOLD")
+        self.assertIn("seat_3_no_decisions", verdict["hold_reasons"])
+
+    def test_inconsistencies_stop(self) -> None:
+        def surface(name):
+            return lambda d: d["results"]["surfaces"][name]
+
+        cases = {
+            "player_safe_mismatch": lambda d: surface("player_safe_snapshot")(d).update(
+                unknown_decisions=1
+            ),
+            "hidden_counts_mismatch": lambda d: surface("hidden_counts_red")(d).update(
+                exact_rows=1
+            ),
+            "structural_wait_unknown_reason": lambda d: surface("structural_wait")(d)[
+                "unavailable_rows"
+            ].update(other=0),
+            "structural_wait_inconsistent": lambda d: surface("structural_wait")(
+                d
+            ).update(stable_rows=0),
+            "wait_mechanisms_inconsistent": lambda d: surface("wait_mechanisms")(
+                d
+            ).update(rows=0),
+            "denominators_invalid": lambda d: d["results"]["denominators"].update(
+                opponent_rows=1
+            ),
+            "audit_denominator_mismatch": lambda d: d["audit"][
+                "completed_games"
+            ].update(rounds=1),
+            "audit_invalid": lambda d: d["audit"].update(stop_phase="read"),
+            "run_progress_invalid": lambda d: d["progress"].update(not_started_games=1),
+            "run_schema_invalid": lambda d: d.update(mode="run"),
+            "run_selection_mismatch": lambda d: d.update(
+                selection={**d["selection"], "names_problem_games": 1}
+            ),
+            "run_bytes_invalid": lambda d: d["bytes"].update(
+                run_limit=launch.RUN_BYTE_LIMIT + 1
+            ),
+            "results_schema_invalid": lambda d: d["results"]["strata"].update(
+                free="text"
+            ),
+            "run_not_completed": lambda d: d.update(verdict="STOP", stop_reason="x"),
+        }
+        for reason, change in cases.items():
+            with self.subTest(reason=reason):
+                document = copy.deepcopy(self.document)
+                change(document)
+                self.assertEqual(_stop(self, self._check, document), reason)
+
+    def test_summary_output_and_exit(self) -> None:
+        summary, output = _run_parts(self.document)
+        self.assertEqual(
+            _stop(self, launch.check_run, summary, 2, output, self.selection),
+            "run_exit_nonzero",
+        )
+        other = _bytes(
+            {"output_sha256": "0" * 64, "stop_reason": None, "verdict": "COMPLETED"}
+        )
+        self.assertEqual(
+            _stop(self, launch.check_run, other, 0, output, self.selection),
+            "run_output_digest_mismatch",
+        )
+        stopped = _bytes(
+            {"output_sha256": "0" * 64, "stop_reason": "x", "verdict": "STOP"}
+        )
+        self.assertEqual(
+            _stop(self, launch.check_run, stopped, 0, output, self.selection),
+            "run_not_completed",
+        )
+        uuid = output.replace(
+            b'"stage"', b'"note":"01234567-89ab-cdef-0123-456789abcdef","stage"'
+        )
+        uuid_summary = _bytes(
+            {
+                "output_sha256": hashlib.sha256(uuid).hexdigest(),
+                "stop_reason": None,
+                "verdict": "COMPLETED",
+            }
+        )
+        self.assertEqual(
+            _stop(self, launch.check_run, uuid_summary, 0, uuid, self.selection),
+            "uuid_in_output",
+        )
+        big = b" " * (launch.PRODUCTION_LIMITS.run_output_cap + 1)
+        big_summary = _bytes(
+            {
+                "output_sha256": hashlib.sha256(big).hexdigest(),
+                "stop_reason": None,
+                "verdict": "COMPLETED",
+            }
+        )
+        self.assertEqual(
+            _stop(self, launch.check_run, big_summary, 0, big, self.selection),
+            "run_output_over_cap",
+        )
+
+
+class RealAdapterOutputTests(unittest.TestCase):
+    """The adapter's own output for the synthetic fixture passes the launcher readback."""
+
+    def test_adapter_preflight_and_run_pass_the_readback(self) -> None:
+        try:
+            import _riichilab_hb0_feasibility_fixtures as fx
+
+            from lisjong_arena.riichilab_hb0_feasibility import __main__ as runner
+            from lisjong_arena.riichilab_hb0_feasibility import manifest
+            from lisjong_arena.riichilab_hb0_feasibility.manifest import Stage
+        except ImportError as error:  # the adapter needs the native lisjong wheel
+            self.skipTest(f"adapter unavailable: {error}")
+        source = _temp(self) / "source"
+        source.mkdir()
+        identity, order, document = fx.build_source(source)
+        with mock.patch.object(manifest, "EXPECTED", identity):
+            preflight = runner.encode_document(
+                runner.preflight_stage(source, Stage.HB0_2)
+            )
+            output = runner.encode_document(
+                runner.run_stage(source, Stage.HB0_2, launch.RUN_BYTE_LIMIT)
+            )
+            expected_identity = runner._identity()
+        expected = launch.Expected(
+            manifest_sha256=identity.manifest_sha256,
+            games_total=identity.game_count,
+            eligible_games=identity.eligible_count,
+            selection_digest=identity.prefix10_digest,
+            planned_games=10,
+            identity=expected_identity,
+        )
+        summary = _bytes(
+            {
+                "output_sha256": hashlib.sha256(output).hexdigest(),
+                "stop_reason": None,
+                "verdict": "COMPLETED",
+            }
+        )
+        selection = launch.check_preflight(preflight, 0, expected)
+        verdict = launch.check_run(summary, 0, output, selection, expected)
+        self.assertIn(verdict["verdict"], ("PASS", "HOLD"))
+        self.assertEqual(verdict["coverage"]["games"], 10)
+        self.assertEqual(verdict["coverage"]["decisions"], 60)
+        for game_id in order:
+            self.assertNotIn(game_id.encode(), output)
+
+
+# ---------------------------------------------------------------------------
+# plan
+# ---------------------------------------------------------------------------
+
+
+def _environment() -> dict:
+    return {
+        "distributions": {
+            "lisjong": {
+                "version": "0.1.0",
+                "record_sha256": "a" * 64,
+                "files_verified": 3,
+                "direct_url": None,
+            }
+        },
+        "pth": {},
+        "native": {
+            "wheel": launch.NATIVE_WHEEL_NAME,
+            "wheel_sha256": launch.NATIVE_WHEEL_SHA256,
+            "files_compared": 2,
+        },
+        "native_wheel_path": "/home/u/lisjong-runs/arena647/wheel/"
+        + launch.NATIVE_WHEEL_NAME,
+        "probe": {
+            "python_version": "3.14.7",
+            "native_source_revision": launch.LISJONG_REVISION,
+            "native_api_version": 3,
+            "native_scoring_api_version": 1,
+        },
+    }
+
+
+def _production_plan(**overrides) -> dict:
+    arguments = {
+        "kind": "hb0.2",
+        "evidence_dir": "/home/u/lisjong-runs/arena647/hb0-2/launch",
+        "unit": launch.PRODUCTION_UNIT,
+        "python": "/home/u/lisjong-runs/arena647/venv/bin/python",
+        "launcher_path": "/home/u/lisjong-runs/arena647/launcher/scripts/hb0_647_launch.py",
+        "launcher_sha256": "b" * 64,
+        "launcher_revision": "c" * 40,
+        "environment": _environment(),
+        "source_dir": launch.DEFAULT_SOURCE,
+        "ticket_comment_id": 1234,
+    }
+    arguments.update(overrides)
+    return launch.build_plan(**arguments)
+
+
+class PlanTests(unittest.TestCase):
+    def test_canonical_plan_validates_and_binds_everything(self) -> None:
+        plan = _production_plan()
+        data = launch.canonical(plan)
+        self.assertEqual(
+            launch.validate_plan(data, hashlib.sha256(data).hexdigest()), plan
+        )
+        self.assertEqual(plan["adapter"]["revision"], launch.ADAPTER_REVISION)
+        self.assertEqual(
+            plan["input"]["prefix10_digest"], launch.EXPECTED.selection_digest
+        )
+        self.assertEqual(plan["limits"]["runtime_max_sec"], 840)
+        self.assertEqual(
+            plan["limits"]["memory_max"] + launch.OUTER_DATA_LIMIT, 2 * launch.GIB
+        )
+        self.assertEqual(plan["run_byte_limit"], 24 * launch.MIB)
+
+    def test_digest_canonical_form_and_rebuild_are_enforced(self) -> None:
+        plan = _production_plan()
+        data = launch.canonical(plan)
+        self.assertEqual(
+            _stop(self, launch.validate_plan, data, "0" * 64), "plan_digest_mismatch"
+        )
+        pretty = json.dumps(plan, indent=1, sort_keys=True).encode()
+        self.assertEqual(
+            _stop(
+                self, launch.validate_plan, pretty, hashlib.sha256(pretty).hexdigest()
+            ),
+            "plan_not_canonical",
+        )
+        for change in (
+            lambda p: p["limits"].update(runtime_max_sec=900),
+            lambda p: p["adapter"]["blobs"].update({"x.py": "0" * 40}),
+            lambda p: p["input"].update(planned_games=11),
+            lambda p: p.update(run_byte_limit=1),
+            lambda p: p.update(runner="synthetic"),
+            lambda p: p.update(unit="hb02-other"),
+        ):
+            tampered = copy.deepcopy(plan)
+            change(tampered)
+            data = launch.canonical(tampered)
+            with self.subTest(change=change):
+                with self.assertRaises(launch.Stop):
+                    launch.validate_plan(data, hashlib.sha256(data).hexdigest())
+
+    def test_production_plan_rejects_test_limits_and_rehearsal_takes_them(self) -> None:
+        small = launch.probe_limits("oom")
+        self.assertEqual(
+            _stop(self, _production_plan, limits=small), "plan_kind_invalid"
+        )
+        plan = launch.build_plan(
+            kind="rehearsal",
+            evidence_dir="/home/u/r/oom",
+            unit="hb02-rh-oom",
+            python="/home/u/venv/bin/python",
+            launcher_path="/home/u/l/scripts/hb0_647_launch.py",
+            launcher_sha256="b" * 64,
+            launcher_revision="c" * 40,
+            environment=_environment(),
+            probe="oom",
+            limits=small,
+        )
+        data = launch.canonical(plan)
+        self.assertEqual(
+            launch.validate_plan(data, hashlib.sha256(data).hexdigest())["probe"], "oom"
+        )
+        self.assertNotIn("input", plan)
+
+    def test_adapter_blobs_are_the_files_at_the_adapter_revision(self) -> None:
+        for relative, blob in launch.ADAPTER_BLOBS.items():
+            data = (ROOT / "src" / relative).read_bytes()
+            with self.subTest(relative=relative):
+                self.assertEqual(
+                    launch.git_blob_sha1(data.replace(b"\r\n", b"\n")), blob
+                )
+
+
+# ---------------------------------------------------------------------------
+# environment identity
+# ---------------------------------------------------------------------------
+
+
+def _record_hash(data: bytes) -> str:
+    return (
+        "sha256="
+        + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+    )
+
+
+class FakeSite:
+    """A fake venv with dist-infos whose RECORD hashes are real."""
+
+    def __init__(self, base: Path) -> None:
+        self.venv = base / "venv"
+        self.site = self.venv / "lib" / "python3.14" / "site-packages"
+        self.site.mkdir(parents=True)
+
+    def dist(
+        self, name: str, version: str, files: dict[str, bytes], direct_url=None
+    ) -> Path:
+        info = self.site / f"{name.replace('-', '_')}-{version}.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_bytes(
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n".encode()
+        )
+        rows = []
+        for relative, data in files.items():
+            path = self.site / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            rows.append(f"{relative},{_record_hash(data)},{len(data)}")
+        metadata = (info / "METADATA").read_bytes()
+        rows.append(f"{info.name}/METADATA,{_record_hash(metadata)},{len(metadata)}")
+        if direct_url is not None:
+            encoded = json.dumps(direct_url).encode()
+            (info / "direct_url.json").write_bytes(encoded)
+            rows.append(
+                f"{info.name}/direct_url.json,{_record_hash(encoded)},{len(encoded)}"
+            )
+        rows.append(f"{info.name}/RECORD,,")
+        (info / "RECORD").write_bytes(("\n".join(rows) + "\n").encode())
+        return info
+
+
+def _build_fake_environment(base: Path) -> FakeSite:
+    site = FakeSite(base)
+    adapter_files = {
+        relative: (ROOT / "src" / relative).read_bytes().replace(b"\r\n", b"\n")
+        for relative in launch.ADAPTER_BLOBS
+    }
+    for name, (url, commit) in launch.VCS_REVISIONS.items():
+        files = (
+            adapter_files
+            if name == "lisjong-arena"
+            else {f"{name.replace('-', '_')}/__init__.py": b"x = 1\n"}
+        )
+        site.dist(
+            name,
+            "0.1.0",
+            files,
+            {"url": url, "vcs_info": {"vcs": "git", "commit_id": commit}},
+        )
+    site.dist("lisjong-native", "0.1.0", {"_lisjong_native.so": b"\x7fELF"})
+    site.dist("riichienv", "0.4.12", {"riichienv/__init__.py": b""})
+    site.dist("websockets", "17.0.1", {"websockets/__init__.py": b""})
+    return site
+
+
+class EnvironmentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fake = _build_fake_environment(_temp(self))
+
+    def test_measures_a_consistent_environment(self) -> None:
+        measured = launch.measure_environment(self.fake.site, self.fake.venv, None)
+        self.assertEqual(
+            set(measured["distributions"]), set(launch.REQUIRED_DISTRIBUTIONS)
+        )
+        self.assertEqual(
+            measured, launch.measure_environment(self.fake.site, self.fake.venv, None)
+        )
+
+    def test_tampering_and_editable_installs_stop(self) -> None:
+        (self.fake.site / "riichienv" / "__init__.py").write_bytes(b"changed")
+        self.assertEqual(
+            _stop(
+                self, launch.measure_environment, self.fake.site, self.fake.venv, None
+            ),
+            "record_hash_mismatch",
+        )
+
+    def test_editable_pth_stops(self) -> None:
+        (self.fake.site / "__editable__.lisjong-0.1.0.pth").write_bytes(b"/elsewhere\n")
+        self.assertEqual(
+            _stop(
+                self, launch.measure_environment, self.fake.site, self.fake.venv, None
+            ),
+            "editable_install",
+        )
+
+    def test_wrong_vcs_commit_and_adapter_blob_stop(self) -> None:
+        info = next(self.fake.site.glob("lisjong_engine-*.dist-info"))
+        encoded = json.dumps(
+            {
+                "url": launch.VCS_REVISIONS["lisjong-engine"][0],
+                "vcs_info": {"vcs": "git", "commit_id": "0" * 40},
+            }
+        ).encode()
+        (info / "direct_url.json").write_bytes(encoded)
+        rows = [
+            row
+            for row in (info / "RECORD").read_text().splitlines()
+            if "direct_url.json" not in row
+        ]
+        rows.insert(
+            0, f"{info.name}/direct_url.json,{_record_hash(encoded)},{len(encoded)}"
+        )
+        (info / "RECORD").write_text("\n".join(rows) + "\n")
+        self.assertEqual(
+            _stop(
+                self, launch.measure_environment, self.fake.site, self.fake.venv, None
+            ),
+            "vcs_revision_mismatch",
+        )
+
+    def test_native_wheel_must_be_the_fixed_file(self) -> None:
+        wheel = _temp(self) / launch.NATIVE_WHEEL_NAME
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            data = b"\x7fELF"
+            archive.writestr("_lisjong_native.so", data)
+            archive.writestr(
+                "lisjong_native-0.1.0.dist-info/RECORD",
+                f"_lisjong_native.so,{_record_hash(data)},4\n",
+            )
+        wheel.write_bytes(buffer.getvalue())
+        self.assertEqual(
+            _stop(
+                self, launch.measure_environment, self.fake.site, self.fake.venv, wheel
+            ),
+            "native_wheel_mismatch",
+        )
+        with mock.patch.object(
+            launch, "NATIVE_WHEEL_SHA256", hashlib.sha256(buffer.getvalue()).hexdigest()
+        ):
+            measured = launch.measure_environment(self.fake.site, self.fake.venv, wheel)
+        self.assertEqual(measured["native"]["files_compared"], 1)
+
+    def test_identity_probe_document(self) -> None:
+        site = Path("/v/lib/python3.14/site-packages")
+        good = {
+            "python_version": "3.14.7",
+            "implementation": "cpython",
+            "gil_disabled": False,
+            "prefix": "/v",
+            "purelib": str(site),
+            "platlib": str(site),
+            "path": ["/usr/lib/python314.zip", str(site)],
+            "native": {
+                "source_revision": launch.LISJONG_REVISION,
+                "api_version": 3,
+                "scoring_api_version": 1,
+                "file": f"{site}/_lisjong_native.so",
+            },
+            "runner_file": f"{site}/lisjong_arena/riichilab_hb0_feasibility/__main__.py",
+            "runner_schema": launch.OUTPUT_SCHEMA,
+        }
+        if not POSIX:
+            self.skipTest("POSIX paths")
+        with mock.patch.object(launch.os.path, "realpath", side_effect=lambda p: p):
+            self.assertEqual(launch.check_probe(good, site)["native_api_version"], 3)
+            for change, reason in (
+                (
+                    lambda d: d.update(python_version="3.14.6"),
+                    "python_version_mismatch",
+                ),
+                (lambda d: d.update(gil_disabled=True), "python_build_mismatch"),
+                (lambda d: d["path"].insert(0, ""), "sys_path_unexpected"),
+                (
+                    lambda d: d["native"].update(source_revision="0" * 40),
+                    "native_revision_mismatch",
+                ),
+                (
+                    lambda d: d.update(runner_file="/elsewhere/__main__.py"),
+                    "import_outside_site_packages",
+                ),
+            ):
+                document = copy.deepcopy(good)
+                change(document)
+                self.assertEqual(
+                    _stop(self, launch.check_probe, document, site), reason
+                )
+
+
+# ---------------------------------------------------------------------------
+# clocks
+# ---------------------------------------------------------------------------
+
+
+class ClockTests(unittest.TestCase):
+    def _sample(self, raw, *, mono=None, boot=None, utc=None):
+        mono = raw if mono is None else mono
+        return {
+            "raw": raw,
+            "monotonic": mono,
+            "boottime": boot if boot is not None else mono + 100,
+            "utc": utc if utc is not None else 1000 + raw,
+        }
+
+    def test_gap_suspend_and_utc_jumps_stop(self) -> None:
+        check = launch.ClockCheck(self._sample(0.0))
+        self.assertEqual(check.observe(self._sample(4.0)), 4.0)
+        self.assertEqual(
+            _stop(
+                self, launch.ClockCheck(self._sample(0.0)).observe, self._sample(5.5)
+            ),
+            "watch_gap",
+        )
+        self.assertEqual(
+            _stop(
+                self,
+                launch.ClockCheck(self._sample(0.0)).observe,
+                self._sample(1.0, boot=103.0),
+            ),
+            "suspend_detected",
+        )
+        self.assertEqual(
+            _stop(
+                self,
+                launch.ClockCheck(self._sample(0.0)).observe,
+                self._sample(1.0, utc=1100.0),
+            ),
+            "utc_step",
+        )
+        self.assertEqual(
+            _stop(
+                self, launch.ClockCheck(self._sample(5.0)).observe, self._sample(4.0)
+            ),
+            "clock_backward",
+        )
+
+    def test_past_suspend_before_the_origin_is_not_counted(self) -> None:
+        origin = self._sample(0.0, boot=5000.0)
+        check = launch.ClockCheck(origin)
+        check.observe(self._sample(1.0, boot=5001.0))
+
+    def test_timespans(self) -> None:
+        self.assertEqual(launch.parse_timespan("14min"), 840_000_000)
+        self.assertEqual(launch.parse_timespan("1min 30s"), 90_000_000)
+        self.assertEqual(launch.parse_timespan("100ms"), 100_000)
+        self.assertEqual(launch.parse_timespan("0"), 0)
+        self.assertIsNone(launch.parse_timespan("infinity"))
+        self.assertEqual(
+            _stop(self, launch.parse_timespan, "14 minutes"), "timespan_invalid"
+        )
+
+
+# ---------------------------------------------------------------------------
+# acceptance
+# ---------------------------------------------------------------------------
+
+INVOCATION = "0123456789abcdef0123456789abcdef"
+
+
+def _service_stdout(plan_sha256: str, *, hold=False, tamper=None) -> bytes:
+    """What `serve` writes for a completed synthetic run."""
+    preflight = _bytes(launch.synthetic_preflight())
+    summary, output = _run_parts(launch.synthetic_run(hold=hold))
+    verdict = launch.check_run(summary, 0, output, launch.synthetic_selection())
+    record = {
+        "schema": launch.LAUNCH_SCHEMA,
+        "plan_sha256": plan_sha256,
+        "invocation_id": INVOCATION,
+        "kind": "hb0.2",
+        "verdict": verdict["verdict"],
+        "stop_reason": None,
+        "hold_reasons": verdict["hold_reasons"],
+        "checks": {"preflight_pass": True},
+        "phases": {
+            "preflight": {"start": 1.0, "end": 2.0, "exit": 0},
+            "run": {"start": 2.0, "end": 9.0, "exit": 0},
+        },
+        "preflight_sha256": hashlib.sha256(preflight).hexdigest(),
+        "run_summary_sha256": hashlib.sha256(summary).hexdigest(),
+        "run_output_sha256": hashlib.sha256(output).hexdigest(),
+        "coverage": verdict["coverage"],
+        "warnings": [],
+    }
+    if tamper:
+        tamper(record)
+    begin = {
+        "schema": launch.FRAME_SCHEMA,
+        "plan_sha256": plan_sha256,
+        "invocation_id": INVOCATION,
+    }
+    return b"".join(
+        [
+            launch.encode_frame("begin", _bytes(begin)),
+            launch.encode_frame("preflight", preflight),
+            launch.encode_frame("runsum", summary),
+            launch.encode_frame("run", output),
+            launch.encode_frame("launch", _bytes(record)),
+        ]
+    )
+
+
+def _properties(limits: launch.Limits) -> dict:
+    span = {
+        1_000_000: "1s",
+        100_000: "100ms",
+        840_000_000: "14min",
+        30_000_000: "30s",
+        10_000_000: "10s",
+    }
+    properties = {}
+    for name, value in launch.expected_settings(limits).items():
+        properties[name] = (
+            span.get(value, str(value)) if name in launch._SPAN_SETTINGS else value
+        )
+    properties.update(
+        LoadState="loaded",
+        ActiveState="active",
+        SubState="exited",
+        Result="success",
+        InvocationID=INVOCATION,
+        ExecMainCode="1",
+        ExecMainStatus="0",
+        InactiveExitTimestampMonotonic="1000000",
+        ExecMainStartTimestampMonotonic="1100000",
+        ExecMainExitTimestampMonotonic="300000000",
+        CPUUsageNSec="200000000000",
+        NRestarts="0",
+        ControlGroup="/user.slice/hb02-launch.service",
+    )
+    return properties
+
+
+def _cgroup(limits: launch.Limits) -> dict:
+    return {
+        "memory_max": str(limits.memory_max),
+        "memory_swap_max": "0",
+        "cpu_max": launch.CPU_MAX,
+        "pids_max": str(limits.tasks_max),
+        "memory_peak": 300 * launch.MIB,
+        "memory_swap_peak": 0,
+        "memory_events": {key: 0 for key in launch.EVENT_KEYS},
+        "cpu_usage_usec": 200_000_000,
+        "procs": [],
+        "populated": 0,
+    }
+
+
+class AcceptanceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.plan = _production_plan()
+        data = launch.canonical(self.plan)
+        self.sha = hashlib.sha256(data).hexdigest()
+        self.limits = launch.PRODUCTION_LIMITS
+
+    def _evaluate(
+        self,
+        *,
+        properties=None,
+        cgroup="default",
+        stdout=None,
+        outer=None,
+        files=None,
+        stop_code=0,
+    ):
+        values = {
+            "plan": self.plan,
+            "plan_sha256": self.sha,
+            "properties": properties or _properties(self.limits),
+            "cgroup": _cgroup(self.limits) if cgroup == "default" else cgroup,
+            "stop_code": stop_code,
+            "after_stop": {"LoadState": "not-found", "ActiveState": "inactive"},
+            "files": files or list(launch.EVIDENCE_FILES),
+            "stdout": _service_stdout(self.sha) if stdout is None else stdout,
+            "stderr_size": 0,
+            "outer": outer
+            or {
+                "start_elapsed": 1.0,
+                "accept_elapsed": 2.0,
+                "cpu_seconds": 1.0,
+                "max_rss_bytes": 30 * launch.MIB,
+                "clock_ok": True,
+            },
+        }
+        return launch.evaluate_acceptance(**values)
+
+    def test_complete_run_is_accepted_and_hold_is_hold(self) -> None:
+        acceptance = self._evaluate()
+        self.assertEqual(acceptance["verdict"], "ACCEPTED", acceptance["reasons"])
+        self.assertEqual(acceptance["systemd"]["main_runtime_usec"], 298_900_000)
+        hold = self._evaluate(stdout=_service_stdout(self.sha, hold=True))
+        self.assertEqual(hold["verdict"], "HOLD", hold["reasons"])
+
+    def test_systemd_failures_are_invalid(self) -> None:
+        cases = {
+            "unit_result_not_success": {"Result": "timeout"},
+            "main_exit_nonzero": {"ExecMainStatus": "2"},
+            "unit_restarted": {"NRestarts": "1"},
+            "main_runtime_over_limit": {
+                "ExecMainExitTimestampMonotonic": str(1_100_000 + 820_000_001)
+            },
+            "service_wall_over_limit": {
+                "InactiveExitTimestampMonotonic": "1",
+                "ExecMainStartTimestampMonotonic": "60000000",
+                "ExecMainExitTimestampMonotonic": "851000002",
+            },
+            "service_cpu_over_limit": {"CPUUsageNSec": str(850 * 10**9 + 1)},
+            "timestamps_unreadable": {"ExecMainExitTimestampMonotonic": "0"},
+            "settings_mismatch": {"RuntimeMaxUSec": "15min"},
+            "unit_not_exited": {"SubState": "running"},
+        }
+        for reason, change in cases.items():
+            with self.subTest(reason=reason):
+                properties = _properties(self.limits) | change
+                acceptance = self._evaluate(properties=properties)
+                self.assertEqual(acceptance["verdict"], "INVALID")
+                self.assertIn(reason, acceptance["reasons"])
+
+    def test_cgroup_and_file_failures_are_invalid(self) -> None:
+        def cgroup(**change):
+            return _cgroup(self.limits) | change
+
+        cases = [
+            ({"cgroup": None}, "cgroup_unreadable"),
+            ({"cgroup": cgroup(procs=[42], populated=1)}, "processes_remain"),
+            (
+                {
+                    "cgroup": cgroup(
+                        memory_events={
+                            **{k: 0 for k in launch.EVENT_KEYS},
+                            "oom_kill": 1,
+                        }
+                    )
+                },
+                "memory_events_nonzero_or_unreadable",
+            ),
+            (
+                {"cgroup": cgroup(memory_swap_peak=None)},
+                "swap_peak_nonzero_or_unreadable",
+            ),
+            ({"cgroup": cgroup(memory_peak=None)}, "memory_peak_over_or_unreadable"),
+            ({"files": [*launch.EVIDENCE_FILES, "extra"]}, "evidence_files_unexpected"),
+            ({"stop_code": 1}, "unit_stop_failed"),
+            (
+                {
+                    "outer": {
+                        "start_elapsed": 31.0,
+                        "accept_elapsed": 1.0,
+                        "cpu_seconds": 1.0,
+                        "max_rss_bytes": 1,
+                        "clock_ok": True,
+                    }
+                },
+                "start_over_time",
+            ),
+            (
+                {
+                    "outer": {
+                        "start_elapsed": 1.0,
+                        "accept_elapsed": 31.0,
+                        "cpu_seconds": 1.0,
+                        "max_rss_bytes": 1,
+                        "clock_ok": True,
+                    }
+                },
+                "accept_over_time",
+            ),
+            (
+                {
+                    "outer": {
+                        "start_elapsed": 1.0,
+                        "accept_elapsed": 1.0,
+                        "cpu_seconds": 11.0,
+                        "max_rss_bytes": 1,
+                        "clock_ok": True,
+                    }
+                },
+                "outer_cpu_over_limit",
+            ),
+            (
+                {
+                    "outer": {
+                        "start_elapsed": 1.0,
+                        "accept_elapsed": 1.0,
+                        "cpu_seconds": 1.0,
+                        "max_rss_bytes": 1,
+                        "clock_ok": False,
+                    }
+                },
+                "outer_clock_invalid",
+            ),
+        ]
+        for change, reason in cases:
+            with self.subTest(reason=reason):
+                acceptance = self._evaluate(**change)
+                self.assertEqual(acceptance["verdict"], "INVALID")
+                self.assertIn(reason, acceptance["reasons"])
+
+    def test_records_must_agree_with_systemd_and_the_independent_readback(self) -> None:
+        cases = {
+            "records:frame_truncated": _service_stdout(self.sha)[:-3],
+            "records:begin_mismatch": _service_stdout("f" * 64),
+            "records:launch_not_pass": _service_stdout(
+                self.sha,
+                tamper=lambda r: r.update(verdict="STOP", stop_reason="deadline"),
+            ),
+            "records:readback_disagrees_with_launch": _service_stdout(
+                self.sha, tamper=lambda r: r["coverage"].update(decisions=1)
+            ),
+            "records:run_output_digest_mismatch": _service_stdout(
+                self.sha, tamper=lambda r: r.update(run_output_sha256="0" * 64)
+            ),
+            "records:run_exit_nonzero": _service_stdout(
+                self.sha, tamper=lambda r: r["phases"]["run"].update(exit=2)
+            ),
+        }
+        for reason, stdout in cases.items():
+            with self.subTest(reason=reason):
+                acceptance = self._evaluate(stdout=stdout)
+                self.assertEqual(acceptance["verdict"], "INVALID")
+                self.assertIn(reason, acceptance["reasons"])
+        hold_claimed_pass = _service_stdout(
+            self.sha,
+            hold=True,
+            tamper=lambda r: r.update(verdict="PASS", hold_reasons=[]),
+        )
+        self.assertIn(
+            "records:readback_disagrees_with_launch",
+            self._evaluate(stdout=hold_claimed_pass)["reasons"],
+        )
+        other = _properties(self.limits) | {"InvocationID": "f" * 32}
+        self.assertIn(
+            "records:begin_mismatch", self._evaluate(properties=other)["reasons"]
+        )
+
+    def test_acceptance_is_publishable(self) -> None:
+        encoded = launch.canonical(self._evaluate())
+        self.assertIsNone(launch.UUID.search(encoded))
+        self.assertNotIn(b"/home/", encoded)
+
+
+# ---------------------------------------------------------------------------
+# unit command
+# ---------------------------------------------------------------------------
+
+
+class UnitCommandTests(unittest.TestCase):
+    def test_systemd_run_carries_every_fixed_property(self) -> None:
+        plan = _production_plan()
+        argv = launch.unit_argv(plan, "d" * 64)
+        properties = [argv[i + 1] for i, word in enumerate(argv) if word == "-p"]
+        for required in (
+            "Type=exec",
+            "Restart=no",
+            "KillMode=control-group",
+            "OOMPolicy=kill",
+            "MemoryMax=2013265920",
+            "MemorySwapMax=0",
+            "CPUQuota=100%",
+            "RuntimeMaxSec=840",
+            "TimeoutStopSec=10",
+            "PrivateNetwork=yes",
+            "ProtectSystem=strict",
+            "LimitFSIZE=50331648",
+            "TemporaryFileSystem=/work:size=41943040,mode=0700",
+            "TemporaryFileSystem=/tmp:size=16777216,mode=0700",
+            "TasksMax=32",
+        ):
+            self.assertIn(required, properties)
+        self.assertIn("--remain-after-exit", argv)
+        self.assertNotIn("--collect", argv)
+        self.assertFalse(any(p.startswith("ReadWritePaths") for p in properties))
+        self.assertFalse(any(launch.DEFAULT_SOURCE in p for p in properties))
+        self.assertEqual(
+            argv[-5:],
+            ["serve", "--evidence", plan["evidence_dir"], "--plan-sha256", "d" * 64],
+        )
+
+    def test_rehearsal_units_have_the_same_property_names(self) -> None:
+        rehearsal = launch.build_plan(
+            kind="rehearsal",
+            evidence_dir="/home/u/lisjong-runs/arena647/hb0-2/rehearsal/normal",
+            unit="hb02-rh-normal",
+            python="/home/u/lisjong-runs/arena647/venv/bin/python",
+            launcher_path="/home/u/lisjong-runs/arena647/launcher/scripts/hb0_647_launch.py",
+            launcher_sha256="b" * 64,
+            launcher_revision="c" * 40,
+            environment=_environment(),
+            probe="normal",
+            limits=launch.probe_limits("normal"),
+        )
+
+        def names(plan):
+            argv = launch.unit_argv(plan, "d" * 64)
+            return [
+                argv[i + 1].split("=", 1)[0]
+                for i, word in enumerate(argv)
+                if word == "-p"
+            ]
+
+        self.assertEqual(names(rehearsal), names(_production_plan()))
+
+    def test_every_probe_has_limits_and_an_expectation(self) -> None:
+        self.assertEqual(set(launch.PROBES), set(launch.PROBE_PLAN))
+        for probe in launch.PROBES:
+            limits = launch.probe_limits(probe)
+            if probe == "runtime_timeout":  # systemd's runtime limit must strike first
+                self.assertLess(limits.runtime_max_sec, limits.self_stop_deadline)
+            else:  # the launcher stops itself before systemd's last line
+                self.assertLess(limits.self_stop_deadline, limits.runtime_max_sec)
+            self.assertLessEqual(limits.memory_max, launch.PRODUCTION_LIMITS.memory_max)
+        production = launch.PRODUCTION_LIMITS
+        self.assertLess(production.self_stop_deadline, production.runtime_max_sec)
+        self.assertEqual(production.runtime_max_sec + production.timeout_stop_sec, 850)
+        self.assertLessEqual(production.service_cpu_limit + launch.OUTER_CPU_LIMIT, 900)
+
+
+# ---------------------------------------------------------------------------
+# POSIX: latch, child supervision, start and accept against a fake systemd
+# ---------------------------------------------------------------------------
+
+
+@unittest.skipUnless(POSIX, "POSIX process and permission semantics")
+class LatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.base = _temp(self)
+        os.chmod(self.base, 0o700)
+        self.plan = _production_plan(evidence_dir=str(self.base / "launch"))
+        self.data = launch.canonical(self.plan)
+        self.sha = hashlib.sha256(self.data).hexdigest()
+
+    def test_latch_is_used_once(self) -> None:
+        evidence = launch.latch(self.plan, self.data, self.sha, 1.0)
+        self.assertEqual(sorted(os.listdir(evidence)), sorted(launch.EVIDENCE_FILES))
+        self.assertEqual((evidence / "plan.json").read_bytes(), self.data)
+        self.assertEqual(
+            json.loads((evidence / "latch.json").read_bytes())["plan_sha256"], self.sha
+        )
+        self.assertEqual(
+            _stop(self, launch.latch, self.plan, self.data, self.sha, 2.0),
+            "latch_exists",
+        )
+
+    def test_partial_latch_counts_as_used(self) -> None:
+        (self.base / "launch").mkdir()
+        self.assertEqual(
+            _stop(self, launch.latch, self.plan, self.data, self.sha, 1.0),
+            "latch_exists",
+        )
+
+    def test_group_writable_parent_is_refused(self) -> None:
+        os.chmod(self.base, 0o770)
+        self.assertEqual(
+            _stop(self, launch.latch, self.plan, self.data, self.sha, 1.0),
+            "evidence_parent_invalid",
+        )
+        self.assertFalse((self.base / "launch").exists())
+
+
+@unittest.skipUnless(POSIX, "POSIX process groups")
+class ChildTests(unittest.TestCase):
+    def _watch(self, deadline=60.0):
+        limits = dataclasses.replace(
+            launch.PRODUCTION_LIMITS, self_stop_deadline=deadline
+        )
+        watch = launch.Watch(limits, None, lambda value: None)
+        watch.start()
+        self.addCleanup(watch.stop)
+        return watch
+
+    def _child(self, code, **kwargs):
+        values = {
+            "watch": self._watch(),
+            "deadline": 30.0,
+            "stdout_cap": 1024,
+            "stderr_cap": 1024,
+            "stderr_sink": io.BytesIO(),
+            "cwd": "/",
+        }
+        values.update(kwargs)
+        return launch.Child([sys.executable, "-I", "-B", "-c", code], **values)
+
+    def test_normal_child_returns_its_stdout(self) -> None:
+        child = self._child("print('ok')")
+        self.assertEqual(child.run(), 0)
+        self.assertEqual(bytes(child.stdout), b"ok\n")
+
+    def test_deadline_and_overflow_kill_the_child(self) -> None:
+        began = time.monotonic()
+        child = self._child("import time\ntime.sleep(60)", deadline=1.0)
+        self.assertEqual(_stop(self, child.run), "phase_deadline")
+        self.assertLess(time.monotonic() - began, 20)
+        child = self._child(
+            "import sys, time\nsys.stdout.write('x' * 5000)\nsys.stdout.flush()\ntime.sleep(60)"
+        )
+        self.assertEqual(_stop(self, child.run), "child_stdout_over_cap")
+
+    def test_latched_watch_kills_the_child(self) -> None:
+        watch = self._watch()
+        watch.latch("memory_event")
+        child = self._child("import time\ntime.sleep(60)", watch=watch)
+        self.assertEqual(_stop(self, child.run), "memory_event")
+
+
+class FakeSystemd(launch.Systemd):
+    """Runs the 'service' synchronously in-process and answers show / stop."""
+
+    def __init__(
+        self, test, *, cgroup_root: Path, stdout_for, result="success", status="0"
+    ) -> None:
+        self.test = test
+        self.cgroup_root = cgroup_root
+        self.stdout_for = stdout_for
+        self.result = result
+        self.status = status
+        self.started = 0
+        self.stopped = 0
+        self.plan = None
+
+    def run(self, argv, timeout):
+        if argv[0] == "systemd-run":
+            self.started += 1
+            evidence = Path(argv[argv.index("--evidence") + 1])
+            sha = argv[argv.index("--plan-sha256") + 1]
+            self.plan = json.loads((evidence / "plan.json").read_bytes())
+            with open(evidence / "service.out", "ab") as stream:
+                stream.write(self.stdout_for(sha))
+            group = self.cgroup_root / "hb02-launch.service"
+            group.mkdir(parents=True)
+            limits = launch.plan_limits(self.plan)
+            files = {
+                "cgroup.events": "populated 0\nfrozen 0\n",
+                "cgroup.procs": "",
+                "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n",
+                "cpu.stat": "usage_usec 200000000\nuser_usec 1\nsystem_usec 1\n",
+                "memory.peak": str(300 * launch.MIB),
+                "memory.swap.peak": "0",
+                "memory.max": str(limits.memory_max),
+                "memory.swap.max": "0",
+                "cpu.max": launch.CPU_MAX,
+                "pids.max": str(limits.tasks_max),
+            }
+            for name, text in files.items():
+                (group / name).write_text(text)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:3] == ["systemctl", "--user", "stop"]:
+            self.stopped += 1
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def show(self, unit, names=launch.SHOW_PROPERTIES, timeout=10.0):
+        if not self.started or self.stopped:
+            return {"LoadState": "not-found", "ActiveState": "inactive"}
+        limits = launch.plan_limits(self.plan)
+        properties = _properties(limits) | {
+            "Result": self.result,
+            "ExecMainStatus": self.status,
+            "ControlGroup": "/hb02-launch.service",
+        }
+        return {name: properties.get(name, "") for name in names}
+
+    def cgroup(self, control_group):
+        return self.cgroup_root / control_group.lstrip("/")
+
+
+@unittest.skipUnless(POSIX, "POSIX permissions and resource usage")
+class StartAndAcceptTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.base = _temp(self)
+        os.chmod(self.base, 0o700)
+        launcher = os.path.realpath(launch.__file__)
+        self.plan = _production_plan(
+            evidence_dir=str(self.base / "launch"),
+            launcher_path=launcher,
+            launcher_sha256=hashlib.sha256(Path(launcher).read_bytes()).hexdigest(),
+        )
+        self.data = launch.canonical(self.plan)
+        self.sha = hashlib.sha256(self.data).hexdigest()
+        patches = [
+            mock.patch.object(launch, "on_mains", return_value=True),
+            mock.patch.object(launch, "TICK", 0.01),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _systemd(self, **kwargs):
+        return FakeSystemd(
+            self,
+            cgroup_root=self.base / "cgroup",
+            stdout_for=lambda sha: _service_stdout(sha),
+            **kwargs,
+        )
+
+    def test_one_start_is_accepted_and_the_second_does_nothing(self) -> None:
+        systemd = self._systemd()
+        acceptance = launch.start_and_accept(self.data, self.sha, systemd)
+        self.assertEqual(acceptance["verdict"], "ACCEPTED", acceptance["reasons"])
+        evidence = self.base / "launch"
+        stored = json.loads((evidence / "acceptance.json").read_bytes())
+        self.assertEqual(stored["verdict"], "ACCEPTED")
+        self.assertEqual(systemd.stopped, 1)
+        again = self._systemd()
+        self.assertEqual(
+            _stop(self, launch.start_and_accept, self.data, self.sha, again),
+            "latch_exists",
+        )
+        self.assertEqual(again.started, 0)
+
+    def test_failed_unit_is_invalid(self) -> None:
+        acceptance = launch.start_and_accept(
+            self.data, self.sha, self._systemd(result="exit-code", status="2")
+        )
+        self.assertEqual(acceptance["verdict"], "INVALID")
+        self.assertIn("unit_result_not_success", acceptance["reasons"])
+
+    def test_an_error_after_the_latch_still_writes_an_invalid_acceptance(self) -> None:
+        systemd = self._systemd()
+
+        def broken(argv, timeout):
+            if argv[0] == "systemd-run":
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return FakeSystemd.run(systemd, argv, timeout)
+
+        systemd.run = broken
+        acceptance = launch.start_and_accept(self.data, self.sha, systemd)
+        self.assertEqual(acceptance["verdict"], "INVALID")
+        self.assertEqual(acceptance["reasons"], ["outer_error:timeoutexpired"])
+        stored = json.loads((self.base / "launch" / "acceptance.json").read_bytes())
+        self.assertEqual(stored["verdict"], "INVALID")
+        self.assertEqual(systemd.stopped, 1)
+
+    def test_wrong_plan_digest_starts_nothing(self) -> None:
+        systemd = self._systemd()
+        self.assertEqual(
+            _stop(self, launch.start_and_accept, self.data, "0" * 64, systemd),
+            "plan_digest_mismatch",
+        )
+        self.assertEqual(systemd.started, 0)
+        self.assertFalse((self.base / "launch").exists())
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux clocks and process groups")
+class ServeTests(unittest.TestCase):
+    """`serve` end to end with a fake cgroup and the synthetic runner as real children."""
+
+    def _serve(self, probe: str, measured=None):
+        base = _temp(self)
+        evidence = base / "evidence"
+        evidence.mkdir()
+        work = base / "work"
+        work.mkdir()
+        launcher = os.path.realpath(launch.__file__)
+        limits = launch.probe_limits(probe)
+        unit = f"hb02-rh-{probe.replace('_', '-')}"
+        plan = launch.build_plan(
+            kind="rehearsal",
+            evidence_dir=str(evidence),
+            unit=unit,
+            python=sys.executable,
+            launcher_path=launcher,
+            launcher_sha256=hashlib.sha256(Path(launcher).read_bytes()).hexdigest(),
+            launcher_revision="c" * 40,
+            environment=_environment(),
+            probe=probe,
+            limits=limits,
+        )
+        data = launch.canonical(plan)
+        (evidence / "plan.json").write_bytes(data)
+        sha = hashlib.sha256(data).hexdigest()
+        group = base / "cgroup" / f"{unit}.service"
+        group.mkdir(parents=True)
+        files = {
+            "memory.max": str(limits.memory_max),
+            "memory.swap.max": "0",
+            "cpu.max": launch.CPU_MAX,
+            "pids.max": str(limits.tasks_max),
+            "memory.peak": str(10 * launch.MIB),
+            "memory.swap.peak": "0",
+            "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n",
+            "cpu.stat": "usage_usec 1000\n",
+            "cgroup.procs": f"{os.getpid()}\n",
+            "cgroup.events": "populated 1\n",
+        }
+        for name, text in files.items():
+            (group / name).write_text(text)
+        patches = [
+            mock.patch.object(launch, "own_cgroup", return_value=group),
+            mock.patch.object(launch, "network_interfaces", return_value=["lo"]),
+            mock.patch.object(
+                launch,
+                "measure_environment",
+                return_value=measured or launch._environment_part(plan["environment"]),
+            ),
+            mock.patch.object(launch, "IDENTITY_PROBE", "print('{}')"),
+            mock.patch.object(
+                launch, "check_probe", return_value=plan["environment"]["probe"]
+            ),
+            mock.patch.object(launch, "WORK", str(work)),
+            mock.patch.dict(os.environ, {"INVOCATION_ID": INVOCATION}),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        arguments = launch._parser().parse_args(
+            ["serve", "--evidence", str(evidence), "--plan-sha256", sha]
+        )
+        stdout, stderr = io.BytesIO(), io.BytesIO()
+        code = launch.serve(arguments, stdout=stdout, stderr=stderr)
+        frames = launch.frame_sequence(launch.parse_frames(stdout.getvalue()))
+        return code, frames, json.loads(frames["launch"]), sha
+
+    def test_normal_probe_passes_and_the_records_re_validate(self) -> None:
+        code, frames, record, sha = self._serve("normal")
+        self.assertEqual(
+            (code, record["verdict"], record["stop_reason"]), (0, "PASS", None)
+        )
+        self.assertEqual(record["plan_sha256"], sha)
+        self.assertEqual(json.loads(frames["begin"])["invocation_id"], INVOCATION)
+        selection = launch.check_preflight(
+            frames["preflight"], record["phases"]["preflight"]["exit"]
+        )
+        verdict = launch.check_run(
+            frames["runsum"], record["phases"]["run"]["exit"], frames["run"], selection
+        )
+        self.assertEqual(verdict["coverage"], record["coverage"])
+        self.assertEqual(
+            record["run_output_sha256"], hashlib.sha256(frames["run"]).hexdigest()
+        )
+
+    def test_measured_environment_must_equal_the_plan(self) -> None:
+        other = launch._environment_part(_environment())
+        other["distributions"]["lisjong"]["record_sha256"] = "f" * 64
+        code, frames, record, _ = self._serve("normal", measured=other)
+        self.assertEqual((code, record["stop_reason"]), (2, "environment_mismatch"))
+        self.assertIsNone(frames["preflight"])
+
+    def test_hold_probe_is_hold(self) -> None:
+        code, _, record, _ = self._serve("hold")
+        self.assertEqual((code, record["verdict"]), (0, "HOLD"))
+        self.assertEqual(record["hold_reasons"], ["structural_wait_below_95_seat_2"])
+
+    def test_failed_preflight_never_starts_the_run(self) -> None:
+        code, frames, record, _ = self._serve("preflight_stop")
+        self.assertEqual(
+            (code, record["verdict"], record["stop_reason"]),
+            (2, "STOP", "preflight_exit_nonzero"),
+        )
+        self.assertNotIn("run", record["phases"])
+        self.assertIsNone(frames["runsum"])
+        self.assertIsNone(frames["run"])
+
+    def test_late_readback_is_a_stop(self) -> None:
+        code, _, record, _ = self._serve("late_deadline")
+        self.assertEqual(
+            (code, record["verdict"], record["stop_reason"]),
+            (2, "STOP", "readback_deadline"),
+        )
+
+
+class FakeRunnerTests(unittest.TestCase):
+    def test_fake_runner_output_passes_the_readback(self) -> None:
+        directory = _temp(self)
+        output = directory / "run.json"
+        arguments = launch._parser().parse_args(
+            ["fake-runner", "run", "--behavior", "normal", "--output", str(output)]
+        )
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(launch.fake_runner(arguments), 0)
+        verdict = launch.check_run(
+            stdout.getvalue().encode(),
+            0,
+            output.read_bytes(),
+            launch.synthetic_selection(),
+        )
+        self.assertEqual(verdict["verdict"], "PASS")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,175 @@
+# HB0.2 launcher（#647、1つのsystemd serviceによる実行と受理）
+
+[`scripts/hb0_647_launch.py`](../scripts/hb0_647_launch.py)は、[HB0 adapter](riichilab-hb0-feasibility.md)のHB0.2（選定10卓）を、1つのsystemd user serviceの中で1回だけ実行し、serviceの外から受理を判定する外側の監督です。標準libraryだけで書いています。
+
+- 設計：#647の実行票[v1.2](https://github.com/lisbun/lisjong-arena/issues/647#issuecomment-7880830649)と、その[設計レビュー](https://github.com/lisbun/lisjong-arena/issues/647#issuecomment-7880866345)
+- 承認：[第一承認](https://github.com/lisbun/lisjong-arena/issues/647#issuecomment-7881001139)は、実装と合成試験、merge後のデータなしの環境準備・`check`・`rehearse`までです。
+- **実manifestを読む`start`（preflightと10卓run）は、v2実行票の独立レビューと第二承認の後に1回だけ行います。** それまではHOLDです。
+
+## 構成
+
+- **1つのservice**：launcher（`serve`）と、その子（identity probe、preflight、run）がすべて1つのtransient serviceのcgroupに入ります。最後の停止線はsystemd自身が持ちます。
+  - CPU：`CPUQuota=100%`
+  - memory・swap：`MemoryMax`と`MemorySwapMax=0`
+  - 時間：`RuntimeMaxSec`と`TimeoutStopSec`
+  - 回収：`KillMode=control-group`、`OOMPolicy=kill`
+- **永続の書込み先は2つだけ**：serviceのstdoutとstderrのfileです。どちらもsystemdが開き、`LimitFSIZE`がsizeを抑えます。serviceは`ProtectSystem=strict`で、書込み可のpathを持ちません。runnerの出力は、tmpfsの`/work`に書かれます。
+- **frame**：launcherはstdoutに、frame付きの記録だけを書きます。
+  - 形式：`HB02 <kind> <length> <sha256>\n<payload>\n`
+  - 順序：begin → event* → preflight → runsum → run → launch
+  - accept側は、全byteが完全なframeに属することと、この順序を照合します。
+- **受理（accept）はserviceの外**：`start`は、`--remain-after-exit`でserviceを起動します。launcherが終わった後もunitとcgroupが残るので、`start`はそのまま次の値を読みます（unitのGC対策）。
+  - systemdの値：`Result`、終了status、timestamp、`CPUUsageNSec`、実効設定
+  - cgroupの値：`memory.peak`、`memory.swap.peak`、`memory.events`、`cpu.stat`、`cgroup.procs`
+  - そのうえで、preflightとrunの出力を自分で検証し直し、launcherの判定と比べます。最後にunitを止め、`acceptance.json`を書きます。
+
+## コマンド
+
+どのコマンドもLinux（WSL2）専用です。`python -I -B`で、絶対pathから起動します。科学code（adapter）は、固定revision `075652f`をvenvにinstallします。launcherは、別の固定revisionのcheckoutにあるscriptを実行します。
+
+| コマンド | すること | 読むもの・書くもの |
+|---|---|---|
+| `plan` | 環境を測り、正規化したplanをstdoutに出す | venvを読む。何も書かない |
+| `check` | 環境identity、systemdの版とcontroller、電源、空き容量、unit名の未使用、plan（任意）を照合する | unitを起動しない。何も書かない。原本dirは受け付けない |
+| `rehearse` | 合成のprobe 10種を、本物のunitで順に実行する | `…/hb0-2/rehearsal/`（1回限り） |
+| `start` | latch → service起動 → 待機 → 受理 → unit停止 | `…/hb0-2/launch/`（1回限り）。**第二承認の後だけ** |
+
+例（値はv2実行票で固定します）：
+
+```bash
+L=$HOME/lisjong-runs/arena647
+python -I -B $L/launcher/scripts/hb0_647_launch.py check \
+  --python $L/venv/bin/python --native-wheel $L/wheel/<native wheel> \
+  --launcher-revision <launcherのfull SHA>
+python -I -B $L/launcher/scripts/hb0_647_launch.py rehearse \
+  --python $L/venv/bin/python --native-wheel $L/wheel/<native wheel> \
+  --launcher-revision <launcherのfull SHA>
+```
+
+- `rehearse`と`start`の前に、親dir（`$HOME/lisjong-runs/arena647/hb0-2`）を作り、権限を0700にしておきます。証拠dirは、その中にlauncherが排他的に作ります。
+- dirが既にあれば、何も読まずに止まります。途中まで作られたdirも、使用済みとして扱います。dirを消して再実行することは、手順として禁止します。
+- `start`はSIGINT・SIGTERM・SIGHUPを無視します。受理の途中で切られないようにするためです。中止するときは、`systemctl --user stop hb02-launch`でunitを止めます。その場合、受理はINVALIDになります。
+
+## 上限（HB0.2本番の値。planに固定する）
+
+| 項目 | 値 | 仕組み |
+|---|---|---|
+| serviceの実時間 | `RuntimeMaxSec=840`、`TimeoutStopSec=10`で、最悪850秒 | systemd |
+| launcherの内部期限 | identity 90秒、preflight 120秒、run 600秒、readback 800秒、自己停止 820秒 | 起点は、launcherの最初の`CLOCK_MONOTONIC_RAW`。等号を含めて超過とする |
+| CPU | serviceは`CPUQuota=100%`で、受理条件は`CPUUsageNSec`≦850秒。外側（start・accept）は自身と子の合計で≦10秒 | systemd、`RLIMIT_CPU`（15秒）、getrusage |
+| memory | serviceは`MemoryMax=1920M`、外側は`RLIMIT_DATA=128M`。合計2 GiB | systemd、rlimit |
+| swap | `MemorySwapMax=0`。`memory.swap.peak`=0を、開始前と受理時に確認する | systemd、cgroup |
+| process | `TasksMax=32` | systemd |
+| 外側の時間 | latchと起動まで30秒、serviceの終了から`acceptance.json`まで30秒 | 外側のRAW時計 |
+| 永続disk | stdout・stderrが各48 MiB（`LimitFSIZE`）、latch・plan・acceptanceが各1 MiB以下。合計は約99 MiB | kernel、作成時の検査 |
+| stdoutの通常記録 | 40 MiBまで。残り8 MiBは停止記録用に空けておく | launcher |
+| tmpfs | `/work` 40 MiB、`/tmp` 16 MiB（memoryとして計上される） | systemd |
+| run出力 | 16 MiB以下。adapterの上限64 MiBより厳しい。超えたらSTOP | launcher |
+| byte予算 | runは`--run-byte-limit 25165824`（24 MiB）。preflightはadapterの16 MiB | adapter |
+| network | `PrivateNetwork=yes`、`RestrictAddressFamilies=none` | systemd |
+| 開始前 | AC電源、空き3 GiB以上、unitが未load | `start` |
+
+- 全工程の合計は、設定の上ではwall 910秒以下（30＋850＋30）、CPU 860秒以下（850＋10）です。従来の1,800秒・900 CPU秒の内側に収まります。
+- これは設定から計算した値で、実機での保証ではありません。実効性はrehearsalで確かめます。
+
+## 判定
+
+### launcher（`launch`記録）
+
+計算順は、手続・資源・整合性を先に、coverageを後にします（実行票v1.1 B1）。
+
+1. 手続・資源・整合性
+   - planのdigest
+   - launcherのSHA-256とpath
+   - 自分のcgroupで、limitが開始前に効いていること
+   - networkが`lo`だけであること
+   - 環境identity：RECORDのhash、VCSのcommit、adapterのgit blob、native wheel、Python・native・runnerのprobe
+2. preflight
+   - 条件：exit 0、`PREFLIGHT_PASS`、identity、選定digest（prefix10）、eligible 174、planned 10、`regular_size_match`=10
+   - preflightが通るまで、runを起動しません。
+3. run
+   - summary・出力のSHA-256、schemaのallowlistを照合します。
+   - 進捗10/10/10/0、`audit`と集計の分母、S-P・S-H1の100%、S-H2の各和、待ち形の行数を照合します。
+4. coverageの判定
+   - 整数比較`20×exact ≥ 19×all`を、全体と観測席4つそれぞれに適用します。
+   - ある席のDが0、または95%未満（理由は既知のものだけ）ならHOLDです。
+   - 未知の理由・不一致・期限超過・上限到達は、すべてSTOPです。
+
+### 受理（`acceptance.json`）
+
+受理の条件は、次のすべてです。
+
+- systemdの値
+  - `Result=success`、`ExecMainCode=1`、`ExecMainStatus=0`、`NRestarts=0`
+  - 主processの実行時間が820秒以下、activation以後で850秒以下
+  - `CPUUsageNSec`が850秒以下
+  - 実効設定が期待値と一致
+- cgroupの値
+  - 残processが0
+  - `memory.events`のmax・oom・oom_kill・oom_group_killがすべて0
+  - `memory.peak`が上限以下
+  - `memory.swap.peak`が0
+  - limitの値が期待どおり
+- 証拠file：dirの中身が4 fileだけで、stdout・stderrが上限以下
+- 外側：時間・CPU・memory・時計
+- 記録の照合
+  - beginとlaunchのplan digestとInvocationIDが、systemdの値と一致する
+  - frameのhashが一致する
+  - **acceptが独立に再検証したpreflightとrunの判定・coverageが、launchの記録と一致する**
+
+判定の値は次の3つです。
+
+- `ACCEPTED`：launchがPASS
+- `HOLD`：launchがHOLD
+- `INVALID`：上のどれかを満たさない
+
+`acceptance.json`が無い、書きかけ、または期限後のものは採用しません。latchの後に`start`自身が失敗した場合も、unitを止めたうえで、INVALIDの`acceptance.json`を書きます。
+
+## rehearsalのprobe（合成・データなし）
+
+| probe | 内容 | 期待 |
+|---|---|---|
+| normal | 合成のpreflightとrun（実runnerと同じschema） | ACCEPTED |
+| hold | 1席だけS-H2が95%未満 | HOLD（seat 2） |
+| preflight_stop | preflightがSTOP | INVALID、runは未起動 |
+| late_deadline | readbackの期限を3秒にし、runを4秒にする | INVALID（`readback_deadline`） |
+| late_exit | PASSを記録した後、自己停止の期限を過ぎてから終了する | INVALID（`main_runtime_over_limit`） |
+| runtime_timeout | 子が無限ループし、`RuntimeMaxSec=5`で止まる | INVALID、`Result=timeout`、残process 0 |
+| launcher_kill | launcherが自分をSIGKILLし、setsidした孫が残る状況にする | INVALID、`Result=signal`、残process 0 |
+| oom | 子が`MemoryMax=256M`を超えて確保する | INVALID、`Result=oom-kill` |
+| isolation | unitの中から能力を確かめる | ACCEPTEDで、すべての検査がtrue |
+| stdout_fsize | launcherがstdoutを`LimitFSIZE`まで埋める | INVALID、stdoutのsizeが上限以下 |
+
+isolationで確かめる項目：
+
+- networkが`lo`だけ。AF_INET・AF_UNIXのsocketを作れない
+- 書込みができない場所：証拠dir、その親、launcher dir、venv、HOME、`/mnt/c/Dev/lisjong-artifacts`
+  - 最後のdirは`stat`だけで、一覧は取らない。原本とmanifestには触れない
+- `/work`と`/tmp`がtmpfsで、sizeが指定どおり
+- 1 fileは`LimitFSIZE`で止まる（EFBIG）
+- 複数fileの合計は、tmpfsのsizeで止まる（ENOSPC）
+
+rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・5 CPU分）。probeごとに残りの予算を確かめ、足りなければFAILで止めます。
+
+## 設計（v1.2）からの差と理由
+
+- **`MemoryMax`は1920M**（v1.2では2G）：外側の`start`・acceptと合わせて2 GiBに収めるためです（設計レビューの「重なる場合も全体RAM2 GiB」）。
+- **`--remain-after-exit`**：成功したtransient unitは、参照が無くなるとGCされます（設計レビューの注意）。終了後もunitとcgroupを残し、同じ`start`の手順の中で、期限内に読みます。設計レビューの「同一のstart/accept手順から即時受理」に当たります。
+  - 残processがあると、`populated`が0になりません。その場合は`RuntimeMaxSec`まで待った後、INVALIDになります。
+- **acceptは`start`の後半**：別コマンドにすると、unitの保持と時間の管理が分かれるためです。
+- **`runsum` frame**：runのstdoutの要約もframeに残し、acceptが独立に再検証できるようにしました。
+- **HOLDもexit 0**：HOLDは正当な結果なので、systemdの終了証拠を残し、受理の値をHOLDにします。
+- **`RestrictAddressFamilies=none`を追加**：socketを作れなくし、host socketの利用を能力として断ちます（設計レビューのR2「read-only mountはUNIX socket通信を禁止しない」）。
+- **原本dirに`ReadOnlyPaths`を付けない**：`ProtectSystem=strict`で既に読み取り専用です。rehearsalに無いpropertyを本番だけに足さないためです。
+- **`check`は原本dirを受け付けない**：第一承認の「check/rehearseに実manifest・原本を渡さない」に従います。
+
+## 未確認（rehearsalとv2で確認する）
+
+- WSL・systemd 255での次の挙動
+  - `RestrictAddressFamilies=none`
+  - user manager下の`TemporaryFileSystem`
+  - `LimitFSIZE`のEFBIG
+  - `systemctl show`の出力形式
+  - 失敗したunitの`CPUUsageNSec`
+  - `exited`状態のcgroupが残ること
+- 実データでの完走、提供率、時間、memory。rehearsalの性能は、実Pilotで完走することの証明ではありません。

@@ -98,7 +98,7 @@ python -m lisjong_arena.riichilab_hb0_feasibility run --source-dir <Pilot dir> -
 - **preflight**：manifest gateと選定を行い、原本は`lstat`でsizeを見るだけです（openしません）。
 - **run**：出力先が既にあれば、何も読まずにSTOPします。出力は一時fileへ書いてfsyncし、hard linkで公開します。既存fileは上書きしません（no-clobber）。
 - **stdout**：runは判定・停止理由・出力のSHA-256だけを出します。preflightは選定の件数とdigest、sizeが一致した原本の件数を出します。どちらもpathやUUIDは出しません。
-- **外側の資源監督**：CPU・memory・swap・実時間・disk・process treeの監督は、このmoduleの外側で、実行票に固定した仕組みが担います。
+- **外側の資源監督**：CPU・memory・swap・実時間・disk・process treeの監督は、このmoduleの外側で、実行票に固定した仕組みが担います。HB0.2では[HB0.2 launcher](hb0-647-launcher.md)が担います。
 
 ## 集計値の読み方
 
