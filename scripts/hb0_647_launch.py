@@ -434,7 +434,7 @@ def _check_bytes(value, run_limit: int, reason: str) -> dict:
         ),
         reason,
     )
-    require(value["run_limit"] == run_limit, reason)
+    require(same(value["run_limit"], run_limit), reason)
     for name in ("max_game_charged", "run_charged", "upper_bound_charged"):
         require(_count(value[name]), reason)
     require(
@@ -594,19 +594,35 @@ TILE_LABELS = tuple(
 )
 SEAT_LABELS = frozenset(("0", "1", "2", "3"))
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,47}")
+# The adapter's own slice names (enumerator slice_name / pending kinds / response types)
+# and the manifest's teacher ids: fixed tables, not a pattern.
+DECISION_SLICES = frozenset(
+    {
+        "turn_discard",
+        "turn_discard_after_riichi",
+        "riichi_discard",
+        "post_call_discard",
+        "turn_ankan",
+        "turn_kakan",
+        "turn_reach",
+        "turn_hora",
+    }
+    | {f"call_response_{r}" for r in ("chi", "pon", "daiminkan", "hora", "none")}
+)
+TEACHER_BOTS = frozenset(("245", "357", "358", "552", "non_teacher"))
 # dimension -> predicate on the label. Every value is from the adapter's own tables.
 STRATA_VOCABULARY = {
     "category_turn": lambda v: (
         v in {f"{c}/{b}" for c in CATEGORIES for b in TURN_BUCKETS}
     ),
     "target_category": lambda v: v in CATEGORIES,
-    "decision_slice": lambda v: _NAME.fullmatch(v) is not None,
+    "decision_slice": lambda v: v in DECISION_SLICES,
     "observer_seat": lambda v: v in SEAT_LABELS,
     "target_seat": lambda v: v in SEAT_LABELS,
     "target_offset": lambda v: v in ("1", "2", "3"),
     "target_dealer": lambda v: v in ("dealer", "non_dealer"),
     "target_selected": lambda v: v in ("teacher_seat", "other_seat"),
-    "target_bot": lambda v: v == "non_teacher" or re.fullmatch(r"[0-9]{1,9}", v),
+    "target_bot": lambda v: v in TEACHER_BOTS,
     "observer_riichi": lambda v: v in ("none", "declared", "accepted"),
     "accepted_riichi_opponents": lambda v: v in ("0", "1", "2", "3"),
     "wait_class": lambda v: v in WAIT_CLASSES,
@@ -659,9 +675,7 @@ def check_fixed_maps(results: dict, total_decisions: int) -> None:
     slices = results["decision_slices"]
     require(
         type(slices) is dict
-        and all(
-            _NAME.fullmatch(k) is not None and _count(v) for k, v in slices.items()
-        ),
+        and all(k in DECISION_SLICES and _count(v) for k, v in slices.items()),
         reason,
     )
     require(sum(slices.values()) == total_decisions, reason)
@@ -904,11 +918,11 @@ def check_run(
         "audit_denominator_mismatch",
     )
     require(
-        completed["games"] == den["games"]
-        and completed["rounds"] == den["rounds"]
-        and completed["decisions"] == total_d
-        and completed["opponent_rows"] == 3 * total_d
-        and completed["decisions_by_observer_seat"] == seat_d,
+        same(completed["games"], den["games"])
+        and same(completed["rounds"], den["rounds"])
+        and same(completed["decisions"], total_d)
+        and same(completed["opponent_rows"], 3 * total_d)
+        and same(completed["decisions_by_observer_seat"], seat_d),
         "audit_denominator_mismatch",
     )
 
@@ -937,20 +951,28 @@ def check_run(
         ),
         reason,
     )
-    require(sp["all_decisions"] == total_d and sp["exact_decisions"] == total_d, reason)
     require(
-        sp["known_unsupported_decisions"] == 0
-        and sp["game_rejected_decisions"] == 0
-        and sp["unknown_decisions"] == 0,
+        same(sp["all_decisions"], total_d) and same(sp["exact_decisions"], total_d),
         reason,
     )
-    require(_seat_map(sp["exact_decisions_by_observer_seat"], reason) == seat_d, reason)
+    require(
+        same(sp["known_unsupported_decisions"], 0)
+        and same(sp["game_rejected_decisions"], 0)
+        and same(sp["unknown_decisions"], 0),
+        reason,
+    )
+    require(
+        same(_seat_map(sp["exact_decisions_by_observer_seat"], reason), seat_d), reason
+    )
 
     h1 = surfaces["hidden_counts_red"]
     reason = "hidden_counts_mismatch"
     _keys(h1, ("all_rows", "exact_rows", "exact_rows_by_observer_seat"), reason)
-    require(h1["all_rows"] == 3 * total_d and h1["exact_rows"] == 3 * total_d, reason)
-    require(_seat_map(h1["exact_rows_by_observer_seat"], reason) == seat_o, reason)
+    require(
+        same(h1["all_rows"], 3 * total_d) and same(h1["exact_rows"], 3 * total_d),
+        reason,
+    )
+    require(same(_seat_map(h1["exact_rows_by_observer_seat"], reason), seat_o), reason)
 
     h2 = surfaces["structural_wait"]
     reason = "structural_wait_inconsistent"
@@ -1012,7 +1034,7 @@ def check_run(
     mech = surfaces["wait_mechanisms"]
     reason = "wait_mechanisms_inconsistent"
     _keys(mech, ("rows", "rows_with_mechanism"), reason)
-    require(mech["rows"] == h2["exact_rows"], reason)
+    require(same(mech["rows"], h2["exact_rows"]), reason)
     _keys(mech["rows_with_mechanism"], WAIT_MECHANISMS, reason)
     require(
         all(
@@ -2435,6 +2457,12 @@ def serve(arguments, stdout=None, stderr=None) -> int:
         record["checks"]["limits_live_before_input"] = True
         require(network_interfaces() == ["lo"], "network_not_private")
         record["checks"]["network_only_lo"] = True
+        # Before any input: the unit sits under the cap slice and /work and /tmp really
+        # are the tmpfs of the planned size (judged from the mount table, nothing written).
+        require(CAP_SLICE in group.parts, "service_not_in_cap_slice")
+        require(tmpfs_size(WORK) == limits.work_size, "work_not_private_tmpfs")
+        require(tmpfs_size(TMP_DIR) == limits.tmp_size, "tmp_not_private_tmpfs")
+        record["checks"]["cap_slice_member_and_private_tmpfs"] = True
         watch = Watch(limits, group, out.event, origin)
         watch.start()
         if plan["kind"] == "rehearsal":
@@ -3127,6 +3155,19 @@ def cap_slice_problem(snapshot: dict | None) -> str | None:
     return None
 
 
+def slice_cpu_seconds() -> float | None:
+    """CPU seconds the cap slice has used so far (children included); None if unknown."""
+    try:
+        text = read_text(cap_slice_dir() / "cpu.stat") or ""
+    except Stop:
+        return None
+    for line in text.splitlines():
+        name, _, value = line.partition(" ")
+        if name == "usage_usec" and value.isdigit():
+            return int(value) / 1e6
+    return None
+
+
 def verify_cap_slice(systemd: "Systemd") -> dict:
     """Before anything starts: the slice exists with the fixed limits, in force."""
     group = cap_slice_dir()
@@ -3194,7 +3235,13 @@ ISOLATION_CHECK_NAMES = frozenset(
         "tmp_total_bounded_by_tmpfs",
     )
 )
-_BASE_CHECKS = frozenset(("limits_live_before_input", "network_only_lo"))
+_BASE_CHECKS = frozenset(
+    (
+        "limits_live_before_input",
+        "network_only_lo",
+        "cap_slice_member_and_private_tmpfs",
+    )
+)
 _RUN_CHECKS = frozenset(
     ("environment_identity", "preflight_pass", "run_completed_and_consistent")
 )
@@ -3481,6 +3528,9 @@ def evaluate_acceptance(
         stop_code == 0 and after_stop.get("ActiveState") == "inactive",
         "unit_stop_failed",
     )
+    # The recovery is judged here for the production run too, not only for the probes:
+    # an unreadable or leftover cgroup is never an ACCEPTED run.
+    need(_recovered({"recovery": recovery}), "recovery_unconfirmed")
     need(sorted(files) == sorted(EVIDENCE_FILES), "evidence_files_unexpected")
     need(
         stdout is not None and len(stdout) <= limits.fsize, "stdout_unreadable_or_over"
@@ -3552,7 +3602,21 @@ def evaluate_acceptance(
     frames_seen = frame_summary(stdout)
     if stdout is not None:
         try:
-            frames = frame_sequence(parse_frames(stdout))
+            parsed = parse_frames(stdout)
+            # The begin record is bound to this plan and invocation before any later
+            # structure is judged, so a truncated stream of another run never passes as
+            # the expected truncation of this one.
+            if parsed and parsed[0][0] == "begin":
+                require(
+                    strict_loads(parsed[0][1], "begin_invalid")
+                    == {
+                        "schema": FRAME_SCHEMA,
+                        "plan_sha256": plan_sha256,
+                        "invocation_id": invocation,
+                    },
+                    "begin_mismatch",
+                )
+            frames = frame_sequence(parsed)
             require((frames_seen or {}).get("events_valid") is True, "events_invalid")
             begin = strict_loads(frames["begin"], "begin_invalid")
             launch = strict_loads(frames["launch"], "launch_invalid")
@@ -3622,7 +3686,7 @@ def evaluate_acceptance(
             require(
                 readback["verdict"] == launch.get("verdict")
                 and readback["hold_reasons"] == launch.get("hold_reasons")
-                and readback["coverage"] == launch.get("coverage"),
+                and same(readback["coverage"], launch.get("coverage")),
                 "readback_disagrees_with_launch",
             )
         except Stop as stop:
@@ -3896,6 +3960,10 @@ def start_and_accept(
         }
         _write_exclusive(evidence / "acceptance.done.json", canonical(done))
         _fsync_dir(evidence)
+        # The done write itself is inside the budget too: counted again, and a late
+        # finish is INVALID (non-zero exit) even though done says late=false. Adopt a
+        # run only with: done + digest + late=false + the launcher's exit status 0.
+        reasons = reasons or final_budget_reasons(outer_final(), limits)
         if reasons:
             acceptance = dict(acceptance, verdict="INVALID")
             acceptance["reasons"] = [*acceptance.get("reasons", []), *reasons]
@@ -3961,6 +4029,8 @@ def command_check(arguments) -> int:
     """Environment and systemd checks. Starts no unit, reads no input, writes nothing."""
     # The identity probe imports the native module in a child: measured before the
     # outer limits, like rehearse. Everything after it runs under limit_outer.
+    started = time.monotonic()
+    slice_cpu_start = slice_cpu_seconds()
     environment = None
     environment_stop = None
     try:
@@ -4022,8 +4092,15 @@ def command_check(arguments) -> int:
         ],
         10,
     )
-    checks["no_hb02_units_loaded"] = (
-        listed.returncode == 0 and listed.stdout.strip() == ""
+    # The cap slice this command runs in is the one allowed hb02 unit; anything else
+    # (a service, a scope, another slice) is a leftover and fails the check.
+    others = [
+        line.split()[0] if line.split() else "?"
+        for line in listed.stdout.splitlines()
+        if line.strip()
+    ]
+    checks["no_hb02_units_loaded"] = listed.returncode == 0 and all(
+        name == CAP_SLICE for name in others
     )
     check(
         "launcher_revision_format",
@@ -4066,6 +4143,24 @@ def command_check(arguments) -> int:
             report["plan_stop"] = stop.reason
     report["load_average_1m"] = round(os.getloadavg()[0], 2)
     usage = outer_usage()
+    # check is accounted from its first measurement to here under the first approval's
+    # 10 min / 5 CPU min: the wall clock and the cap slice's own CPU counter (which also
+    # counts every child), not only this process.
+    elapsed = time.monotonic() - started
+    slice_cpu_end = slice_cpu_seconds()
+    used_cpu = (
+        None
+        if slice_cpu_start is None or slice_cpu_end is None
+        else slice_cpu_end - slice_cpu_start
+    )
+    report["budget"] = {
+        "wall_seconds": round(elapsed, 3),
+        "slice_cpu_seconds": None if used_cpu is None else round(used_cpu, 3),
+    }
+    checks["within_wall_budget"] = elapsed <= REHEARSAL_WALL_LIMIT
+    checks["within_cpu_budget"] = (
+        used_cpu is not None and 0 <= used_cpu <= REHEARSAL_CPU_LIMIT
+    )
     report["outer"] = {
         "cpu_seconds": round(usage["cpu_seconds"], 3),
         "max_rss_bytes": usage["max_rss_bytes"],
@@ -4139,12 +4234,18 @@ def _only_reasons(probe: str, acceptance: dict) -> bool:
     reasons = acceptance["reasons"]
     allowed = PROBE_ALLOWED_REASONS[probe]
     return all(
-        reason in allowed or (reason.startswith("records:") and probe in _RECORDS_OK)
+        reason in allowed or (reason in _TRUNCATED_RECORDS and probe in _RECORDS_OK)
         for reason in reasons
     )
 
 
 _RECORDS_OK = frozenset(("runtime_timeout", "launcher_kill", "oom", "stdout_fsize"))
+# The only record-level reasons a killed service may leave: the stream ends without its
+# closing launch record (or inside a frame). begin_mismatch, digest or readback reasons
+# are never an expected result.
+_TRUNCATED_RECORDS = frozenset(
+    ("records:frame_sequence_invalid", "records:frame_header_invalid")
+)
 _PRE_RUN = ["begin", "preflight"]
 
 
@@ -4273,6 +4374,7 @@ def probe_expectation(probe: str, acceptance: dict) -> bool:
 def command_rehearse(arguments) -> int:
     """Every probe in a real unit, with synthetic inputs only. The root is used once."""
     origin = clocks()
+    slice_cpu_start = slice_cpu_seconds()
     path, digest = _launcher_identity(arguments.launcher_revision)
     root = Path(arguments.root)
     _plain_private_dir(root.parent, "rehearsal_parent_invalid")
@@ -4292,6 +4394,11 @@ def command_rehearse(arguments) -> int:
         spent = clocks()["raw"] - origin["raw"]
         worst = limits.runtime_max_sec + limits.timeout_stop_sec + WAIT_MARGIN + 60
         used_cpu = service_cpu_s + outer_usage()["cpu_seconds"]
+        # The cap slice's own counter (every process of the tree, from the first
+        # measurement on) is a second, independent measure: the larger one is charged.
+        slice_now = slice_cpu_seconds()
+        if slice_cpu_start is not None and slice_now is not None:
+            used_cpu = max(used_cpu, slice_now - slice_cpu_start)
         disk_worst = 2 * limits.fsize + limits.work_size + SMALL_FILE_CAP
         if (
             spent + worst > REHEARSAL_WALL_LIMIT
@@ -4492,8 +4599,7 @@ def main(argv: list[str] | None = None) -> int:
             # The kernel-enforced 2 GiB / 1 CPU boundary of the whole tree: re-run inside
             # the cap slice first (identity measurement included), or stop.
             enter_cap_slice(Systemd(), list(sys.argv[1:] if argv is None else argv))
-            if arguments.command != "check":
-                verify_cap_slice(Systemd())
+            verify_cap_slice(Systemd())
         return handlers[arguments.command](arguments)
     except Stop as stop:
         sys.stdout.write(

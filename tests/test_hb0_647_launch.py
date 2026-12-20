@@ -504,6 +504,29 @@ class ReadbackSchemaTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self._reason(change), "strata_schema_invalid")
 
+    def test_loose_numeric_equality_is_refused(self) -> None:
+        def unknown_false(d):
+            d["results"]["surfaces"]["player_safe_snapshot"]["unknown_decisions"] = (
+                False
+            )
+
+        def completed_float(d):
+            d["audit"]["completed_games"]["games"] = float(
+                d["audit"]["completed_games"]["games"]
+            )
+
+        def mech_float(d):
+            mech = d["results"]["surfaces"]["wait_mechanisms"]
+            mech["rows"] = float(mech["rows"])
+
+        for name, change in {
+            "unknown_false": unknown_false,
+            "completed_float": completed_float,
+            "mech_float": mech_float,
+        }.items():
+            with self.subTest(name=name):
+                self.assertTrue(self._reason(change))
+
     def test_a_sparse_stratum_is_legal(self) -> None:
         def sparse(d):
             d["results"]["strata"] = {
@@ -569,6 +592,8 @@ class ReadbackSchemaTests(unittest.TestCase):
             ("category_turn", "open/99+"),
             ("target_offset", "0"),
             ("target_bot", "bot-1"),
+            ("target_bot", "999"),
+            ("decision_slice", "unknown_slice"),
         ):
             with self.subTest(dimension=dimension, label=label):
                 reason = self._reason(
@@ -1056,6 +1081,7 @@ def _service_stdout(plan_sha256: str, *, hold=False, tamper=None) -> bytes:
         "hold_reasons": verdict["hold_reasons"],
         "checks": {
             "limits_live_before_input": True,
+            "cap_slice_member_and_private_tmpfs": True,
             "network_only_lo": True,
             "source_read_only": True,
             "environment_identity": True,
@@ -1157,6 +1183,16 @@ def _cgroup(limits: launch.Limits) -> dict:
     }
 
 
+GOOD_RECOVERY = {
+    "stop_exit": 0,
+    "unit_inactive": True,
+    "group_known": True,
+    "cgroup_dir_exists": False,
+    "procs_after": None,
+    "populated_after": None,
+}
+
+
 class AcceptanceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.plan = _production_plan()
@@ -1175,6 +1211,7 @@ class AcceptanceTests(unittest.TestCase):
         stop_code=0,
         evidence=None,
         cap=None,
+        recovery="default",
     ):
         values = {
             "plan": self.plan,
@@ -1198,6 +1235,7 @@ class AcceptanceTests(unittest.TestCase):
                 "start_invocation": INVOCATION,
             },
             "cap_slice": GOOD_CAP if cap is None else cap,
+            "recovery": GOOD_RECOVERY if recovery == "default" else recovery,
             "evidence_check": evidence
             or {
                 "latch_ok": True,
@@ -1207,6 +1245,24 @@ class AcceptanceTests(unittest.TestCase):
             },
         }
         return launch.evaluate_acceptance(**values)
+
+    def test_production_acceptance_needs_a_confirmed_recovery(self) -> None:
+        self.assertEqual(self._evaluate()["verdict"], "ACCEPTED")
+        for name, recovery in {
+            "missing": None,
+            "group_unknown": dict(GOOD_RECOVERY, group_known=False),
+            "leftover_dir": dict(
+                GOOD_RECOVERY,
+                cgroup_dir_exists=True,
+                procs_after=[123],
+                populated_after=1,
+            ),
+            "stop_failed": dict(GOOD_RECOVERY, stop_exit=1),
+        }.items():
+            with self.subTest(name=name):
+                result = self._evaluate(recovery=recovery)
+                self.assertNotEqual(result["verdict"], "ACCEPTED")
+                self.assertIn("recovery_unconfirmed", result["reasons"])
 
     def test_complete_run_is_accepted_and_hold_is_hold(self) -> None:
         acceptance = self._evaluate()
@@ -1769,7 +1825,7 @@ class StartAndAcceptTests(unittest.TestCase):
 class ServeTests(unittest.TestCase):
     """`serve` end to end with a fake cgroup and the synthetic runner as real children."""
 
-    def _serve(self, probe: str, measured=None):
+    def _serve(self, probe: str, measured=None, in_slice=True, sizes=True):
         base = _temp(self)
         evidence = base / "evidence"
         evidence.mkdir()
@@ -1793,7 +1849,8 @@ class ServeTests(unittest.TestCase):
         data = launch.canonical(plan)
         (evidence / "plan.json").write_bytes(data)
         sha = hashlib.sha256(data).hexdigest()
-        group = base / "cgroup" / f"{unit}.service"
+        parent = base / "cgroup" / (launch.CAP_SLICE if in_slice else "other.slice")
+        group = parent / f"{unit}.service"
         group.mkdir(parents=True)
         files = {
             "memory.max": str(limits.memory_max),
@@ -1822,6 +1879,15 @@ class ServeTests(unittest.TestCase):
                 launch, "check_probe", return_value=plan["environment"]["probe"]
             ),
             mock.patch.object(launch, "WORK", str(work)),
+            mock.patch.object(
+                launch,
+                "tmpfs_size",
+                side_effect=lambda directory: (
+                    (limits.work_size if directory == str(work) else limits.tmp_size)
+                    if sizes
+                    else 1
+                ),
+            ),
             mock.patch.dict(os.environ, {"INVOCATION_ID": INVOCATION}),
         ]
         for patcher in patches:
@@ -1852,6 +1918,18 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(
             record["run_output_sha256"], hashlib.sha256(frames["run"]).hexdigest()
         )
+
+    def test_input_is_never_reached_outside_the_cap_slice_or_private_tmpfs(
+        self,
+    ) -> None:
+        for options, reason in (
+            ({"in_slice": False}, "service_not_in_cap_slice"),
+            ({"sizes": False}, "work_not_private_tmpfs"),
+        ):
+            with self.subTest(reason=reason):
+                code, frames, record, _ = self._serve("normal", **options)
+                self.assertEqual((code, record["stop_reason"]), (2, reason))
+                self.assertIsNone(frames["preflight"])
 
     def test_measured_environment_must_equal_the_plan(self) -> None:
         other = launch._environment_part(_environment())
@@ -2181,6 +2259,22 @@ class ProbeExpectationTests(unittest.TestCase):
                 with self.subTest(probe=probe, recovery=name):
                     acceptance = self._acceptance(probe) | {"recovery": recovery}
                     self.assertFalse(launch.probe_expectation(probe, acceptance))
+
+    def test_only_a_truncated_stream_is_an_expected_records_reason(self) -> None:
+        for probe in ("runtime_timeout", "launcher_kill", "oom", "stdout_fsize"):
+            with self.subTest(probe=probe):
+                base = self._acceptance(probe)
+                for reason, expected in (
+                    ("records:frame_sequence_invalid", True),
+                    ("records:frame_header_invalid", True),
+                    ("records:begin_mismatch", False),
+                    ("records:launch_not_pass", False),
+                    ("records:readback_disagrees_with_launch", False),
+                ):
+                    acceptance = dict(base, reasons=[*base["reasons"], reason])
+                    self.assertEqual(
+                        launch.probe_expectation(probe, acceptance), expected, reason
+                    )
 
     def test_unrelated_invalid_reasons_do_not_satisfy_a_probe(self) -> None:
         for probe in launch.PROBES:
@@ -2537,6 +2631,76 @@ class CapSliceTests(unittest.TestCase):
                     )
                     launch.main([command])
                 self.assertEqual(enter.call_count, expected)
+
+
+class CheckWiringTests(unittest.TestCase):
+    """The whole check command runs inside the cap slice it needs, and is accounted."""
+
+    def _check(self, listing: str, cpu=(0.0, 1.0), wall=1.0) -> dict:
+        base = _temp(self)
+        os.chmod(base, 0o700)
+
+        class FakeSystemd:
+            def run(self, argv, timeout, **kwargs):
+                if argv[:2] == ["systemctl", "--version"]:
+                    out = "systemd 255 (255)\n"
+                elif "is-system-running" in argv:
+                    out = "running\n"
+                elif "list-units" in argv:
+                    out = listing
+                else:
+                    out = ""
+                return subprocess.CompletedProcess(argv, 0, out, "")
+
+        clock = iter([100.0, 100.0 + wall])
+        arguments = types.SimpleNamespace(
+            python=sys.executable,
+            native_wheel=None,
+            base=str(base),
+            launcher_revision="c" * 40,
+            plan=None,
+            plan_sha256=None,
+        )
+        out = io.StringIO()
+        with (
+            mock.patch.object(launch, "Systemd", FakeSystemd),
+            mock.patch.object(
+                launch,
+                "measure_full_environment",
+                return_value=_environment() | {"probe": {}},
+            ),
+            mock.patch.object(launch, "limit_outer"),
+            mock.patch.object(launch, "on_mains", return_value=True),
+            mock.patch.object(launch, "slice_cpu_seconds", side_effect=list(cpu)),
+            mock.patch.object(
+                launch.time, "monotonic", side_effect=lambda: next(clock)
+            ),
+            mock.patch.object(sys, "stdout", out),
+        ):
+            launch.command_check(arguments)
+        return json.loads(out.getvalue())["checks"]
+
+    def test_the_cap_slice_itself_is_the_only_allowed_hb02_unit(self) -> None:
+        own = f"{launch.CAP_SLICE} loaded active active HB0.2 cap\n"
+        self.assertTrue(self._check(own)["no_hb02_units_loaded"])
+        self.assertTrue(self._check("")["no_hb02_units_loaded"])
+        for leftover in (
+            "hb02-launch.service loaded failed failed x\n",
+            own + "hb02-rh-normal.service loaded active running x\n",
+            "hb02-cap.scope loaded active running x\n",
+        ):
+            with self.subTest(listing=leftover):
+                self.assertFalse(self._check(leftover)["no_hb02_units_loaded"])
+
+    def test_check_is_held_to_the_wall_and_cpu_budget(self) -> None:
+        good = self._check("")
+        self.assertTrue(good["within_wall_budget"] and good["within_cpu_budget"])
+        self.assertFalse(
+            self._check("", wall=launch.REHEARSAL_WALL_LIMIT + 1)["within_wall_budget"]
+        )
+        over = (0.0, launch.REHEARSAL_CPU_LIMIT + 1)
+        self.assertFalse(self._check("", cpu=over)["within_cpu_budget"])
+        self.assertFalse(self._check("", cpu=(None, 1.0))["within_cpu_budget"])
 
 
 class BudgetTests(unittest.TestCase):

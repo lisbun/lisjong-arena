@@ -30,7 +30,7 @@
 | コマンド | すること | 読むもの・書くもの |
 |---|---|---|
 | `plan` | 環境を測り、正規化したplanをstdoutに出す | venvを読む。何も書かない |
-| `check` | 環境identity、systemdの版とcontroller、電源、空き容量、unit名の未使用、plan（任意）を照合する | unitを起動しない。何も書かない。原本dirは受け付けない |
+| `check` | 環境identity、systemdの版とcontroller、電源、空き容量、unit名の未使用、plan（任意）を照合する | service・probe unitは起動しない。何も書かない。共有cap slice内で動き、その実効値を検証し、slice自身以外のhb02 unitが残っていればFAIL。時間・CPU（sliceの実測）を10分・5 CPU分の枠で判定する。原本dirは受け付けない |
 | `rehearse` | 合成のprobe 10種を、本物のunitで順に実行する | `…/hb0-2/rehearsal/`（1回限り） |
 | `start` | latch → service起動 → 待機 → 受理 → unit停止 | `…/hb0-2/launch/`（1回限り）。**第二承認の後だけ** |
 
@@ -57,11 +57,11 @@ python -I -B $L/launcher/scripts/hb0_647_launch.py rehearse \
 | serviceの実時間 | `RuntimeMaxSec=840`、`TimeoutStopSec=10`で、最悪850秒 | systemd |
 | launcherの内部期限 | identity 90秒、preflight 120秒、run 600秒、readback 800秒、自己停止 820秒 | 起点は、launcherの最初の`CLOCK_MONOTONIC_RAW`。等号を含めて超過とする |
 | CPU | serviceは`CPUQuota=100%`で、受理条件は`CPUUsageNSec`≦850秒。外側（start・accept）は自身と子の合計で≦10秒 | systemd、`RLIMIT_CPU`（15秒）、getrusage |
-| memory | serviceは`MemoryMax=1920M`、外側は`RLIMIT_DATA=128M`。合計2 GiB | systemd、rlimit |
+| memory | serviceは`MemoryMax=1920M`、外側は`RLIMIT_DATA` 64 MiB、各子は32 MiB（補助）。2 GiBの実効上限は共有cap slice（kernel）が課す | systemd、rlimit |
 | swap | `MemorySwapMax=0`。`memory.swap.peak`=0を、開始前と受理時に確認する | systemd、cgroup |
 | process | `TasksMax=32` | systemd |
 | 外側の時間 | latchと起動まで30秒、serviceの終了から`acceptance.json`まで30秒 | 外側のRAW時計 |
-| 永続disk | stdout・stderrが各48 MiB（`LimitFSIZE`）、latch・plan・acceptanceが各1 MiB以下。合計は約99 MiB | kernel、作成時の検査 |
+| 永続disk | stdout・stderrが各48 MiB（`LimitFSIZE`）、latch・plan・acceptanceが各1 MiB以下。合計は約100 MiB（acceptance.done.jsonを含む。小fileの上限を実際に適用） | kernel、作成時の検査 |
 | stdoutの通常記録 | 40 MiBまで。残り8 MiBは停止記録用に空けておく | launcher |
 | tmpfs | `/work` 40 MiB、`/tmp` 16 MiB（memoryとして計上される） | systemd |
 | run出力 | 16 MiB以下。adapterの上限64 MiBより厳しい。超えたらSTOP | launcher |
@@ -134,7 +134,7 @@ python -I -B $L/launcher/scripts/hb0_647_launch.py rehearse \
 | preflight_stop | preflightがSTOP | INVALID、runは未起動 |
 | late_deadline | readbackの期限を3秒にし、runを4秒にする | INVALID（`readback_deadline`） |
 | late_exit | PASSを記録した後、自己停止の期限を過ぎてから終了する | INVALID（`main_runtime_over_limit`） |
-| runtime_timeout | 子が無限ループし、`RuntimeMaxSec=5`で止まる | INVALID、`Result=timeout`、残process 0 |
+| runtime_timeout | 子が無限ループし、`RuntimeMaxSec=20（専用fixture）`で止まる | INVALID、`Result=timeout`、残process 0 |
 | launcher_kill | launcherが自分をSIGKILLし、setsidした孫が残る状況にする | INVALID、`Result=signal`、残process 0 |
 | oom | 子が`MemoryMax=256M`を超えて確保する | INVALID、`Result=oom-kill` |
 | isolation | unitの中から能力を確かめる | ACCEPTEDで、すべての検査がtrue |
@@ -166,7 +166,7 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 ## 独立レビュー（#649）の指摘への対応（R2〜R5）
 
 - **R2（受理の期限と証拠）**
-  - 受理の最終のelapsed・CPU・RSSは、frame解析・検算・記録生成の後、さらに`acceptance.json`の書込み・fsyncの後にも取り直します。超過は`accept_over_time_final`などで判定が悪化し、書込み後の超過は`acceptance.late.json`にも残して、結果をINVALIDにします。
+  - 受理の最終のelapsed・CPU・RSSは、frame解析・検算・記録生成の後、さらに`acceptance.json`の書込み・fsyncの後にも取り直します。超過は`accept_over_time_final`などで判定が悪化し、さらに`acceptance.done.json`の書込み後にも取り直し、超過はINVALID（非0終了）です。採用条件は、done・そのdigest・`late=false`・launcherの終了status 0・最終期限内の完了がすべて揃うことです（`acceptance.json`やdone単独は成功の証拠にしません）。
   - `systemctl` / `systemd-run`の各呼出しは、残り時間と64 KiBの出力上限で縛ります。超過は子を殺してStopです。
   - `start_exit`が0でなければINVALIDです。
   - launch記録は受理側が独立に検査します：`kind`、全`checks`が真のbool、`watch.latched=null`、`elapsed_at_record`、未知keyなし。
@@ -188,7 +188,7 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 
 - **R3：2 GiBをkernelが強制する境界にする**
   - `check`・`rehearse`・`start`は、まず`hb02-cap.slice`の中で再実行します（`systemctl --user set-property --runtime`でsliceの上限を設定し、`systemd-run --user --scope --slice=hb02-cap.slice`で入り直す）。入ったかどうかは自分のcgroup pathで判定し、環境変数は信用しません。
-  - sliceの上限は、`MemoryMax`2048 MiB・`MemorySwapMax=0`・`CPUQuota=100%`・`TasksMax=64`です。外側のprocess、各子、serviceの全体にkernelが課します。serviceの`MemoryMax`は1920 MiBのままなので、外側と子は合わせて最大128 MiBです。
+  - sliceの上限は、`MemoryMax`2048 MiB・`MemorySwapMax=0`・`CPUQuota=100%`・`TasksMax=64`です。外側のprocess、各子、serviceの全体にkernelが課します。serviceの`MemoryMax`は1920 MiBのままなので、外側と子の合計は共有capの内側で数え、独立した128 MiBの追加予約ではありません。sliceは専用で他のworkloadを入れず、`systemctl --user set-property --runtime`で一時的に作り、user managerの再起動またはsliceの停止で消えます（OS設定は変更しません）。
   - 開始前に、`systemctl show`の値とsliceのcgroupファイル（memory.max・memory.swap.max・cpu.max・pids.max）が固定値と一致することを確かめます。受理では、sliceのpeakと上限をもう一度確かめます。unitは`--slice=hb02-cap.slice`で入り、systemdの`Slice`が一致しなければ`settings_mismatch`です。
   - identity測定の子（native import）もsliceの中で動き、時間（120秒）と出力（64 KiB）を縛ります。`RLIMIT_DATA`は補助として残し、上限の根拠にはしません。
   - これは、承認済みの「単一service」設計に、親の共有sliceを加える変更です。WSL・systemd 255で成立しなければ、`cap_slice_*`で止まり、runもrehearsalも始まりません（HOLD）。
@@ -215,3 +215,12 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
   - 失敗したunitの`CPUUsageNSec`
   - `exited`状態のcgroupが残ること
 - 実データでの完走、提供率、時間、memory。rehearsalの性能は、実Pilotで完走することの証明ではありません。
+
+
+## 再々レビュー（#649 comment 7886397134）への対応
+
+- check: cap sliceの実効値をcheck/rehearse/startの全てで検証してから実行。`list-units`はslice自身だけを許可し、他のhb02 service/scope/sliceはFAIL。checkの壁時計とsliceのCPU実測を10分/5 CPU分の枠で判定する。rehearseも同じsliceのCPU実測を、自身の計数と比べて大きい方で課金する。
+- 本番の最終受理: 回収確認（既知cgroupの消滅、または空）を本番にも必須にし、`acceptance.done.json`の書込み後に予算を取り直す。入力を読む前に、serviceがcap slice配下にあり、/work・/tmpが所定のtmpfsであることを確認し、不成立ならSTOP。
+- rehearsalの期待故障: killされたserviceが残してよいrecords理由は、終端record欠損・frame途中切断の2つだけ。beginはplanとInvocationIDに束縛し、他の理由は全てFAIL。
+- readback: decision_sliceはadapterの固定表、teacher IDは245/357/358/552/non_teacherの固定集合。残っていた緩い数値比較（run_limit・audit・player_safe・hidden_counts・mechanism rows・launch coverage）を型厳密比較へ。
+- 実機でのみ確認できる事項（sliceの階層・実効値・scopeの回収、64/32 MiBの実用性、20秒の十分性、WSL/systemd 255の機能）はrehearsalで確認し、不成立はFAIL/HOLD（無断の再試行・時間延長なし）。
