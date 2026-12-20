@@ -221,6 +221,9 @@ UUID = re.compile(
 SHA256 = re.compile(r"[0-9a-f]{64}")
 SHA1 = re.compile(r"[0-9a-f]{40}")
 SAFE_KEY = re.compile(r"[a-z0-9][a-z0-9_|:.+-]{0,63}")
+# Labels in the adapter's count maps: dimension values such as "open/13+" and
+# tile labels such as "tile:E" (aggregate.py). Printable ASCII words only.
+LABEL_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_|:./+-]{0,63}")
 UNIT_NAME = re.compile(r"hb02-[a-z0-9-]{1,40}")
 
 
@@ -498,7 +501,7 @@ def _generic_counts(value, depth: int = 0) -> None:
     if type(value) is dict:
         for key, item in value.items():
             require(
-                type(key) is str and SAFE_KEY.fullmatch(key) is not None,
+                type(key) is str and LABEL_KEY.fullmatch(key) is not None,
                 "results_schema_invalid",
             )
             _generic_counts(item, depth + 1)
@@ -1924,7 +1927,9 @@ def synthetic_run(*, hold: bool = False) -> dict:
                 },
             },
             "strata": {
-                "turn": {"early": {"positive": {"rows": 3, "episodes": 2, "uuids": 1}}}
+                "category_turn": {
+                    "open/13+": {"positive": {"rows": 3, "episodes": 2, "uuids": 1}}
+                }
             },
             "category_episodes": {
                 "open": {"positive_episodes": 1, "positive_uuids": 1}

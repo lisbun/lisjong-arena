@@ -296,13 +296,19 @@ class ReadbackTests(unittest.TestCase):
             "results_schema_invalid": lambda d: d["results"]["strata"].update(
                 free="text"
             ),
+            "results_schema_invalid_key": lambda d: d["results"]["strata"].update(
+                {"free text": {"positive": {"rows": 1}}}
+            ),
             "run_not_completed": lambda d: d.update(verdict="STOP", stop_reason="x"),
         }
         for reason, change in cases.items():
             with self.subTest(reason=reason):
                 document = copy.deepcopy(self.document)
                 change(document)
-                self.assertEqual(_stop(self, self._check, document), reason)
+                self.assertEqual(
+                    _stop(self, self._check, document),
+                    reason.removesuffix("_key"),
+                )
 
     def test_summary_output_and_exit(self) -> None:
         summary, output = _run_parts(self.document)
@@ -1312,6 +1318,17 @@ class StartAndAcceptTests(unittest.TestCase):
         patches = [
             mock.patch.object(launch, "on_mains", return_value=True),
             mock.patch.object(launch, "TICK", 0.01),
+            # The unittest process is far larger than the launcher; its own peak
+            # RSS says nothing about start / accept, so the outer usage is fixed.
+            mock.patch.object(
+                launch,
+                "outer_usage",
+                return_value={
+                    "cpu_seconds": 0.0,
+                    "max_rss_bytes": 30 * launch.MIB,
+                    "children_max_rss_bytes": 0,
+                },
+            ),
         ]
         for patcher in patches:
             patcher.start()
