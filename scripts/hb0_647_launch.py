@@ -483,10 +483,10 @@ def check_selection(value, expected: Expected) -> dict:
         ),
         reason,
     )
-    require(value["games_total"] == expected.games_total, reason)
-    require(value["eligible_games"] == expected.eligible_games, reason)
+    require(same(value["games_total"], expected.games_total), reason)
+    require(same(value["eligible_games"], expected.eligible_games), reason)
     require(
-        value["excluded_games"] == expected.games_total - expected.eligible_games,
+        same(value["excluded_games"], expected.games_total - expected.eligible_games),
         reason,
     )
     for name in ("excluded_any_seat_disconnected", "excluded_any_seat_penalized"):
@@ -496,13 +496,14 @@ def check_selection(value, expected: Expected) -> dict:
         and value["names_problem_games"] <= value["games_total"],
         reason,
     )
-    require(value["planned_games"] == expected.planned_games, reason)
-    require(value["selection_digest"] == expected.selection_digest, reason)
+    require(same(value["planned_games"], expected.planned_games), reason)
+    require(same(value["selection_digest"], expected.selection_digest), reason)
     membership = value["learning_split_membership"]
     _keys(membership, ("select", "train"), reason)
     require(_count(membership["select"]) and _count(membership["train"]), reason)
     require(
-        membership["select"] + membership["train"] == expected.planned_games, reason
+        same(membership["select"] + membership["train"], expected.planned_games),
+        reason,
     )
     return value
 
@@ -510,7 +511,7 @@ def check_selection(value, expected: Expected) -> dict:
 def check_preflight(stdout: bytes, exit_code, expected: Expected = None) -> dict:
     """The preflight's own stdout is its JSON document (no output digest field)."""
     expected = expected or EXPECTED
-    require(exit_code == 0, "preflight_exit_nonzero")
+    require(same(exit_code, 0), "preflight_exit_nonzero")
     no_uuid(stdout)
     document = strict_loads(stdout, "preflight_json_invalid")
     no_uuid_decoded(document)
@@ -534,7 +535,8 @@ def check_preflight(stdout: bytes, exit_code, expected: Expected = None) -> dict
         document["schema"] == OUTPUT_SCHEMA and document["mode"] == "preflight", reason
     )
     require(
-        document["stage"] == STAGE and document["identity"] == expected.identity, reason
+        document["stage"] == STAGE and same(document["identity"], expected.identity),
+        reason,
     )
     require(
         document["verdict"] == "PREFLIGHT_PASS" and document["stop_reason"] is None,
@@ -549,22 +551,41 @@ def check_preflight(stdout: bytes, exit_code, expected: Expected = None) -> dict
     return document["selection"]
 
 
-STRATA_DIMENSIONS = frozenset(
-    (
-        "category_turn",
-        "target_category",
-        "decision_slice",
-        "observer_seat",
-        "target_seat",
-        "target_offset",
-        "target_dealer",
-        "target_selected",
-        "target_bot",
-        "observer_riichi",
-        "accepted_riichi_opponents",
-        "wait_class",
-    )
+CATEGORIES = ("riichi_accepted", "riichi_declared", "open", "menzen_non_riichi")
+TURN_BUCKETS = ("1-6", "7-12", "13+")
+WAIT_CLASSES = ("1_9", "2_8", "3_7", "4_6", "5", "wind", "dragon")
+SHAPES = (
+    "ryanmen",
+    "ryanmen_low_side",
+    "ryanmen_high_side",
+    "kanchan",
+    "penchan",
+    "shanpon",
+    "tanki",
+    "kokushi",
 )
+TILE_LABELS = tuple(
+    [f"{rank}{suit}" for suit in "mps" for rank in range(1, 10)] + list("ESWNPFC")
+)
+SEAT_LABELS = frozenset(("0", "1", "2", "3"))
+_NAME = re.compile(r"[a-z][a-z0-9_]{0,47}")
+# dimension -> predicate on the label. Every value is from the adapter's own tables.
+STRATA_VOCABULARY = {
+    "category_turn": lambda v: (
+        v in {f"{c}/{b}" for c in CATEGORIES for b in TURN_BUCKETS}
+    ),
+    "target_category": lambda v: v in CATEGORIES,
+    "decision_slice": lambda v: _NAME.fullmatch(v) is not None,
+    "observer_seat": lambda v: v in SEAT_LABELS,
+    "target_seat": lambda v: v in SEAT_LABELS,
+    "target_offset": lambda v: v in ("1", "2", "3"),
+    "target_dealer": lambda v: v in ("dealer", "non_dealer"),
+    "target_selected": lambda v: v in ("teacher_seat", "other_seat"),
+    "target_bot": lambda v: v == "non_teacher" or re.fullmatch(r"[0-9]{1,9}", v),
+    "observer_riichi": lambda v: v in ("none", "declared", "accepted"),
+    "accepted_riichi_opponents": lambda v: v in ("0", "1", "2", "3"),
+    "wait_class": lambda v: v in WAIT_CLASSES,
+}
 STRATA_STATUSES = frozenset(("positive", "negative", "unavailable"))
 STRATA_ENTRY_CAP = 4096
 
@@ -572,14 +593,13 @@ STRATA_ENTRY_CAP = 4096
 def check_strata(value) -> None:
     """dimension -> value -> status -> {rows, episodes, uuids}; sparse ranges are legal."""
     reason = "strata_schema_invalid"
-    require(type(value) is dict and set(value) <= STRATA_DIMENSIONS, reason)
+    require(type(value) is dict and set(value) <= set(STRATA_VOCABULARY), reason)
     entries = 0
-    for values in value.values():
+    for dimension, values in value.items():
+        accepts = STRATA_VOCABULARY[dimension]
         require(type(values) is dict and values, reason)
         for label, statuses in values.items():
-            require(
-                type(label) is str and LABEL_KEY.fullmatch(label) is not None, reason
-            )
+            require(type(label) is str and bool(accepts(label)), reason)
             require(
                 type(statuses) is dict
                 and statuses
@@ -596,6 +616,75 @@ def check_strata(value) -> None:
                 )
                 entries += 1
                 require(entries <= STRATA_ENTRY_CAP, reason)
+
+
+def _pair(value, reason: str) -> None:
+    _keys(value, ("episodes", "uuids"), reason)
+    require(_count(value["episodes"]) and _count(value["uuids"]), reason)
+    require(value["uuids"] <= value["episodes"], reason)
+
+
+def check_fixed_maps(results: dict, total_decisions: int) -> None:
+    """The count maps outside the surfaces have fixed keys and shapes (sparse ones aside)."""
+    reason = "results_schema_invalid"
+    _keys(results["validation_totals"], ("rounds", "tsumo"), reason)
+    require(all(_count(v) for v in results["validation_totals"].values()), reason)
+    _keys(results["start_game"], ("game_mode_absent", "game_mode_present"), reason)
+    require(all(_count(v) for v in results["start_game"].values()), reason)
+    slices = results["decision_slices"]
+    require(
+        type(slices) is dict
+        and all(
+            _NAME.fullmatch(k) is not None and _count(v) for k, v in slices.items()
+        ),
+        reason,
+    )
+    require(sum(slices.values()) == total_decisions, reason)
+    categories = results["category_episodes"]
+    _keys(categories, CATEGORIES, reason)
+    leaf_keys = [
+        f"{status}_{unit}"
+        for status in ("positive", "negative", "unavailable")
+        for unit in ("episodes", "uuids")
+    ]
+    for entry in categories.values():
+        _keys(entry, leaf_keys, reason)
+        require(all(_count(v) for v in entry.values()), reason)
+    support = results["riichi_accepted_support"]
+    _keys(
+        support,
+        (
+            "positive_episodes",
+            "positive_uuids",
+            "zero_wait",
+            "wait_classes",
+            "shapes",
+            "tiles_low_support",
+        ),
+        reason,
+    )
+    require(
+        _count(support["positive_episodes"]) and _count(support["positive_uuids"]),
+        reason,
+    )
+    _keys(support["zero_wait"], ("rows", "episodes", "uuids"), reason)
+    require(all(_count(v) for v in support["zero_wait"].values()), reason)
+    _keys(support["wait_classes"], WAIT_CLASSES, reason)
+    for entry in support["wait_classes"].values():
+        _pair(entry, reason)
+    _keys(support["shapes"], SHAPES, reason)
+    for entry in support["shapes"].values():
+        _pair(entry, reason)
+    _keys(support["tiles_low_support"], TILE_LABELS, reason)
+    require(all(_count(v) for v in support["tiles_low_support"].values()), reason)
+    red = results["red_five"]
+    _keys(red, ("m", "p", "s"), reason)
+    for entry in red.values():
+        _keys(entry, ("holding", "not_holding"), reason)
+        for leaf in entry.values():
+            _keys(leaf, ("episodes", "rows", "uuids"), reason)
+            require(all(_count(v) for v in leaf.values()), reason)
+            require(leaf["uuids"] <= leaf["episodes"] <= leaf["rows"], reason)
 
 
 def _generic_counts(value, depth: int = 0) -> None:
@@ -628,7 +717,7 @@ def check_run(
     with known reasons only. Nothing here reads a free string into the result.
     """
     expected = expected or EXPECTED
-    require(exit_code == 0, "run_exit_nonzero")
+    require(same(exit_code, 0), "run_exit_nonzero")
     no_uuid(summary)
     head = strict_loads(summary, "run_summary_invalid")
     no_uuid_decoded(head)
@@ -665,12 +754,12 @@ def check_run(
         reason,
     )
     require(document["schema"] == OUTPUT_SCHEMA and document["stage"] == STAGE, reason)
-    require(document["identity"] == expected.identity, reason)
+    require(same(document["identity"], expected.identity), reason)
     require(
         document["verdict"] == "COMPLETED" and document["stop_reason"] is None,
         "run_not_completed",
     )
-    require(document["selection"] == selection, "run_selection_mismatch")
+    require(same(document["selection"], selection), "run_selection_mismatch")
     planned = expected.planned_games
     require(
         same(
@@ -710,9 +799,7 @@ def check_run(
         "riichi_accepted_support",
         "red_five",
     ):
-        # a map of counts, never a bare number standing in for it
         require(type(results[name]) is dict, "results_schema_invalid")
-        _generic_counts(results[name])
     check_strata(results["strata"])
 
     den = results["denominators"]
@@ -742,6 +829,9 @@ def check_run(
     require(den["games"] == planned and total_d == sum(seat_d.values()), reason)
     require(den["opponent_rows"] == 3 * total_d, reason)
     require(all(seat_o[s] == 3 * seat_d[s] for s in SEATS), reason)
+    require(_count(den["rounds"]), reason)
+
+    check_fixed_maps(results, total_d)
 
     audit = document["audit"]
     reason = "audit_invalid"
@@ -763,7 +853,7 @@ def check_run(
         and audit["stopped_game"] is None,
         reason,
     )
-    require(audit["selection"] == selection, reason)
+    require(same(audit["selection"], selection), reason)
     require(
         same(
             audit["unknown"],
@@ -780,6 +870,13 @@ def check_run(
         completed,
         ("games", "rounds", "decisions", "opponent_rows", "decisions_by_observer_seat"),
         reason,
+    )
+    require(
+        all(
+            _count(completed[name])
+            for name in ("games", "rounds", "decisions", "opponent_rows")
+        ),
+        "audit_denominator_mismatch",
     )
     require(
         completed["games"] == den["games"]
@@ -2058,7 +2155,7 @@ def synthetic_run(*, hold: bool = False) -> dict:
             },
             "validation_totals": {"rounds": rounds, "tsumo": 500},
             "start_game": {"game_mode_present": 10, "game_mode_absent": 0},
-            "decision_slices": {"discard": total},
+            "decision_slices": {"turn_discard": total},
             "surfaces": {
                 "player_safe_snapshot": {
                     "all_decisions": total,
@@ -2093,14 +2190,32 @@ def synthetic_run(*, hold: bool = False) -> dict:
                 }
             },
             "category_episodes": {
-                "open": {"positive_episodes": 1, "positive_uuids": 1}
+                category: {
+                    f"{status}_{unit}": 1
+                    if (category, status) == ("open", "positive")
+                    else 0
+                    for status in ("positive", "negative", "unavailable")
+                    for unit in ("episodes", "uuids")
+                }
+                for category in CATEGORIES
             },
             "riichi_accepted_support": {
                 "positive_episodes": 1,
                 "positive_uuids": 1,
                 "zero_wait": {"rows": 0, "episodes": 0, "uuids": 0},
+                "wait_classes": {
+                    name: {"episodes": 0, "uuids": 0} for name in WAIT_CLASSES
+                },
+                "shapes": {name: {"episodes": 0, "uuids": 0} for name in SHAPES},
+                "tiles_low_support": dict.fromkeys(TILE_LABELS, 0),
             },
-            "red_five": {"m": {"holding": {"rows": 1, "episodes": 1, "uuids": 1}}},
+            "red_five": {
+                suit: {
+                    state: {"rows": 1, "episodes": 1, "uuids": 1}
+                    for state in ("holding", "not_holding")
+                }
+                for suit in ("m", "p", "s")
+            },
         },
     }
 

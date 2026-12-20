@@ -558,6 +558,81 @@ class ReadbackSchemaTests(unittest.TestCase):
         with self.assertRaises(launch.Stop):
             launch.no_uuid_decoded({"k": ["a", text]})
 
+    def test_regex_shaped_but_unknown_vocabulary_is_refused(self) -> None:
+        leaf = {"positive": {"rows": 1, "episodes": 1, "uuids": 1}}
+        for dimension, label in (
+            ("observer_seat", "9"),
+            ("observer_seat", "unexpected"),
+            ("wait_class", "9_9"),
+            ("target_dealer", "maybe"),
+            ("observer_riichi", "ghost"),
+            ("category_turn", "open/99+"),
+            ("target_offset", "0"),
+            ("target_bot", "bot-1"),
+        ):
+            with self.subTest(dimension=dimension, label=label):
+                reason = self._reason(
+                    lambda d, k=dimension, v=label: d["results"]["strata"].update(
+                        {k: {v: leaf}}
+                    )
+                )
+                self.assertEqual(reason, "strata_schema_invalid")
+
+    def test_fixed_maps_need_their_keys_and_integer_counts(self) -> None:
+        cases = {
+            "tsumo missing": lambda d: d["results"]["validation_totals"].pop("tsumo"),
+            "mode key missing": lambda d: d["results"]["start_game"].pop(
+                "game_mode_absent"
+            ),
+            "category missing": lambda d: d["results"]["category_episodes"].pop("open"),
+            "category float": lambda d: d["results"]["category_episodes"][
+                "open"
+            ].update(positive_episodes=1.0),
+            "wait class missing": lambda d: d["results"]["riichi_accepted_support"][
+                "wait_classes"
+            ].pop("wind"),
+            "tile bool": lambda d: d["results"]["riichi_accepted_support"][
+                "tiles_low_support"
+            ].update({"1m": True}),
+            "red five suit missing": lambda d: d["results"]["red_five"].pop("s"),
+            "slice sum": lambda d: d["results"]["decision_slices"].update(
+                turn_discard=1
+            ),
+        }
+        for name, change in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(self._reason(change), "results_schema_invalid")
+
+    def test_float_and_bool_are_refused_in_the_other_comparisons(self) -> None:
+        self.assertEqual(
+            self._reason(lambda d: d["selection"].update(planned_games=10.0)),
+            "run_selection_mismatch",
+        )
+        self.assertEqual(
+            self._reason(lambda d: d["audit"]["completed_games"].update(games=10.0)),
+            "audit_denominator_mismatch",
+        )
+        summary, output = _run_parts(self.document)
+        for code in (False, 0.0):
+            with self.subTest(code=code):
+                self.assertEqual(
+                    _stop(
+                        self, launch.check_run, summary, code, output, self.selection
+                    ),
+                    "run_exit_nonzero",
+                )
+        good = launch.synthetic_preflight()
+        identity = copy.deepcopy(good)
+        identity["selection"]["planned_games"] = 10.0
+        self.assertEqual(
+            _stop(self, launch.check_preflight, _bytes(identity), 0),
+            "selection_invalid",
+        )
+        self.assertEqual(
+            _stop(self, launch.check_preflight, _bytes(good), False),
+            "preflight_exit_nonzero",
+        )
+
     def test_byte_counts_must_agree_with_each_other(self) -> None:
         bytes_ = self.document["bytes"]
         self.assertLessEqual(bytes_["upper_bound_charged"], bytes_["run_charged"])
