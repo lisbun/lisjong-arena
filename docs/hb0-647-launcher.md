@@ -144,8 +144,8 @@ isolationで確かめる項目：
 
 - networkが`lo`だけ。AF_INET・AF_UNIXのsocketを作れない
 - 書込みができない場所：証拠dir、その親、launcher dir、venv、HOME、`/mnt/c/Dev/lisjong-artifacts`
-  - 最後のdirは`stat`だけで、一覧は取らない。原本とmanifestには触れない
-- `/work`と`/tmp`がtmpfsで、sizeが指定どおり
+  - 書込みは試みず、mount flag（`statvfs`）だけを読む。一覧も取らない。原本とmanifestには触れない
+- `/work`と`/tmp`がtmpfsで、sizeが指定どおり。**成立し、空であると確かめた後にだけ**書込みを試す（不成立・非空なら、何も書かずにFAIL）。削除は、このprobeが作ったfileだけ
 - 1 fileは`LimitFSIZE`で止まる（EFBIG）
 - 複数fileの合計は、tmpfsのsizeで止まる（ENOSPC）
 

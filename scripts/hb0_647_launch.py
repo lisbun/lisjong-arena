@@ -212,6 +212,7 @@ DEFAULT_BASE = "lisjong-runs/arena647"
 DEFAULT_SOURCE = "/mnt/c/Dev/lisjong-artifacts/issue-399/strong-bot-pilot-20261214"
 SOURCE_FILESYSTEM_PROBE = "/mnt/c/Dev/lisjong-artifacts"
 WORK = "/work"  # the tmpfs of the unit (TemporaryFileSystem); its working directory
+TMP_DIR = "/tmp"  # the second tmpfs of the unit
 PRODUCTION_UNIT = "hb02-launch"
 EVIDENCE_FILES = ("latch.json", "plan.json", "service.out", "service.err")
 
@@ -1689,8 +1690,75 @@ class Child:
         return process.returncode
 
 
+def mount_read_only(path: str | Path) -> bool:
+    """True only when the mount holding `path` is read-only. No write is attempted."""
+    try:
+        return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+    except OSError:
+        return False
+
+
+def tmpfs_size(directory: str, mountinfo: str | None = None) -> int | None:
+    """The size= of the tmpfs mounted exactly at `directory`, or None."""
+    text = Path("/proc/self/mountinfo").read_text() if mountinfo is None else mountinfo
+    for line in text.splitlines():
+        parts = line.split(" - ")
+        fields = parts[0].split()
+        if (
+            len(parts) == 2
+            and len(fields) > 4
+            and fields[4] == directory
+            and parts[1].split()[0] == "tmpfs"
+        ):
+            for option in parts[1].split()[2].split(","):
+                if option.startswith("size="):
+                    value = option[len("size=") :]
+                    scale = {"k": 1024, "m": MIB, "g": GIB}.get(value[-1:].lower(), 1)
+                    return int(value.rstrip("kKmMgG")) * scale
+    return None
+
+
+def _fill_created(
+    directory: Path, prefix: str, file_cap: int, created: list[Path]
+) -> tuple[int, str]:
+    """Write files until the kernel stops it. Every file made is recorded in `created`."""
+    total, index, block = 0, 0, b"\0" * 65536
+    while True:
+        path = directory / f"{prefix}-{index}"
+        try:
+            with open(path, "xb") as stream:
+                created.append(path)
+                written = 0
+                while written < file_cap:
+                    stream.write(block)
+                    stream.flush()
+                    written += len(block)
+                    total += len(block)
+        except OSError as error:
+            return total, errno.errorcode.get(error.errno, "other")
+        index += 1
+        if index > 4096:
+            return total, "no_limit"
+
+
+def _remove_created(created: list[Path]) -> None:
+    """Remove only what this probe made. Nothing else is listed or touched."""
+    for path in created:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    created.clear()
+
+
 def isolation_checks(plan: dict, limits: Limits) -> dict:
-    """Rehearsal probe: what the unit can and cannot do (run inside the unit)."""
+    """Rehearsal probe: what the unit can and cannot do (run inside the unit).
+
+    R1: this probe never writes to anything that is not proven private. The places that
+    must be read-only are judged from the mount flags (statvfs), with no write attempt and
+    no directory listing. The writing part runs only after `/work` and `/tmp` are shown to
+    be tmpfs of the expected size and to be empty; it removes only the files it created.
+    """
     import socket
 
     checks = {}
@@ -1705,88 +1773,62 @@ def isolation_checks(plan: dict, limits: Limits) -> dict:
         except OSError:
             checks[name] = True
 
-    def denied(path: Path) -> bool:
-        try:
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except OSError as error:
-            return error.errno in (errno.EROFS, errno.EACCES, errno.EPERM)
-        os.close(descriptor)
-        os.unlink(path)
-        return False
-
     evidence = Path(plan["evidence_dir"])
-    checks["evidence_dir_read_only"] = denied(evidence / "probe-write")
-    checks["evidence_parent_read_only"] = denied(evidence.parent / "probe-write")
-    checks["launcher_dir_read_only"] = denied(
-        Path(plan["launcher"]["path"]).parent / "probe-write"
+    checks["evidence_dir_read_only"] = mount_read_only(evidence)
+    checks["evidence_parent_read_only"] = mount_read_only(evidence.parent)
+    checks["launcher_dir_read_only"] = mount_read_only(
+        Path(plan["launcher"]["path"]).parent
     )
-    checks["venv_read_only"] = denied(Path(plan["python"]).parent / "probe-write")
+    checks["venv_read_only"] = mount_read_only(Path(plan["python"]).parent)
     home = os.environ.get("HOME")
-    checks["home_read_only"] = home is not None and denied(Path(home) / "probe-write")
-    # The run reads the Pilot directory from this filesystem. Only a directory two levels
-    # above it is looked at (stat, no listing), so no manifest or log is touched.
+    checks["home_read_only"] = home is not None and mount_read_only(home)
+    # The run reads the Pilot directory from this filesystem. Only the mount flags of a
+    # directory above it are read (no write, no listing), so no manifest or log is touched.
     checks["source_filesystem_reachable"] = os.path.isdir(SOURCE_FILESYSTEM_PROBE)
-    checks["source_filesystem_read_only"] = denied(
-        Path(SOURCE_FILESYSTEM_PROBE) / "probe-write"
-    )
+    checks["source_filesystem_read_only"] = mount_read_only(SOURCE_FILESYSTEM_PROBE)
 
-    def fill(directory: Path, prefix: str, file_cap: int) -> tuple[int, str]:
-        total, index, block = 0, 0, b"\0" * 65536
-        while True:
-            path = directory / f"{prefix}-{index}"
-            try:
-                with open(path, "xb") as stream:
-                    written = 0
-                    while written < file_cap:
-                        stream.write(block)
-                        stream.flush()
-                        written += len(block)
-                        total += len(block)
-            except OSError as error:
-                return total, errno.errorcode.get(error.errno, "other")
-            index += 1
-            if index > 4096:
-                return total, "no_limit"
-
-    def tmpfs_size(directory: str) -> int | None:
-        for line in Path("/proc/self/mountinfo").read_text().splitlines():
-            parts = line.split(" - ")
-            fields = parts[0].split()
-            if (
-                len(parts) == 2
-                and fields[4] == directory
-                and parts[1].split()[0] == "tmpfs"
-            ):
-                for option in parts[1].split()[2].split(","):
-                    if option.startswith("size="):
-                        value = option[len("size=") :]
-                        scale = {"k": 1024, "m": MIB, "g": GIB}.get(
-                            value[-1:].lower(), 1
-                        )
-                        return int(value.rstrip("kKmMgG")) * scale
-        return None
-
-    checks["work_is_tmpfs_of_size"] = tmpfs_size("/work") == limits.work_size
-    checks["tmp_is_tmpfs_of_size"] = tmpfs_size("/tmp") == limits.tmp_size
-    # One file stops at LimitFSIZE (EFBIG); many files stop at the tmpfs size (ENOSPC).
-    single, single_error = fill(Path("/work"), "single", limits.work_size * 4)
-    checks["single_file_bounded_by_fsize"] = (
-        single_error == "EFBIG" and single <= limits.fsize
+    checks["work_is_tmpfs_of_size"] = tmpfs_size(WORK) == limits.work_size
+    checks["tmp_is_tmpfs_of_size"] = tmpfs_size(TMP_DIR) == limits.tmp_size
+    fill_names = (
+        "single_file_bounded_by_fsize",
+        "work_total_bounded_by_tmpfs",
+        "tmp_total_bounded_by_tmpfs",
     )
-    for path in Path("/work").iterdir():
-        path.unlink()
-    total, total_error = fill(Path("/work"), "many", max(limits.fsize // 2, 65536))
-    checks["work_total_bounded_by_tmpfs"] = (
-        total_error == "ENOSPC" and total <= limits.work_size
+    private = (
+        checks["work_is_tmpfs_of_size"]
+        and checks["tmp_is_tmpfs_of_size"]
+        and not any(Path(WORK).iterdir())
+        and not any(Path(TMP_DIR).iterdir())
     )
-    for path in Path("/work").iterdir():
-        path.unlink()
-    total, total_error = fill(Path("/tmp"), "many", max(limits.fsize // 2, 65536))
-    checks["tmp_total_bounded_by_tmpfs"] = (
-        total_error == "ENOSPC" and total <= limits.tmp_size
-    )
-    for path in Path("/tmp").iterdir():
-        path.unlink()
+    if not private:
+        # Not proven private and empty: nothing is written (R1).
+        checks.update({name: False for name in fill_names})
+        return checks
+    created: list[Path] = []
+    try:
+        # One file stops at LimitFSIZE (EFBIG); many files stop at the tmpfs size (ENOSPC).
+        single, single_error = _fill_created(
+            Path(WORK), "single", limits.work_size * 4, created
+        )
+        checks["single_file_bounded_by_fsize"] = (
+            single_error == "EFBIG" and single <= limits.fsize
+        )
+        _remove_created(created)
+        total, total_error = _fill_created(
+            Path(WORK), "many", max(limits.fsize // 2, 65536), created
+        )
+        checks["work_total_bounded_by_tmpfs"] = (
+            total_error == "ENOSPC" and total <= limits.work_size
+        )
+        _remove_created(created)
+        total, total_error = _fill_created(
+            Path(TMP_DIR), "many", max(limits.fsize // 2, 65536), created
+        )
+        checks["tmp_total_bounded_by_tmpfs"] = (
+            total_error == "ENOSPC" and total <= limits.tmp_size
+        )
+    finally:
+        _remove_created(created)
     return checks
 
 
@@ -2151,6 +2193,14 @@ def serve(arguments, stdout=None, stderr=None) -> int:
                 raise Stop(
                     f"stdout_fsize_{errno.errorcode.get(error.errno, 'other').lower()}"
                 ) from None
+
+        if plan["runner"] == "adapter":
+            # The Pilot directory is not listed under ReadOnlyPaths: its read-only state is
+            # shown by the mount flags before any input is read (R1).
+            require(
+                mount_read_only(plan["input"]["source_dir"]), "source_not_read_only"
+            )
+            record["checks"]["source_read_only"] = True
 
         # identity: the installed environment and the interpreter / native / runner probe
         venv, site = site_packages(plan["python"])

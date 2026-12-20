@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 import zipfile
 from contextlib import redirect_stdout
@@ -1525,6 +1526,105 @@ class FakeRunnerTests(unittest.TestCase):
             launch.synthetic_selection(),
         )
         self.assertEqual(verdict["verdict"], "PASS")
+
+
+class IsolationProbeTests(unittest.TestCase):
+    """R1: a failed isolation never leads to a write outside the probe's own files."""
+
+    def _plan(self, base: Path) -> dict:
+        return {
+            "evidence_dir": str(base / "evidence"),
+            "launcher": {"path": str(base / "launcher" / "x.py")},
+            "python": str(base / "venv" / "bin" / "python"),
+        }
+
+    def _setup(self, tmpfs_ok: bool):
+        base = _temp(self)
+        work, tmp = base / "work", base / "tmp"
+        work.mkdir()
+        tmp.mkdir()
+        limits = launch.probe_limits("isolation")
+        sizes = {str(work): limits.work_size, str(tmp): limits.tmp_size}
+        patches = [
+            mock.patch.object(launch, "WORK", str(work)),
+            mock.patch.object(launch, "TMP_DIR", str(tmp)),
+            mock.patch.object(launch, "network_interfaces", return_value=["lo"]),
+            mock.patch.object(launch, "mount_read_only", return_value=True),
+            mock.patch.object(
+                launch,
+                "tmpfs_size",
+                side_effect=lambda directory, mountinfo=None: (
+                    sizes.get(directory) if tmpfs_ok else None
+                ),
+            ),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return base, work, tmp, limits
+
+    def test_no_tmpfs_means_nothing_is_written_or_listed_for_removal(self) -> None:
+        base, work, tmp, limits = self._setup(tmpfs_ok=False)
+        sentinel = work / "existing"
+        sentinel.write_text("keep")
+        with mock.patch.object(launch, "_fill_created", side_effect=AssertionError):
+            checks = launch.isolation_checks(self._plan(base), limits)
+        self.assertFalse(checks["work_is_tmpfs_of_size"])
+        for name in (
+            "single_file_bounded_by_fsize",
+            "work_total_bounded_by_tmpfs",
+            "tmp_total_bounded_by_tmpfs",
+        ):
+            self.assertFalse(checks[name])
+        self.assertEqual(sentinel.read_text(), "keep")
+        self.assertEqual([p.name for p in tmp.iterdir()], [])
+
+    def test_a_non_empty_tmpfs_is_not_touched(self) -> None:
+        base, work, tmp, limits = self._setup(tmpfs_ok=True)
+        sentinel = tmp / "existing"
+        sentinel.write_text("keep")
+        with mock.patch.object(launch, "_fill_created", side_effect=AssertionError):
+            checks = launch.isolation_checks(self._plan(base), limits)
+        self.assertFalse(checks["tmp_total_bounded_by_tmpfs"])
+        self.assertEqual(sentinel.read_text(), "keep")
+
+    def test_only_the_probes_own_files_are_removed(self) -> None:
+        base, work, tmp, limits = self._setup(tmpfs_ok=True)
+
+        def fake_fill(directory, prefix, file_cap, created):
+            path = Path(directory) / f"{prefix}-0"
+            path.write_bytes(b"x")
+            created.append(path)
+            return 1, "ENOSPC"
+
+        with mock.patch.object(launch, "_fill_created", side_effect=fake_fill):
+            launch.isolation_checks(self._plan(base), limits)
+        self.assertEqual(list(work.iterdir()), [])
+        self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_the_probe_never_creates_a_file_in_a_read_only_place(self) -> None:
+        base, _, _, limits = self._setup(tmpfs_ok=False)
+        before = sorted(p.name for p in base.rglob("*"))
+        launch.isolation_checks(self._plan(base), limits)
+        self.assertEqual(sorted(p.name for p in base.rglob("*")), before)
+
+    def test_mount_flags_are_read_not_written(self) -> None:
+        stat_result = types.SimpleNamespace(f_flag=os.ST_RDONLY)
+        with mock.patch.object(os, "statvfs", return_value=stat_result):
+            self.assertTrue(launch.mount_read_only("/anywhere"))
+        writable = types.SimpleNamespace(f_flag=0)
+        with mock.patch.object(os, "statvfs", return_value=writable):
+            self.assertFalse(launch.mount_read_only("/anywhere"))
+        with mock.patch.object(os, "statvfs", side_effect=OSError):
+            self.assertFalse(launch.mount_read_only("/anywhere"))
+
+    def test_tmpfs_size_needs_a_tmpfs_mounted_exactly_there(self) -> None:
+        line = "30 25 0:27 / /work rw - tmpfs tmpfs rw,size=40960k,mode=755"
+        self.assertEqual(launch.tmpfs_size("/work", line), 40 * launch.MIB)
+        self.assertIsNone(launch.tmpfs_size("/tmp", line))
+        self.assertIsNone(
+            launch.tmpfs_size("/work", line.replace(" tmpfs tmpfs", " ext4 /dev/sda"))
+        )
 
 
 if __name__ == "__main__":
