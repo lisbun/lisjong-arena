@@ -163,6 +163,27 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 - **原本dirに`ReadOnlyPaths`を付けない**：`ProtectSystem=strict`で既に読み取り専用です。rehearsalに無いpropertyを本番だけに足さないためです。
 - **`check`は原本dirを受け付けない**：第一承認の「check/rehearseに実manifest・原本を渡さない」に従います。
 
+## 独立レビュー（#649）の指摘への対応（R2〜R5）
+
+- **R2（受理の期限と証拠）**
+  - 受理の最終のelapsed・CPU・RSSは、frame解析・検算・記録生成の後、さらに`acceptance.json`の書込み・fsyncの後にも取り直します。超過は`accept_over_time_final`などで判定が悪化し、書込み後の超過は`acceptance.late.json`にも残して、結果をINVALIDにします。
+  - `systemctl` / `systemd-run`の各呼出しは、残り時間と64 KiBの出力上限で縛ります。超過は子を殺してStopです。
+  - `start_exit`が0でなければINVALIDです。
+  - launch記録は受理側が独立に検査します：`kind`、全`checks`が真のbool、`watch.latched=null`、`elapsed_at_record`、未知keyなし。
+- **R3（2 GiBとrehearsalの累計予算）**
+  - 外側のheapを64 MiB、各`systemctl`子を32 MiB（`RLIMIT_DATA`、execの前に設定）に下げ、子は1つずつ実行します。`MemoryMax`1920 MiBと合わせて最大2016 MiBで、2 GiBに収まります。
+  - 受理は実測のピーク（service peak + 外側RSS + 最大の子RSS）が2 GiB以下であることを確かめます。
+  - `check`も外側の制限の下で動きます。
+  - `rehearse`は、環境測定から最終保存までの壁時計・累計CPU（service＋外側）・disk（root配下の実バイト）を各probeの前と最後に判定します。CPUカウンタが無いunitは上限で計上し、予算超過は全体FAILです。
+- **R4（期待する失敗のfail-closed）**
+  - `probe_expectation`は、各probe自身の原因（managerのresult、到達したphase、counter）、そのprobeに許す理由だけ、実在する回復（stop成功・inactive・残process 0。不明はFAIL）を要求します。
+  - `runtime_timeout`は専用の20秒fixtureにし、`launcher_kill`は孫を含む3 process以上の観測を要求し、`stdout_fsize`はstdoutが上限に達したことを要求します。`isolation`は15項目すべての存在と真を要求します。
+- **R5（読戻しschemaと環境identity）**
+  - `results.strata`は固定の次元・status・葉（`rows` / `episodes` / `uuids`）だけを許します。疎な範囲は有効です。必須のmapは数値で代用できません。
+  - UUIDはJSONをdecodeした後のkeyと文字列でも検査します。型は厳密に比べます（`False==0`、`10.0==10`を通さない）。
+  - byte計上は`upper_bound_charged <= run_charged`と`max_game_charged <= run_charged`を要求します。
+  - archive由来のwheelは、台帳（`VCS_WHEEL_LEDGER`、この版では空）に載らない限りidentity不明で拒否します。受け付けるのは、固定のrepository URLとcommitを持つVCS `direct_url`だけです。
+
 ## 未確認（rehearsalとv2で確認する）
 
 - WSL・systemd 255での次の挙動

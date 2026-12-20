@@ -294,10 +294,10 @@ class ReadbackTests(unittest.TestCase):
             "run_bytes_invalid": lambda d: d["bytes"].update(
                 run_limit=launch.RUN_BYTE_LIMIT + 1
             ),
-            "results_schema_invalid": lambda d: d["results"]["strata"].update(
+            "strata_schema_invalid": lambda d: d["results"]["strata"].update(
                 free="text"
             ),
-            "results_schema_invalid_key": lambda d: d["results"]["strata"].update(
+            "strata_schema_invalid_key": lambda d: d["results"]["strata"].update(
                 {"free text": {"positive": {"rows": 1}}}
             ),
             "run_not_completed": lambda d: d.update(verdict="STOP", stop_reason="x"),
@@ -453,6 +453,130 @@ def _production_plan(**overrides) -> dict:
     }
     arguments.update(overrides)
     return launch.build_plan(**arguments)
+
+
+class ReadbackSchemaTests(unittest.TestCase):
+    """R5: fixed shapes, strict types, decoded UUID check, byte consistency."""
+
+    def setUp(self) -> None:
+        self.selection = launch.synthetic_selection()
+        self.document = launch.synthetic_run()
+
+    def _reason(self, change) -> str:
+        document = copy.deepcopy(self.document)
+        change(document)
+        summary, output = _run_parts(document)
+        return _stop(self, launch.check_run, summary, 0, output, self.selection)
+
+    def test_unknown_stratum_dimension_or_label_is_refused(self) -> None:
+        def dimension(d):
+            d["results"]["strata"]["surprise_dimension"] = {
+                "x": {"positive": {"rows": 1, "episodes": 1, "uuids": 1}}
+            }
+
+        def label(d):
+            d["results"]["strata"]["observer_seat"] = {
+                "free text": {"positive": {"rows": 1, "episodes": 1, "uuids": 1}}
+            }
+
+        def status(d):
+            d["results"]["strata"]["observer_seat"] = {
+                "0": {"maybe": {"rows": 1, "episodes": 1, "uuids": 1}}
+            }
+
+        def leaf(d):
+            d["results"]["strata"]["observer_seat"] = {
+                "0": {"positive": {"rows": 1, "episodes": 1, "uuids": 1, "x": 1}}
+            }
+
+        def order(d):
+            d["results"]["strata"]["observer_seat"] = {
+                "0": {"positive": {"rows": 1, "episodes": 2, "uuids": 1}}
+            }
+
+        for name, change in {
+            "dimension": dimension,
+            "label": label,
+            "status": status,
+            "leaf": leaf,
+            "order": order,
+        }.items():
+            with self.subTest(name=name):
+                self.assertEqual(self._reason(change), "strata_schema_invalid")
+
+    def test_a_sparse_stratum_is_legal(self) -> None:
+        def sparse(d):
+            d["results"]["strata"] = {
+                "observer_seat": {
+                    "3": {"negative": {"rows": 2, "episodes": 1, "uuids": 1}}
+                }
+            }
+
+        document = copy.deepcopy(self.document)
+        sparse(document)
+        summary, output = _run_parts(document)
+        launch.check_run(summary, 0, output, self.selection)
+
+    def test_a_number_cannot_stand_in_for_a_required_map(self) -> None:
+        for name in ("validation_totals", "start_game", "red_five"):
+            with self.subTest(name=name):
+                reason = self._reason(lambda d, n=name: d["results"].update({n: 5}))
+                self.assertEqual(reason, "results_schema_invalid")
+
+    def test_bool_and_float_cannot_pass_as_integers(self) -> None:
+        self.assertEqual(
+            self._reason(lambda d: d["progress"].update(not_started_games=False)),
+            "run_progress_invalid",
+        )
+        self.assertEqual(
+            self._reason(lambda d: d["progress"].update(planned_games=10.0)),
+            "run_progress_invalid",
+        )
+        self.assertEqual(
+            self._reason(lambda d: d["audit"]["unknown"].update(selection_unknown=0)),
+            "audit_invalid",
+        )
+        self.assertFalse(launch.same(10.0, 10))
+        self.assertFalse(launch.same(False, 0))
+        self.assertTrue(launch.same({"a": [1, True]}, {"a": [1, True]}))
+
+    def test_an_escaped_uuid_is_found_after_decoding(self) -> None:
+        text = "123e4567-e89b-12d3-a456-426614174000"
+        escaped = "".join(f"\\u{ord(c):04x}" for c in text)
+        document = copy.deepcopy(self.document)
+        summary, output = _run_parts(document)
+        output = output.replace(
+            b'"schema"', b'"x' + escaped.encode() + b'":0,"schema"', 1
+        )
+        head = json.loads(summary)
+        head["output_sha256"] = hashlib.sha256(output).hexdigest()
+        self.assertNotIn(text.encode(), output)
+        self.assertEqual(
+            _stop(self, launch.check_run, _bytes(head), 0, output, self.selection),
+            "uuid_in_output",
+        )
+        with self.assertRaises(launch.Stop):
+            launch.no_uuid_decoded({"k": ["a", text]})
+
+    def test_byte_counts_must_agree_with_each_other(self) -> None:
+        bytes_ = self.document["bytes"]
+        self.assertLessEqual(bytes_["upper_bound_charged"], bytes_["run_charged"])
+        self.assertEqual(
+            self._reason(
+                lambda d: d["bytes"].update(
+                    run_charged=10, upper_bound_charged=11, max_game_charged=5
+                )
+            ),
+            "run_bytes_invalid",
+        )
+        self.assertEqual(
+            self._reason(
+                lambda d: d["bytes"].update(
+                    run_charged=10, upper_bound_charged=0, max_game_charged=11
+                )
+            ),
+            "run_bytes_invalid",
+        )
 
 
 class PlanTests(unittest.TestCase):
@@ -662,6 +786,46 @@ class EnvironmentTests(unittest.TestCase):
             ),
             "vcs_revision_mismatch",
         )
+
+    def test_an_archive_wheel_without_a_ledger_entry_is_refused(self) -> None:
+        for name, (url, commit) in launch.VCS_REVISIONS.items():
+            with self.subTest(name=name):
+                base = _temp(self)
+                fake = _build_fake_environment(base)
+                prefix = name.replace("-", "_")
+                info = next(fake.site.glob(f"{prefix}-*.dist-info"))
+                encoded = json.dumps(
+                    {
+                        "url": "https://example.invalid/any.whl",
+                        "archive_info": {"hashes": {"sha256": "a" * 64}},
+                    }
+                ).encode()
+                (info / "direct_url.json").write_bytes(encoded)
+                rows = [
+                    row
+                    for row in (info / "RECORD").read_text().splitlines()
+                    if "direct_url.json" not in row
+                ]
+                rows.insert(
+                    0,
+                    f"{info.name}/direct_url.json,{_record_hash(encoded)},{len(encoded)}",
+                )
+                (info / "RECORD").write_text("\n".join(rows) + "\n")
+                self.assertEqual(
+                    _stop(self, launch.measure_environment, fake.site, fake.venv, None),
+                    "vcs_identity_unbound",
+                )
+                ledger = {name: ("a" * 64, url, commit)}
+                with mock.patch.object(launch, "VCS_WHEEL_LEDGER", ledger):
+                    launch.measure_environment(fake.site, fake.venv, None)
+                wrong = {name: ("a" * 64, url, "0" * 40)}
+                with mock.patch.object(launch, "VCS_WHEEL_LEDGER", wrong):
+                    self.assertEqual(
+                        _stop(
+                            self, launch.measure_environment, fake.site, fake.venv, None
+                        ),
+                        "vcs_identity_unbound",
+                    )
 
     def test_native_wheel_must_be_the_fixed_file(self) -> None:
         wheel = _temp(self) / launch.NATIVE_WHEEL_NAME

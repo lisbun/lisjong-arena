@@ -89,6 +89,12 @@ VCS_REVISIONS = {
     "lisjong": ("https://github.com/lisbun/lisjong", LISJONG_REVISION),
     "lisjong-engine": ("https://github.com/lisbun/lisjong-engine", ENGINE_REVISION),
 }
+# A wheel built from a fixed commit and installed from an archive has no VCS direct_url.
+# It is accepted only when its archive sha256 is listed here (distribution -> sha256 of the
+# built wheel, recorded with the repository and commit it was built from in a v2 run
+# sheet). Empty in this version: the only accepted identity is the VCS direct_url with the
+# fixed repository URL and commit.
+VCS_WHEEL_LEDGER: dict[str, tuple[str, str, str]] = {}
 NATIVE_DISTRIBUTION = "lisjong-native"
 NATIVE_WHEEL_NAME = "lisjong_native-0.1.0-cp314-cp314-manylinux_2_28_x86_64.whl"
 NATIVE_WHEEL_SHA256 = "7f7ed6cdbf728685c92c296808c3b6f339130339022f619602284a5bc0cc0d76"
@@ -411,12 +417,48 @@ def _check_bytes(value, run_limit: int, reason: str) -> dict:
         and value["max_game_charged"] <= GAME_BYTE_CAP,
         reason,
     )
+    # the conservative part is a share of the run's charge; one game is part of the run
+    require(
+        value["upper_bound_charged"] <= value["run_charged"]
+        and value["max_game_charged"] <= value["run_charged"],
+        reason,
+    )
     warnings = value["warnings"]
     require(
         type(warnings) is list and all(w in BYTE_WARNINGS for w in warnings), reason
     )
     require(len(set(warnings)) == len(warnings), reason)
     return value
+
+
+UUID_TEXT = re.compile(UUID.pattern.decode("ascii"))
+
+
+def no_uuid_decoded(value, depth: int = 0) -> None:
+    """After JSON decoding: no key or string anywhere may hold a UUID (escapes included)."""
+    require(depth <= 12, "uuid_in_output")
+    if type(value) is dict:
+        for key, item in value.items():
+            require(
+                type(key) is str and UUID_TEXT.search(key) is None, "uuid_in_output"
+            )
+            no_uuid_decoded(item, depth + 1)
+    elif type(value) is list:
+        for item in value:
+            no_uuid_decoded(item, depth + 1)
+    elif type(value) is str:
+        require(UUID_TEXT.search(value) is None, "uuid_in_output")
+
+
+def same(left, right) -> bool:
+    """Equality that never lets False == 0 or 10.0 == 10 through (types must match)."""
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        return set(left) == set(right) and all(same(left[k], right[k]) for k in left)
+    if type(left) is list:
+        return len(left) == len(right) and all(map(same, left, right))
+    return left == right
 
 
 def no_uuid(data: bytes) -> None:
@@ -471,6 +513,7 @@ def check_preflight(stdout: bytes, exit_code, expected: Expected = None) -> dict
     require(exit_code == 0, "preflight_exit_nonzero")
     no_uuid(stdout)
     document = strict_loads(stdout, "preflight_json_invalid")
+    no_uuid_decoded(document)
     reason = "preflight_schema_invalid"
     _keys(
         document,
@@ -499,11 +542,60 @@ def check_preflight(stdout: bytes, exit_code, expected: Expected = None) -> dict
     )
     check_selection(document["selection"], expected)
     require(
-        document["raw_stat"] == {"regular_size_match": expected.planned_games},
+        same(document["raw_stat"], {"regular_size_match": expected.planned_games}),
         "preflight_raw_stat_invalid",
     )
     _check_bytes(document["bytes"], PREFLIGHT_BYTE_LIMIT, "preflight_bytes_invalid")
     return document["selection"]
+
+
+STRATA_DIMENSIONS = frozenset(
+    (
+        "category_turn",
+        "target_category",
+        "decision_slice",
+        "observer_seat",
+        "target_seat",
+        "target_offset",
+        "target_dealer",
+        "target_selected",
+        "target_bot",
+        "observer_riichi",
+        "accepted_riichi_opponents",
+        "wait_class",
+    )
+)
+STRATA_STATUSES = frozenset(("positive", "negative", "unavailable"))
+STRATA_ENTRY_CAP = 4096
+
+
+def check_strata(value) -> None:
+    """dimension -> value -> status -> {rows, episodes, uuids}; sparse ranges are legal."""
+    reason = "strata_schema_invalid"
+    require(type(value) is dict and set(value) <= STRATA_DIMENSIONS, reason)
+    entries = 0
+    for values in value.values():
+        require(type(values) is dict and values, reason)
+        for label, statuses in values.items():
+            require(
+                type(label) is str and LABEL_KEY.fullmatch(label) is not None, reason
+            )
+            require(
+                type(statuses) is dict
+                and statuses
+                and set(statuses) <= STRATA_STATUSES,
+                reason,
+            )
+            for leaf in statuses.values():
+                _keys(leaf, ("rows", "episodes", "uuids"), reason)
+                require(all(_count(leaf[name]) for name in leaf), reason)
+                require(
+                    leaf["uuids"] <= leaf["episodes"] <= leaf["rows"]
+                    and leaf["rows"] > 0,
+                    reason,
+                )
+                entries += 1
+                require(entries <= STRATA_ENTRY_CAP, reason)
 
 
 def _generic_counts(value, depth: int = 0) -> None:
@@ -539,6 +631,7 @@ def check_run(
     require(exit_code == 0, "run_exit_nonzero")
     no_uuid(summary)
     head = strict_loads(summary, "run_summary_invalid")
+    no_uuid_decoded(head)
     _keys(head, ("output_sha256", "stop_reason", "verdict"), "run_summary_invalid")
     require(
         head["verdict"] == "COMPLETED" and head["stop_reason"] is None,
@@ -553,6 +646,7 @@ def check_run(
     require(sha256_hex(output) == head["output_sha256"], "run_output_digest_mismatch")
     no_uuid(output)
     document = strict_loads(output, "run_output_json_invalid")
+    no_uuid_decoded(document)
     reason = "run_schema_invalid"
     _keys(
         document,
@@ -579,13 +673,15 @@ def check_run(
     require(document["selection"] == selection, "run_selection_mismatch")
     planned = expected.planned_games
     require(
-        document["progress"]
-        == {
-            "planned_games": planned,
-            "started_games": planned,
-            "completed_games": planned,
-            "not_started_games": 0,
-        },
+        same(
+            document["progress"],
+            {
+                "planned_games": planned,
+                "started_games": planned,
+                "completed_games": planned,
+                "not_started_games": 0,
+            },
+        ),
         "run_progress_invalid",
     )
     _check_bytes(document["bytes"], RUN_BYTE_LIMIT, "run_bytes_invalid")
@@ -610,12 +706,14 @@ def check_run(
         "validation_totals",
         "start_game",
         "decision_slices",
-        "strata",
         "category_episodes",
         "riichi_accepted_support",
         "red_five",
     ):
+        # a map of counts, never a bare number standing in for it
+        require(type(results[name]) is dict, "results_schema_invalid")
         _generic_counts(results[name])
+    check_strata(results["strata"])
 
     den = results["denominators"]
     reason = "denominators_invalid"
@@ -667,12 +765,14 @@ def check_run(
     )
     require(audit["selection"] == selection, reason)
     require(
-        audit["unknown"]
-        == {
-            "selection_unknown": False,
-            "not_started_games": 0,
-            "stopped_game_denominators": False,
-        },
+        same(
+            audit["unknown"],
+            {
+                "selection_unknown": False,
+                "not_started_games": 0,
+                "stopped_game_denominators": False,
+            },
+        ),
         reason,
     )
     completed = audit["completed_games"]
@@ -1187,11 +1287,17 @@ def measure_environment(site: Path, venv_root: Path, native_wheel: Path | None) 
                 "vcs_revision_mismatch",
             )
         else:
+            # An archive install says nothing about the repository or the commit it was
+            # built from: only a ledger entry (wheel sha256, repository, commit) binds it.
             archive = direct.get("archive_info")
+            hashes = archive.get("hashes") if type(archive) is dict else None
+            wheel_sha = hashes.get("sha256") if type(hashes) is dict else None
+            entry = VCS_WHEEL_LEDGER.get(name)
             require(
-                type(archive) is dict
-                and (archive.get("hashes") or archive.get("hash")),
-                "vcs_identity_missing",
+                entry is not None
+                and entry[1:] == (url, commit)
+                and wheel_sha == entry[0],
+                "vcs_identity_unbound",
             )
     for relative, blob in ADAPTER_BLOBS.items():
         data = _read_bounded(site / relative, 8 * MIB, "adapter_file_missing")
