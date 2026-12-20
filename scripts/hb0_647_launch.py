@@ -2784,13 +2784,6 @@ def unit_argv(plan: dict, plan_sha256: str) -> list[str]:
     return argv
 
 
-def _limit_child() -> None:
-    """In the forked child before exec: it alone may use CHILD_DATA_LIMIT of heap."""
-    import resource
-
-    resource.setrlimit(resource.RLIMIT_DATA, (CHILD_DATA_LIMIT, CHILD_DATA_LIMIT))
-
-
 class Systemd:
     """`systemctl --user` / `systemd-run --user` with bounded time and output."""
 
@@ -2819,8 +2812,24 @@ class Systemd:
             stderr=subprocess.PIPE,
             env=env,
             cwd=cwd,
-            preexec_fn=_limit_child if data_limit else None,
         )
+        if data_limit:
+            # Set on the running child (no preexec_fn: it can deadlock in a process that
+            # has threads). A child that already ended needs no limit.
+            import resource
+
+            try:
+                resource.prlimit(
+                    process.pid,
+                    resource.RLIMIT_DATA,
+                    (CHILD_DATA_LIMIT, CHILD_DATA_LIMIT),
+                )
+            except ProcessLookupError:
+                pass
+            except OSError:
+                process.kill()
+                process.wait()
+                raise Stop("child_limit_failed") from None
         cap = SYSTEMCTL_OUTPUT_CAP if output_cap is None else output_cap
         selector = selectors.DefaultSelector()
         selector.register(process.stdout, selectors.EVENT_READ, "out")

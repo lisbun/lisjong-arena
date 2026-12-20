@@ -2580,7 +2580,8 @@ class BudgetTests(unittest.TestCase):
             [
                 sys.executable,
                 "-c",
-                "import resource;print(resource.getrlimit(resource.RLIMIT_DATA)[0])",
+                "import resource,time;time.sleep(0.5);"
+                "print(resource.getrlimit(resource.RLIMIT_DATA)[0])",
             ],
             10.0,
         )
