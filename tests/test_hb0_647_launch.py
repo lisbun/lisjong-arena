@@ -2037,6 +2037,16 @@ class BudgetTests(unittest.TestCase):
         with (
             mock.patch.object(launch, "measure_full_environment", return_value={}),
             mock.patch.object(launch, "limit_outer"),
+            # the unittest process's own CPU says nothing about the launcher
+            mock.patch.object(
+                launch,
+                "outer_usage",
+                return_value={
+                    "cpu_seconds": 1.0,
+                    "max_rss_bytes": 30 * launch.MIB,
+                    "children_max_rss_bytes": 0,
+                },
+            ),
             mock.patch.object(launch, "build_plan", return_value={}),
             mock.patch.object(launch, "start_and_accept", side_effect=accepted),
             mock.patch.object(launch, "probe_expectation", return_value=True),
