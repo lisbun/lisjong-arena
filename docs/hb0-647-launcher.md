@@ -230,3 +230,15 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 - 実効wall停止線: check/rehearseは、`systemd-run --scope`に`RuntimeMaxSec=600`を付けて起動する（systemd自身が10分で止める。環境fingerprintも範囲内）。CPUの300秒は、probe開始前の残枠判定とsliceの実測による事後判定で閉じ、CPUQuota 100%により壁時計600秒がCPU 600秒を超えない上限になる。CPU 300秒の事前強制は行わない（事後INVALIDに留まる点を明記）。planの環境測定は`plan`コマンドで行い、第一承認の範囲外のため承認枠は第2承認で明示する。
 - beginの束縛: 最初の完全なbegin frameだけを単独で検証し、plan・InvocationIDに束縛する。後続が解析できない（stdout_fsizeの充填など）場合も迂回しない。begin欠損・不正は`records:begin_invalid`。
 - 九種九牌: `turn_ryukyoku`を固定語彙に追加（14値）。
+
+## 合成rehearsalの実機結果（#647 comment 7912602611）への対応
+
+- **F1：起動失敗の原因を残す。** `start`は、`systemd-run`のstdout・stderrを受理の`outer.start_stdout`・`outer.start_stderr`に残す。
+  - 中身は、文字数、sha256、先頭4096文字、切捨ての有無。
+  - 先頭の文字列では、home dirを`~`に置き換え、UUIDの形の文字列を`<uuid>`にする。受理を公開できる性質は保つ。
+  - `systemd-run`自身が時間切れ・出力上限で止まった場合は、従来どおり`outer_error`になる。
+- **F2：子のRSSを、判定対象の子だけで測る。**
+  - 従来の`children_max_rss_bytes`は`RUSAGE_CHILDREN`の生涯最大値だった。rehearseが最初に動かすidentity probe（native import、約37 MB）が含まれ、32 MiB判定がすべてのprobeで不成立になっていた。
+  - 今は`Systemd.run`が子を`wait4`で回収し、子ごとの最大RSSを記録する。`start_and_accept`は開始時にその値を0に戻し、その呼出しが動かした`systemctl`・`systemd-run`の子だけで判定する。
+  - 受入条件は変えていない（子1つ32 MiB、2 GiBの合計）。
+- 原因が分からない起動失敗そのものは、F1で証拠を得た後に扱う。今回の修正は、起動の成否を変えない。

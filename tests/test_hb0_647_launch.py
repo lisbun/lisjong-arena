@@ -1848,6 +1848,67 @@ class StartAndAcceptTests(unittest.TestCase):
         self.assertEqual(stored["verdict"], "INVALID")
         self.assertEqual(systemd.stopped, 1)
 
+    def test_children_before_start_do_not_count_but_its_own_children_do(self) -> None:
+        # #647 F2: RUSAGE_CHILDREN of the process holds the rehearsal's identity probe
+        # (about 37 MB); only the children of this start / accept are judged.
+        earlier = {
+            "cpu_seconds": 0.0,
+            "max_rss_bytes": 30 * launch.MIB,
+            "children_max_rss_bytes": 37 * launch.MIB,
+        }
+        systemd = self._systemd()
+        systemd.children_max_rss_bytes = 37 * launch.MIB  # from before this call
+        with mock.patch.object(launch, "outer_usage", return_value=earlier):
+            acceptance = launch.start_and_accept(self.data, self.sha, systemd)
+        self.assertEqual(acceptance["verdict"], "ACCEPTED", acceptance["reasons"])
+
+    def test_a_large_child_of_this_start_is_invalid(self) -> None:
+        systemd = self._systemd()
+        original = systemd.run
+
+        def run(argv, timeout):
+            done = original(argv, timeout)
+            if argv[0] == "systemd-run":
+                systemd.children_max_rss_bytes = launch.CHILD_RSS_LIMIT + 1
+            return done
+
+        systemd.run = run
+        acceptance = launch.start_and_accept(self.data, self.sha, systemd)
+        self.assertEqual(acceptance["verdict"], "INVALID")
+        self.assertIn("outer_child_memory_over_limit", acceptance["reasons"])
+
+    def test_a_failed_start_keeps_what_systemd_run_said(self) -> None:
+        # #647 F1: the cause of a failed start is in the acceptance, bounded and
+        # without the home directory or anything shaped like a UUID.
+        systemd = self._systemd()
+        home = os.path.expanduser("~")
+        uuid = "12345678-1234-1234-1234-123456789abc"
+        message = (
+            f"Failed to start transient service unit: bad setting in {home}/x {uuid}\n"
+            + "y" * (2 * launch.START_OUTPUT_HEAD)
+        )
+
+        def run(argv, timeout):
+            if argv[0] == "systemd-run":
+                return subprocess.CompletedProcess(argv, 1, "", message)
+            return FakeSystemd.run(systemd, argv, timeout)
+
+        systemd.run = run
+        acceptance = launch.start_and_accept(self.data, self.sha, systemd)
+        self.assertEqual(acceptance["verdict"], "INVALID")
+        self.assertIn("start_exit_nonzero", acceptance["reasons"])
+        stderr = acceptance["outer"]["start_stderr"]
+        self.assertTrue(stderr["head"].startswith("Failed to start transient"))
+        self.assertIn("~/x <uuid>", stderr["head"])
+        self.assertLessEqual(len(stderr["head"]), launch.START_OUTPUT_HEAD)
+        self.assertTrue(stderr["truncated"])
+        self.assertEqual(stderr["chars"], len(message))
+        self.assertEqual(acceptance["outer"]["start_stdout"]["chars"], 0)
+        stored = (self.base / "launch" / "acceptance.json").read_bytes()
+        self.assertIsNone(launch.UUID.search(stored))
+        self.assertNotIn(home.encode(), stored)
+        self.assertIn(b"Failed to start transient", stored)
+
     def test_wrong_plan_digest_starts_nothing(self) -> None:
         systemd = self._systemd()
         self.assertEqual(
@@ -2174,6 +2235,35 @@ class AcceptanceBudgetTests(unittest.TestCase):
             )
         done = systemd.run(["echo", "ok"], 5.0)
         self.assertEqual((done.returncode, done.stdout), (0, "ok\n"))
+
+    @unittest.skipUnless(POSIX, "wait4")
+    def test_child_peak_is_per_child_and_resettable(self) -> None:
+        # #647 F2: the peak comes from each reaped child (wait4), not RUSAGE_CHILDREN,
+        # so a large child before the reset never counts afterwards.
+        systemd = launch.Systemd()
+        big = 48 * launch.MIB
+        done = systemd.run(
+            [
+                sys.executable,
+                "-c",
+                f"b = bytearray({big}); b[::4096] = b'x' * len(b[::4096])",
+            ],
+            20.0,
+            data_limit=False,
+        )
+        self.assertEqual(done.returncode, 0)
+        self.assertGreaterEqual(systemd.children_max_rss_bytes, big)
+        systemd.reset_child_peak()
+        self.assertEqual(systemd.children_max_rss_bytes, 0)
+        done = systemd.run(["sh", "-c", "exit 3"], 5.0)
+        self.assertEqual(done.returncode, 3)
+        self.assertGreater(systemd.children_max_rss_bytes, 0)
+        self.assertLess(systemd.children_max_rss_bytes, big)
+        # a killed child is reaped as well, and its peak is kept
+        self.assertEqual(
+            _stop(self, systemd.run, ["sleep", "10"], 1.0), "systemctl_timeout"
+        )
+        self.assertLess(systemd.children_max_rss_bytes, big)
 
 
 class ProbeExpectationTests(unittest.TestCase):

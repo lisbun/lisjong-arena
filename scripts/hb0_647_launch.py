@@ -2828,7 +2828,32 @@ def unit_argv(plan: dict, plan_sha256: str) -> list[str]:
 
 
 class Systemd:
-    """`systemctl --user` / `systemd-run --user` with bounded time and output."""
+    """`systemctl --user` / `systemd-run --user` with bounded time and output.
+
+    Each child is reaped with wait4, so `children_max_rss_bytes` is the peak RSS of the
+    largest child this object ran since `reset_child_peak` (#647 F2). RUSAGE_CHILDREN
+    would also hold children run before start / accept (the identity probe of rehearse).
+    """
+
+    children_max_rss_bytes = 0
+
+    def reset_child_peak(self) -> None:
+        self.children_max_rss_bytes = 0
+
+    def _reap(self, process: subprocess.Popen, deadline: float | None) -> bool:
+        """Reap the child (until `deadline`, or without one) and keep its own peak RSS."""
+        while True:
+            flags = 0 if deadline is None else os.WNOHANG
+            pid, status, usage = os.wait4(process.pid, flags)
+            if pid == process.pid:
+                process.returncode = os.waitstatus_to_exitcode(status)
+                self.children_max_rss_bytes = max(
+                    self.children_max_rss_bytes, usage.ru_maxrss * 1024
+                )
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
 
     def run(
         self,
@@ -2871,7 +2896,7 @@ class Systemd:
                 pass
             except OSError:
                 process.kill()
-                process.wait()
+                self._reap(process, None)
                 raise Stop("child_limit_failed") from None
         cap = SYSTEMCTL_OUTPUT_CAP if output_cap is None else output_cap
         selector = selectors.DefaultSelector()
@@ -2897,15 +2922,15 @@ class Systemd:
                         break
                 if failure:
                     break
-            if failure is None:
-                process.wait(timeout=max(end - time.monotonic(), 0.1))
-        except subprocess.TimeoutExpired:
-            failure = "systemctl_timeout"
+            if failure is None and not self._reap(
+                process, max(end, time.monotonic() + 0.1)
+            ):
+                failure = "systemctl_timeout"
         finally:
             selector.close()
-            if process.poll() is None:
+            if process.returncode is None:
                 process.kill()
-            process.wait()
+                self._reap(process, None)
             process.stdout.close()
             process.stderr.close()
         if failure:
@@ -3064,6 +3089,28 @@ def latch(plan: dict, plan_bytes: bytes, plan_sha256: str, started_utc: float) -
     _fsync_dir(evidence)
     _fsync_dir(evidence.parent)
     return evidence
+
+
+START_OUTPUT_HEAD = 4096  # characters of systemd-run's stdout / stderr kept (#647 F1)
+
+
+def start_output(text: str) -> dict:
+    """Bounded, publishable copy of what `systemd-run` printed when starting the unit.
+
+    The head says why a start failed. The home directory becomes `~` and anything shaped
+    like a UUID is masked, so the acceptance stays free of both.
+    """
+    home = os.path.expanduser("~")
+    head = text[:START_OUTPUT_HEAD]
+    if home and home != "~":
+        head = head.replace(home, "~")
+    head = UUID.sub(b"<uuid>", head.encode("utf-8", "replace")).decode("utf-8")
+    return {
+        "chars": len(text),
+        "sha256": sha256_hex(text.encode("utf-8", "replace")),
+        "head": head,
+        "truncated": len(text) > START_OUTPUT_HEAD,
+    }
 
 
 def outer_usage() -> dict:
@@ -3779,6 +3826,8 @@ def start_and_accept(
     """
     origin = clocks()
     usage_before = outer_usage()
+    # Child memory is judged on the systemctl / systemd-run children of this call only.
+    systemd.reset_child_peak()
     clock = ClockCheck(origin)
     clock_ok = True
 
@@ -3822,7 +3871,7 @@ def start_and_accept(
         outer.update(
             cpu_seconds=round(usage["cpu_seconds"] - usage_before["cpu_seconds"], 3),
             max_rss_bytes=usage["max_rss_bytes"],
-            children_max_rss_bytes=usage["children_max_rss_bytes"],
+            children_max_rss_bytes=systemd.children_max_rss_bytes,
             accept_elapsed=round(now - end_mark["t"], 3),
             total_elapsed=round(now, 3),
             clock_ok=clock_ok,
@@ -3838,7 +3887,10 @@ def start_and_accept(
         started = systemd.run(argv, remaining)
         start_elapsed = elapsed()
         outer.update(
-            start_exit=started.returncode, start_elapsed=round(start_elapsed, 3)
+            start_exit=started.returncode,
+            start_elapsed=round(start_elapsed, 3),
+            start_stdout=start_output(started.stdout),
+            start_stderr=start_output(started.stderr),
         )
         group = None
         if started.returncode == 0:
