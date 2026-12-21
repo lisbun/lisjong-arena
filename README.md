@@ -174,6 +174,7 @@ omniscient game log    提供しない
 - [RiichiLab bounded server-log corpus](docs/riichilab-corpus.md)
 - [RiichiLab downstream reconstruction qualification](docs/riichilab-downstream-qualification.md)
 - [RiichiLab HB0 adapter（#647、Pilot176の手牌fact・構造待ちcoverage）](docs/riichilab-hb0-feasibility.md)
+- [HB0.2 launcher（#647、1つのsystemd serviceによる実行と受理）](docs/hb0-647-launcher.md)
 実戦参加、取得・保持、学習、再配布は個別に確認します。[Project #86](https://github.com/lisbun/lisjong-project/issues/86)の新規取得はHOLDです。新条件の実際の切替・対局終了時刻・帰属・取得負荷・再構築互換性を照合し、旧ログや外部weightに拡張しません。実戦は解決後のpin・profile・Policy・公開条件と個別承認を確認してから開始します。
 runtime participation、corpus acquisition、downstream ML qualificationは別責務です。technical accessibilityだけからML利用・redistribution permissionを推定しません。
 
