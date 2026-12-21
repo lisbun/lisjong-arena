@@ -199,8 +199,6 @@ OUTER_DATA_LIMIT = (
 CHILD_DATA_LIMIT = (
     32 * MIB
 )  # RLIMIT_DATA of each systemctl / systemd-run it runs (one at a time)
-CHILD_RSS_LIMIT = 32 * MIB  # accept: peak RSS of the largest reaped child
-MEMORY_TREE_LIMIT = 2048 * MIB  # service peak + outer RSS + child RSS, judged at accept
 REHEARSAL_DISK_LIMIT = 128 * MIB  # bytes of everything the rehearsal root holds
 OUTER_CPU_RLIMIT = 15  # seconds, RLIMIT_CPU soft limit of start / accept
 OUTER_CPU_LIMIT = 10.0  # accept: self + children CPU seconds of start / accept
@@ -1158,8 +1156,6 @@ def build_plan(
             "cap_memory": CAP_MEMORY,
             "cap_tasks": CAP_TASKS,
             "child_data_limit": CHILD_DATA_LIMIT,
-            "child_rss_limit": CHILD_RSS_LIMIT,
-            "memory_tree_limit": MEMORY_TREE_LIMIT,
             "cpu_rlimit": OUTER_CPU_RLIMIT,
             "cpu_limit": OUTER_CPU_LIMIT,
             "rss_limit": OUTER_RSS_LIMIT,
@@ -3066,6 +3062,28 @@ def latch(plan: dict, plan_bytes: bytes, plan_sha256: str, started_utc: float) -
     return evidence
 
 
+START_OUTPUT_HEAD = 4096  # characters of systemd-run's stdout / stderr kept (#647 F1)
+
+
+def start_output(text: str) -> dict:
+    """Bounded, publishable copy of what `systemd-run` printed when starting the unit.
+
+    The head says why a start failed. The home directory becomes `~` and anything shaped
+    like a UUID is masked, so the acceptance stays free of both.
+    """
+    home = os.path.expanduser("~")
+    head = text[:START_OUTPUT_HEAD]
+    if home and home != "~":
+        head = head.replace(home, "~")
+    head = UUID.sub(b"<uuid>", head.encode("utf-8", "replace")).decode("utf-8")
+    return {
+        "chars": len(text),
+        "sha256": sha256_hex(text.encode("utf-8", "replace")),
+        "head": head,
+        "truncated": len(text) > START_OUTPUT_HEAD,
+    }
+
+
 def outer_usage() -> dict:
     """CPU seconds of this process and its reaped children; peak RSS of each."""
     import resource
@@ -3087,8 +3105,10 @@ def limit_outer(cpu_rlimit: int = OUTER_CPU_RLIMIT) -> None:
 
     RLIMIT_DATA bounds the heap of this process (OUTER_DATA_LIMIT); each systemctl /
     systemd-run it runs is limited to CHILD_DATA_LIMIT before exec and runs alone. With
-    the service's MemoryMax this is 1920 + 64 + 32 = 2016 MiB <= 2 GiB, and accept checks
-    the measured peaks (service peak + outer RSS + largest child RSS) against 2 GiB.
+    the service's MemoryMax this is 1920 + 64 + 32 = 2016 MiB <= 2 GiB. RLIMIT_DATA is
+    not an RSS limit: memory is enforced by the kernel on the cap slice (2 GiB, no swap),
+    and accept judges that slice's measured memory.peak, never a sum of per-process RSS
+    (a child's ru_maxrss includes the parent's RSS at fork, #647 F2).
     """
     import resource
 
@@ -3168,6 +3188,14 @@ def cap_slice_problem(snapshot: dict | None) -> str | None:
     if peak > CAP_MEMORY:
         return "cap_slice_peak_over_limit"
     return None
+
+
+def cap_slice_peak() -> int | None:
+    """memory.peak of the cap slice right now; None when it cannot be read."""
+    try:
+        return cap_slice_snapshot(cap_slice_dir())["memory_peak"]
+    except Stop, OSError:
+        return None
 
 
 def slice_cpu_seconds() -> float | None:
@@ -3416,21 +3444,13 @@ def final_budget_reasons(final: dict, limits: Limits) -> list[str]:
         reasons.append("outer_cpu_over_limit_final")
     if final.get("max_rss_bytes", math.inf) > OUTER_RSS_LIMIT:
         reasons.append("outer_memory_over_limit_final")
-    if final.get("children_max_rss_bytes", math.inf) > CHILD_RSS_LIMIT:
-        reasons.append("outer_child_memory_over_limit_final")
     if final.get("clock_ok") is not True:
         reasons.append("outer_clock_invalid_final")
     if final.get("start_exit") != 0:
         reasons.append("start_exit_nonzero")
-    peak = final.get("service_memory_peak")
-    if type(peak) is int:  # a missing peak is already judged at accept
-        total = (
-            final.get("max_rss_bytes", math.inf)
-            + final.get("children_max_rss_bytes", math.inf)
-            + peak
-        )
-        if total > MEMORY_TREE_LIMIT:
-            reasons.append("tree_memory_over_2gib_final")
+    peak = final.get("cap_slice_memory_peak")
+    if type(peak) is not int or peak > CAP_MEMORY:
+        reasons.append("cap_slice_peak_over_or_unknown_final")
     return reasons
 
 
@@ -3600,19 +3620,6 @@ def evaluate_acceptance(
         and check["stderr"].get("bytes") == stderr_size
         and type(check["stderr"].get("sha256")) is str,
         "stderr_unverified",
-    )
-    children_rss = outer.get("children_max_rss_bytes")
-    need(
-        type(children_rss) is int and children_rss <= CHILD_RSS_LIMIT,
-        "outer_child_memory_over_limit",
-    )
-    peak = (cgroup or {}).get("memory_peak")
-    need(
-        type(peak) is int
-        and type(children_rss) is int
-        and type(outer.get("max_rss_bytes")) is int
-        and peak + outer["max_rss_bytes"] + children_rss <= MEMORY_TREE_LIMIT,
-        "tree_memory_over_2gib_or_unknown",
     )
 
     launch = None
@@ -3822,7 +3829,9 @@ def start_and_accept(
         outer.update(
             cpu_seconds=round(usage["cpu_seconds"] - usage_before["cpu_seconds"], 3),
             max_rss_bytes=usage["max_rss_bytes"],
+            # diagnostic only: a child's ru_maxrss includes this process's RSS at fork
             children_max_rss_bytes=usage["children_max_rss_bytes"],
+            cap_slice_memory_peak=cap_slice_peak(),
             accept_elapsed=round(now - end_mark["t"], 3),
             total_elapsed=round(now, 3),
             clock_ok=clock_ok,
@@ -3838,7 +3847,10 @@ def start_and_accept(
         started = systemd.run(argv, remaining)
         start_elapsed = elapsed()
         outer.update(
-            start_exit=started.returncode, start_elapsed=round(start_elapsed, 3)
+            start_exit=started.returncode,
+            start_elapsed=round(start_elapsed, 3),
+            start_stdout=start_output(started.stdout),
+            start_stderr=start_output(started.stderr),
         )
         group = None
         if started.returncode == 0:
@@ -4215,7 +4227,6 @@ _KILLED = _SYSTEMD_END | {
     "memory_events_nonzero_or_unreadable",
     "memory_peak_over_or_unreadable",
     "stdout_unreadable_or_over",
-    "tree_memory_over_2gib_or_unknown",
 }
 # The only reasons an expected-failure probe may carry. Anything else (settings,
 # cgroup limits, outer budgets, evidence files, clocks, ...) is a rehearsal failure.

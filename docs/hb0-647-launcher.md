@@ -172,7 +172,7 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
   - launch記録は受理側が独立に検査します：`kind`、全`checks`が真のbool、`watch.latched=null`、`elapsed_at_record`、未知keyなし。
 - **R3（2 GiBとrehearsalの累計予算）**
   - 外側のheapを64 MiB、各`systemctl`子を32 MiB（`RLIMIT_DATA`、execの前に設定）に下げ、子は1つずつ実行します。`MemoryMax`1920 MiBと合わせて最大2016 MiBで、2 GiBに収まります。
-  - 受理は実測のピーク（service peak + 外側RSS + 最大の子RSS）が2 GiB以下であることを確かめます。
+  - 受理は実測のピーク（service peak + 外側RSS + 最大の子RSS）が2 GiB以下であることを確かめます。（#647 F2で廃止。共有cap sliceの`memory.peak`による判定に置き換えた。下記「合成rehearsalの実機結果への対応」を参照）
   - `check`も外側の制限の下で動きます。
   - `rehearse`は、環境測定から最終保存までの壁時計・累計CPU（service＋外側）・disk（root配下の実バイト）を各probeの前と最後に判定します。CPUカウンタが無いunitは上限で計上し、予算超過は全体FAILです。
 - **R4（期待する失敗のfail-closed）**
@@ -230,3 +230,19 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 - 実効wall停止線: check/rehearseは、`systemd-run --scope`に`RuntimeMaxSec=600`を付けて起動する（systemd自身が10分で止める。環境fingerprintも範囲内）。CPUの300秒は、probe開始前の残枠判定とsliceの実測による事後判定で閉じ、CPUQuota 100%により壁時計600秒がCPU 600秒を超えない上限になる。CPU 300秒の事前強制は行わない（事後INVALIDに留まる点を明記）。planの環境測定は`plan`コマンドで行い、第一承認の範囲外のため承認枠は第2承認で明示する。
 - beginの束縛: 最初の完全なbegin frameだけを単独で検証し、plan・InvocationIDに束縛する。後続が解析できない（stdout_fsizeの充填など）場合も迂回しない。begin欠損・不正は`records:begin_invalid`。
 - 九種九牌: `turn_ryukyoku`を固定語彙に追加（14値）。
+
+## 合成rehearsalの実機結果（#647 comment 7912602611）への対応
+
+- **F1：起動失敗の原因を残す。** `start`は、`systemd-run`のstdout・stderrを受理の`outer.start_stdout`・`outer.start_stderr`に残す。
+  - 中身は、文字数、sha256、先頭4096文字、切捨ての有無。
+  - 先頭の文字列では、home dirを`~`に置き換え、UUIDの形の文字列を`<uuid>`にする。受理を公開できる性質は保つ。
+  - `systemd-run`自身が時間切れ・出力上限で止まった場合は、従来どおり`outer_error`になる。
+- **F2：メモリの受入判定を、共有cap sliceの実測peakに集約する。**（ユーザー承認：#647 comment 7919171230）
+  - 原因：Linuxの子の`ru_maxrss`は、fork時点の親のRSS最大値を引き継ぐ（execでも残る）。実機では、親（launcher）と子の値がbyte単位で一致した（rehearse 37,629,952、check 37,404,672）。親が32 MiBを超える限り、子のRSS 32 MiB判定は必ず不成立になる。最初の診断（identity probeの値が混入）は誤りで、PR #650の初版の`wait4`による子ごとの計測では解消しない（PR #650 comment 7913470965）。
+  - 廃止した判定：子RSS 32 MiB（`outer_child_memory_over_limit`・`_final`）と、外側RSS・子RSS・service peakの合計による2 GiB判定（`tree_memory_over_2gib_or_unknown`・`_final`）。合計は同じページをfork/execで重ねて数え、実使用量を表さない。planの`outer.child_rss_limit`・`outer.memory_tree_limit`も削除した。
+  - 子RSS（`children_max_rss_bytes`）は診断値として受理に記録し、判定には使わない。子ごとの計測機構（`wait4`など）は採用しない。
+  - 置き換えた判定：受理時は従来どおり、cap sliceの実効値（memory.max 2 GiB・swap 0・cpu.max・pids.max）とその`memory.peak`が2 GiB以下で読めることを要求する（`cap_slice_*`）。最終counterにも、sliceの`memory.peak`（`outer.cap_slice_memory_peak`）を加え、`acceptance.json`の書込み後・done保存後に取り直す。読めないか2 GiBを超えれば`cap_slice_peak_over_or_unknown_final`でINVALID。
+  - 維持する資源制御：共有slice（2 GiB、swap 0、CPUQuota 100%、TasksMax 64）、serviceの`MemoryMax`1920M、外側の`RLIMIT_DATA`64 MiB、各子の`RLIMIT_DATA`32 MiB、外側RSS 64 MiB（`outer_memory_over_limit`・`_final`）、serviceの実効値・所属・peak・OOM・swap・計測不明の判定。資源の強制境界は緩めていない。
+  - `RLIMIT_DATA`はRSSの上限ではない（heap等のdata segmentの上限）。memoryの強制境界は、kernelが課すcap sliceの2 GiBとswap 0である。
+  - rehearsalの期待条件：`oom`等のkillされるprobeに許す理由から、存在しなくなった`tree_memory_over_2gib_or_unknown`を除いた。要求する固有原因（sliceのsampleまたはcgroupのoom_kill等）は変えていない。
+- 原因が分からない起動失敗そのものは、F1で証拠を得た後に扱う。今回の修正は、起動の成否を変えない。

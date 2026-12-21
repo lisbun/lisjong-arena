@@ -714,7 +714,9 @@ class PlanTests(unittest.TestCase):
             + launch.CHILD_DATA_LIMIT,
             2016 * launch.MIB,
         )
-        self.assertLessEqual(2016 * launch.MIB, launch.MEMORY_TREE_LIMIT)
+        self.assertLessEqual(2016 * launch.MIB, launch.CAP_MEMORY)
+        self.assertNotIn("child_rss_limit", plan["outer"])
+        self.assertNotIn("memory_tree_limit", plan["outer"])
         self.assertEqual(plan["run_byte_limit"], 24 * launch.MIB)
 
     def test_digest_canonical_form_and_rebuild_are_enforced(self) -> None:
@@ -1848,6 +1850,74 @@ class StartAndAcceptTests(unittest.TestCase):
         self.assertEqual(stored["verdict"], "INVALID")
         self.assertEqual(systemd.stopped, 1)
 
+    def test_child_rss_is_recorded_but_never_judged(self) -> None:
+        # #647 F2: a child's ru_maxrss includes this process's RSS at fork (about
+        # 37 MB in the synthetic rehearsal), so it is a diagnostic value only.
+        inherited = {
+            "cpu_seconds": 0.0,
+            "max_rss_bytes": 37 * launch.MIB,
+            "children_max_rss_bytes": 37 * launch.MIB,
+        }
+        with mock.patch.object(launch, "outer_usage", return_value=inherited):
+            acceptance = launch.start_and_accept(self.data, self.sha, self._systemd())
+        self.assertEqual(acceptance["verdict"], "ACCEPTED", acceptance["reasons"])
+        self.assertEqual(acceptance["outer"]["children_max_rss_bytes"], 37 * launch.MIB)
+        self.assertEqual(
+            acceptance["outer"]["cap_slice_memory_peak"], GOOD_CAP["memory_peak"]
+        )
+        done = json.loads((self.base / "launch" / "acceptance.done.json").read_bytes())
+        self.assertFalse(done["late"])
+        self.assertEqual(
+            done["final"]["cap_slice_memory_peak"], GOOD_CAP["memory_peak"]
+        )
+
+    def test_the_cap_slice_peak_is_judged_again_after_the_last_step(self) -> None:
+        for peak in (launch.CAP_MEMORY + 1, None):
+            with self.subTest(peak=peak):
+                base = _temp(self)
+                os.chmod(base, 0o700)
+                plan = self.plan | {"evidence_dir": str(base / "launch")}
+                data = launch.canonical(plan)
+                sha = hashlib.sha256(data).hexdigest()
+                with mock.patch.object(launch, "cap_slice_peak", return_value=peak):
+                    acceptance = launch.start_and_accept(data, sha, self._systemd())
+                self.assertEqual(acceptance["verdict"], "INVALID")
+                self.assertIn(
+                    "cap_slice_peak_over_or_unknown_final", acceptance["reasons"]
+                )
+
+    def test_a_failed_start_keeps_what_systemd_run_said(self) -> None:
+        # #647 F1: the cause of a failed start is in the acceptance, bounded and
+        # without the home directory or anything shaped like a UUID.
+        systemd = self._systemd()
+        home = os.path.expanduser("~")
+        uuid = "12345678-1234-1234-1234-123456789abc"
+        message = (
+            f"Failed to start transient service unit: bad setting in {home}/x {uuid}\n"
+            + "y" * (2 * launch.START_OUTPUT_HEAD)
+        )
+
+        def run(argv, timeout):
+            if argv[0] == "systemd-run":
+                return subprocess.CompletedProcess(argv, 1, "", message)
+            return FakeSystemd.run(systemd, argv, timeout)
+
+        systemd.run = run
+        acceptance = launch.start_and_accept(self.data, self.sha, systemd)
+        self.assertEqual(acceptance["verdict"], "INVALID")
+        self.assertIn("start_exit_nonzero", acceptance["reasons"])
+        stderr = acceptance["outer"]["start_stderr"]
+        self.assertTrue(stderr["head"].startswith("Failed to start transient"))
+        self.assertIn("~/x <uuid>", stderr["head"])
+        self.assertLessEqual(len(stderr["head"]), launch.START_OUTPUT_HEAD)
+        self.assertTrue(stderr["truncated"])
+        self.assertEqual(stderr["chars"], len(message))
+        self.assertEqual(acceptance["outer"]["start_stdout"]["chars"], 0)
+        stored = (self.base / "launch" / "acceptance.json").read_bytes()
+        self.assertIsNone(launch.UUID.search(stored))
+        self.assertNotIn(home.encode(), stored)
+        self.assertIn(b"Failed to start transient", stored)
+
     def test_wrong_plan_digest_starts_nothing(self) -> None:
         systemd = self._systemd()
         self.assertEqual(
@@ -2139,17 +2209,25 @@ class AcceptanceBudgetTests(unittest.TestCase):
             "cpu_seconds": 1.0,
             "max_rss_bytes": 30 * launch.MIB,
             "children_max_rss_bytes": 20 * launch.MIB,
+            "cap_slice_memory_peak": 600 * launch.MIB,
             "clock_ok": True,
         }
         self.assertEqual(
             launch.apply_final_budget(good, base, self.limits)["verdict"], "ACCEPTED"
+        )
+        # child RSS is a diagnostic value and never worsens the verdict (#647 F2)
+        self.assertEqual(
+            launch.apply_final_budget(
+                good, base | {"children_max_rss_bytes": 64 * launch.MIB}, self.limits
+            )["verdict"],
+            "ACCEPTED",
         )
         worse = {
             "accept_elapsed": launch.ACCEPT_WALL_LIMIT + 0.1,
             "total_elapsed": launch.total_wall_limit(self.limits) + 0.1,
             "cpu_seconds": launch.OUTER_CPU_LIMIT + 0.1,
             "max_rss_bytes": launch.OUTER_RSS_LIMIT + 1,
-            "children_max_rss_bytes": launch.CHILD_RSS_LIMIT + 1,
+            "cap_slice_memory_peak": launch.CAP_MEMORY + 1,
             "clock_ok": False,
             "start_exit": 1,
         }
@@ -2782,22 +2860,32 @@ class BudgetTests(unittest.TestCase):
             "max_rss_bytes": 30 * launch.MIB,
             "children_max_rss_bytes": 20 * launch.MIB,
             "clock_ok": True,
+            "start_control_group": "/user.slice/hb02-launch.service",
+            "start_invocation": INVOCATION,
         }
         return outer | change
 
-    def test_child_and_tree_memory_are_judged_from_measured_peaks(self) -> None:
-        big_child = self._evaluate(
-            outer=self._outer(children_max_rss_bytes=launch.CHILD_RSS_LIMIT + 1)
+    def test_memory_is_judged_on_the_cap_slice_not_on_summed_rss(self) -> None:
+        # #647 F2: child RSS is a diagnostic value; the shared slice's measured peak
+        # (kernel-enforced 2 GiB, no swap) and the outer RSS are what is judged.
+        for children in (37 * launch.MIB, 64 * launch.MIB, None):
+            with self.subTest(children=children):
+                result = self._evaluate(
+                    outer=self._outer(children_max_rss_bytes=children)
+                )
+                self.assertEqual(result["verdict"], "ACCEPTED", result["reasons"])
+        for peak, reason in (
+            (launch.CAP_MEMORY + 1, "cap_slice_peak_over_limit"),
+            (None, "cap_slice_peak_unreadable"),
+        ):
+            with self.subTest(peak=peak):
+                result = self._evaluate(cap=GOOD_CAP | {"memory_peak": peak})
+                self.assertEqual(result["verdict"], "INVALID")
+                self.assertIn(reason, result["reasons"])
+        result = self._evaluate(
+            outer=self._outer(max_rss_bytes=launch.OUTER_RSS_LIMIT + 1)
         )
-        self.assertIn("outer_child_memory_over_limit", big_child["reasons"])
-        missing = self._evaluate(outer=self._outer(children_max_rss_bytes=None))
-        self.assertIn("tree_memory_over_2gib_or_unknown", missing["reasons"])
-        cgroup = _cgroup(self.limits) | {
-            "memory_peak": launch.MEMORY_TREE_LIMIT - 40 * launch.MIB
-        }
-        over = self._evaluate(cgroup=cgroup)
-        self.assertIn("tree_memory_over_2gib_or_unknown", over["reasons"])
-        self.assertEqual(self._evaluate()["verdict"], "ACCEPTED")
+        self.assertIn("outer_memory_over_limit", result["reasons"])
 
     def test_the_outer_tree_fits_beside_the_service_cap(self) -> None:
         total = (
@@ -2805,7 +2893,7 @@ class BudgetTests(unittest.TestCase):
             + launch.OUTER_DATA_LIMIT
             + launch.CHILD_DATA_LIMIT
         )
-        self.assertLessEqual(total, launch.MEMORY_TREE_LIMIT)
+        self.assertLessEqual(total, launch.CAP_MEMORY)
 
     def test_systemctl_children_carry_their_own_heap_limit(self) -> None:
         done = launch.Systemd().run(
