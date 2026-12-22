@@ -205,7 +205,8 @@ OUTER_CPU_LIMIT = 10.0  # accept: self + children CPU seconds of start / accept
 OUTER_RSS_LIMIT = 64 * MIB
 START_WALL_LIMIT = 30.0  # latch and service start, RAW seconds
 ACCEPT_WALL_LIMIT = 30.0  # from the end of the service to acceptance.json
-SETTLE_LIMIT = 5.0  # inside the accept budget: systemd records the end of the unit
+SETTLE_LIMIT = 5.0  # from the end of the service (inside the accept budget): systemd
+# must show the unit's end state by then; a later answer is not used
 SETTLE_TICK = 0.1
 WAIT_MARGIN = 20.0  # extra RAW seconds start waits past the service's own limit
 FREE_DISK_MIN = 3 * GIB
@@ -3211,12 +3212,29 @@ def slice_events_delta(before: dict | None, after: dict | None) -> dict | None:
     return delta
 
 
+def cgroup_exists(group: Path) -> bool | None:
+    """False only if the path is really absent (ENOENT); any other doubt is None.
+
+    Path.is_dir() is not used: it also answers False when the path cannot be examined.
+    """
+    try:
+        mode = os.stat(group).st_mode
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    return True if stat.S_ISDIR(mode) else None
+
+
 def service_cgroup_state(group: Path | None) -> dict | None:
-    """The ended service's cgroup: gone, or what it still holds. None: path unknown."""
+    """The ended service's cgroup: gone, or what it still holds. None: not known."""
     if group is None:
         return None
     snapshot = cgroup_snapshot(group)
-    if not group.is_dir():  # checked after the reads: it may vanish between them
+    exists = cgroup_exists(group)  # after the reads: it may vanish between them
+    if exists is None:
+        return None
+    if not exists:
         return {"exists": False, "procs": None, "populated": None}
     return {
         "exists": True,
@@ -3596,10 +3614,11 @@ def evaluate_acceptance(
     need(cgroup is not None, "cgroup_unreadable")
     if cgroup is not None and cgroup["exists"]:
         need(cgroup["procs"] == [] and cgroup["populated"] == 0, "processes_remain")
-    need(
-        slice_events is not None and all(slice_events[k] == 0 for k in EVENT_KEYS),
-        "memory_events_nonzero_or_unreadable",
-    )
+    # Two reasons: an unknown difference is never an expected result of any probe, and a
+    # nonzero one only of the oom probe.
+    need(slice_events is not None, "memory_events_unknown")
+    if slice_events is not None:
+        need(all(slice_events[k] == 0 for k in EVENT_KEYS), "memory_events_nonzero")
     need(
         stop_code == 0 and after_stop.get("ActiveState") == "inactive",
         "unit_stop_failed",
@@ -3615,6 +3634,8 @@ def evaluate_acceptance(
         stderr_size is not None and stderr_size <= limits.fsize,
         "stderr_unreadable_or_over",
     )
+    # never an expected result: no probe allows this reason
+    need(outer.get("end_state_in_time") is True, "end_state_late")
     need(
         outer.get("start_elapsed") is not None
         and outer["start_elapsed"] <= START_WALL_LIMIT,
@@ -3818,12 +3839,37 @@ def evaluate_acceptance(
     }
 
 
-def _in_transition(properties: dict) -> bool:
-    """The unit has not reached its end state (`exited`, failed or inactive) yet."""
+def _end_state(properties: dict) -> bool:
+    """The unit reached its end state: `exited`, failed or inactive."""
     state = properties.get("ActiveState")
     if state == "active":
-        return properties.get("SubState") != "exited"
-    return state in ("activating", "deactivating", "reloading")
+        return properties.get("SubState") == "exited"
+    return state in ("failed", "inactive")
+
+
+def await_end_state(show, elapsed, started: float) -> tuple[dict, bool]:
+    """systemd's view of the ended unit, and whether it came within SETTLE_LIMIT.
+
+    The last process is gone a moment before systemd has handled its exit. The limit
+    counts from `started`, when the outer loop saw the service end. The first read, every
+    pause and every further read take only what is left of it, and the time is judged
+    again after each answer: an end state that arrives later is reported as late.
+    """
+
+    def left() -> float:
+        return SETTLE_LIMIT - (elapsed() - started)
+
+    properties = show(max(left(), 0.0))
+    while not _end_state(properties):
+        remaining = left()
+        if remaining <= 0:
+            return properties, False
+        time.sleep(min(SETTLE_TICK, remaining))
+        remaining = left()
+        if remaining <= 0:
+            return properties, False
+        properties = show(remaining)
+    return properties, left() >= 0
 
 
 def start_and_accept(
@@ -3945,16 +3991,10 @@ def start_and_accept(
             """Seconds of the accept budget that remain (never below one second)."""
             return max(ACCEPT_WALL_LIMIT - (elapsed() - end_elapsed), 1.0)
 
-        properties = systemd.show(service, timeout=min(10.0, left()))
-        # The last process is gone a moment before systemd has handled its exit.
-        settle_until = elapsed() + SETTLE_LIMIT
-        while (
-            start_group is not None
-            and _in_transition(properties)
-            and elapsed() < settle_until
-        ):
-            time.sleep(SETTLE_TICK)
-            properties = systemd.show(service, timeout=min(10.0, left()))
+        properties, outer["end_state_in_time"] = await_end_state(
+            lambda timeout: systemd.show(service, timeout=timeout), elapsed, end_elapsed
+        )
+        outer["end_state_seconds"] = round(elapsed() - end_elapsed, 3)
         group = start_group  # never a path rebuilt from a changed or missing property
         service_group = service_cgroup_state(group)
         cap_after = cap_slice_snapshot(cap_slice_dir())
@@ -3966,7 +4006,7 @@ def start_and_accept(
             "stop_exit": stop_code,
             "unit_inactive": after_stop.get("ActiveState") == "inactive",
             "group_known": group is not None,
-            "cgroup_dir_exists": None if group is None else group.is_dir(),
+            "cgroup_dir_exists": None if group is None else cgroup_exists(group),
             "procs_after": None,
             "populated_after": None,
         }
@@ -4292,7 +4332,6 @@ _SYSTEMD_END = frozenset(
 )
 _KILLED = _SYSTEMD_END | {
     "timestamps_unreadable",
-    "memory_events_nonzero_or_unreadable",
     "stdout_unreadable_or_over",
 }
 # The only reasons an expected-failure probe may carry. Anything else (settings,
@@ -4306,7 +4345,7 @@ PROBE_ALLOWED_REASONS = {
     "late_exit": frozenset(("main_runtime_over_limit", "service_wall_over_limit")),
     "runtime_timeout": _KILLED,
     "launcher_kill": _KILLED,
-    "oom": _KILLED,
+    "oom": _KILLED | {"memory_events_nonzero"},
     "stdout_fsize": _KILLED,
 }
 

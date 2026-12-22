@@ -9,6 +9,7 @@ through the launcher's readback, so the two schemas cannot drift apart unnoticed
 import base64
 import copy
 import dataclasses
+import errno
 import hashlib
 import io
 import json
@@ -1197,6 +1198,7 @@ def _properties(limits: launch.Limits) -> dict:
 
 GONE_CGROUP = {"exists": False, "procs": None, "populated": None}
 NO_EVENTS = dict.fromkeys(launch.EVENT_KEYS, 0)
+UNKNOWN_EVENTS = "unknown"  # missing or decreasing: slice_events_delta -> None
 
 
 def _ended(limits: launch.Limits, *, result="success", code="1", status="0", runtime=1):
@@ -1267,6 +1269,7 @@ class AcceptanceTests(unittest.TestCase):
                 "clock_ok": True,
                 "start_control_group": "/user.slice/hb02-launch.service",
                 "start_invocation": INVOCATION,
+                "end_state_in_time": True,
             },
             "cap_slice": GOOD_CAP if cap is None else cap,
             "recovery": GOOD_RECOVERY if recovery == "default" else recovery,
@@ -1356,9 +1359,9 @@ class AcceptanceTests(unittest.TestCase):
             ({"cgroup": None}, "cgroup_unreadable"),
             ({"cgroup": left}, "processes_remain"),
             ({"cgroup": left | {"procs": None}}, "processes_remain"),
-            ({"events": None}, "memory_events_nonzero_or_unreadable"),
+            ({"events": None}, "memory_events_unknown"),
             *(
-                ({"events": NO_EVENTS | {k: 1}}, "memory_events_nonzero_or_unreadable")
+                ({"events": NO_EVENTS | {k: 1}}, "memory_events_nonzero")
                 for k in launch.EVENT_KEYS
             ),
             (
@@ -1889,6 +1892,91 @@ class StartAndAcceptTests(unittest.TestCase):
             acceptance = launch.start_and_accept(self.data, self.sha, systemd)
         self.assertEqual(acceptance["verdict"], "INVALID")
         self.assertIn("unit_not_exited", acceptance["reasons"])
+        self.assertIn("end_state_late", acceptance["reasons"])
+
+    def test_an_end_state_after_the_limit_is_never_used(self) -> None:
+        running = {"ActiveState": "active", "SubState": "running"}
+        exited = {"ActiveState": "active", "SubState": "exited"}
+        failed = {"ActiveState": "failed", "SubState": "failed"}
+
+        def wait(answers):
+            # answers: (seconds the read takes, what it says); time moves only here
+            now, timeouts, queue = [100.0], [], list(answers)
+
+            def show(timeout):
+                timeouts.append(timeout)
+                took, shown = queue.pop(0)
+                now[0] += took
+                return shown
+
+            def sleep(seconds):
+                self.assertLessEqual(now[0] + seconds, 100.0 + launch.SETTLE_LIMIT)
+                now[0] += seconds
+
+            with mock.patch.object(launch.time, "sleep", sleep):
+                shown, in_time = launch.await_end_state(show, lambda: now[0], 100.0)
+            return shown, in_time, timeouts
+
+        self.assertEqual(wait([(0.1, exited)])[:2], (exited, True))
+        self.assertEqual(wait([(0.1, running), (0.1, failed)])[:2], (failed, True))
+        # the review's case: the loop is entered at 4.8 s, the answer comes at 6 s
+        for late in (exited, failed):
+            shown, in_time, timeouts = wait([(4.8, running), (1.1, late)])
+            self.assertEqual((shown, in_time), (late, False))
+            self.assertAlmostEqual(timeouts[0], launch.SETTLE_LIMIT)
+            self.assertAlmostEqual(timeouts[1], 0.1)
+        self.assertFalse(wait([(6.0, exited)])[1])  # the first read counts too
+        # no time for another read after the pause: none is started
+        self.assertEqual(len(wait([(4.95, running)])[2]), 1)
+        for unknown in ({}, {"ActiveState": "deactivating"}):
+            self.assertFalse(wait([(5.0, unknown)])[1])
+
+    def test_a_late_end_state_makes_the_run_invalid(self) -> None:
+        with mock.patch.object(
+            launch,
+            "await_end_state",
+            side_effect=lambda show, elapsed, started: (show(1.0), False),
+        ):
+            acceptance = launch.start_and_accept(self.data, self.sha, self._systemd())
+        self.assertEqual(acceptance["verdict"], "INVALID")
+        self.assertEqual(acceptance["reasons"], ["end_state_late"])
+
+    def test_only_enoent_means_the_cgroup_is_gone(self) -> None:
+        directory = self.base / "group"
+        directory.mkdir()
+        self.assertIs(launch.cgroup_exists(directory), True)
+        self.assertIs(launch.cgroup_exists(self.base / "absent"), False)
+        plain = self.base / "plain"
+        plain.write_text("")
+        self.assertIsNone(launch.cgroup_exists(plain))
+        self.assertIsNone(launch.cgroup_exists(plain / "below"))  # ENOTDIR
+        self.assertIsNone(launch.service_cgroup_state(plain))
+        real = os.stat
+        for code in (errno.EACCES, errno.EIO):
+            with self.subTest(code=errno.errorcode[code]):
+
+                def stat(path, *args, code=code, **kwargs):
+                    if str(path).endswith("hb02-launch.service"):
+                        raise OSError(code, "denied")
+                    return real(path, *args, **kwargs)
+
+                base = self.base / errno.errorcode[code]
+                base.mkdir(mode=0o700)
+                plan = self.plan | {"evidence_dir": str(base / "launch")}
+                data = launch.canonical(plan)
+                with mock.patch.object(launch.os, "stat", stat):
+                    acceptance = launch.start_and_accept(
+                        data, hashlib.sha256(data).hexdigest(), self._systemd()
+                    )
+                self.assertEqual(acceptance["verdict"], "INVALID")
+                self.assertIsNone(acceptance["cgroup"])
+                self.assertIsNone(acceptance["recovery"]["cgroup_dir_exists"])
+                for reason in (
+                    "cgroup_unreadable",
+                    "control_group_changed",
+                    "recovery_unconfirmed",
+                ):
+                    self.assertIn(reason, acceptance["reasons"])
 
     def test_an_oom_kill_missed_by_the_sampler_is_still_invalid(self) -> None:
         after = GOOD_CAP | {"memory_events": NO_EVENTS | {"oom": 1, "oom_kill": 1}}
@@ -1896,7 +1984,7 @@ class StartAndAcceptTests(unittest.TestCase):
             acceptance = launch.start_and_accept(self.data, self.sha, self._systemd())
         self.assertEqual(acceptance["outer"]["max_oom_kill_seen"], 0)
         self.assertEqual(acceptance["verdict"], "INVALID")
-        self.assertIn("memory_events_nonzero_or_unreadable", acceptance["reasons"])
+        self.assertIn("memory_events_nonzero", acceptance["reasons"])
 
     def test_an_unknown_control_group_at_start_is_never_an_acceptance(self) -> None:
         systemd = self._systemd()
@@ -2199,7 +2287,9 @@ class ServeTests(unittest.TestCase):
             plan_sha256=hashlib.sha256(launch.canonical(self.plan)).hexdigest(),
             properties=_ended(limits, **ended),
             cgroup=GONE_CGROUP,
-            slice_events=NO_EVENTS | (events or {}),
+            slice_events=(
+                None if events is UNKNOWN_EVENTS else NO_EVENTS | (events or {})
+            ),
             stop_code=0,
             after_stop={"LoadState": "not-found", "ActiveState": "inactive"},
             files=list(launch.EVIDENCE_FILES),
@@ -2213,6 +2303,7 @@ class ServeTests(unittest.TestCase):
                 "clock_ok": True,
                 "start_control_group": "/x/hb02-cap.slice/unit.service",
                 "start_invocation": INVOCATION,
+                "end_state_in_time": True,
             }
             | (outer or {}),
             recovery=GOOD_RECOVERY,
@@ -2225,6 +2316,20 @@ class ServeTests(unittest.TestCase):
             cap_slice=GOOD_CAP,
         )
         return launch.probe_expectation(probe, acceptance), acceptance["reasons"]
+
+    def _rejects_foreign_causes(self, probe, stdout, **options) -> None:
+        """An unknown or foreign slice count, or a late end state, fails the probe."""
+        injected = [UNKNOWN_EVENTS]
+        if probe != "oom":  # its own cause raises these counters
+            injected += [{key: 1} for key in launch.EVENT_KEYS]
+        for events in injected:
+            with self.subTest(probe=probe, events=events):
+                changed = options | {"events": events}
+                self.assertFalse(self._judge(probe, stdout, **changed)[0])
+        with self.subTest(probe=probe, end_state="late"):
+            outer = (options.get("outer") or {}) | {"end_state_in_time": False}
+            changed = options | {"outer": outer}
+            self.assertFalse(self._judge(probe, stdout, **changed)[0])
 
     def _until_run(self) -> bytes:
         """The stream of a service killed while the run child was working."""
@@ -2255,6 +2360,7 @@ class ServeTests(unittest.TestCase):
                     raw = self.raw
                 met, reasons = self._judge(probe, raw, **options)
                 self.assertTrue(met, reasons)
+                self._rejects_foreign_causes(probe, raw, **options)
         names = dict.fromkeys(launch.ISOLATION_CHECK_NAMES, True)
         with (
             self.subTest(probe="isolation"),
@@ -2263,6 +2369,7 @@ class ServeTests(unittest.TestCase):
             self._serve("isolation")
             met, reasons = self._judge("isolation", self.raw)
             self.assertTrue(met, reasons)
+            self._rejects_foreign_causes("isolation", self.raw)
         killed = {
             "runtime_timeout": {
                 "result": "timeout",
@@ -2291,6 +2398,7 @@ class ServeTests(unittest.TestCase):
                 self.raw = self._rebind()
                 met, reasons = self._judge(probe, self._until_run(), **options)
                 self.assertTrue(met, reasons)
+                self._rejects_foreign_causes(probe, self._until_run(), **options)
                 if probe == "oom":  # the slice counters are the required evidence
                     options = options | {"events": {}}
                     self.assertFalse(
@@ -2300,13 +2408,11 @@ class ServeTests(unittest.TestCase):
             limits = launch.probe_limits("stdout_fsize")
             self.plan = self.plan | {"probe": "stdout_fsize"}
             begin = self._rebind(only_begin=True)
-            met, reasons = self._judge(
-                "stdout_fsize",
-                begin + bytes(limits.fsize - len(begin)),
-                marker="stdout_fsize_efbig",
-                **failed,
-            )
+            filled = begin + bytes(limits.fsize - len(begin))
+            options = failed | {"marker": "stdout_fsize_efbig"}
+            met, reasons = self._judge("stdout_fsize", filled, **options)
             self.assertTrue(met, reasons)
+            self._rejects_foreign_causes("stdout_fsize", filled, **options)
 
     def _rebind(self, *, only_begin: bool = False) -> bytes:
         """The recorded stream re-labelled for another probe's plan."""
@@ -2388,6 +2494,7 @@ class AcceptanceBudgetTests(unittest.TestCase):
                     "clock_ok": True,
                     "start_control_group": "/user.slice/hb02-launch.service",
                     "start_invocation": INVOCATION,
+                    "end_state_in_time": True,
                 } | change
                 self.assertIn(reason, self._evaluate(outer=outer)["reasons"])
 
@@ -3127,6 +3234,7 @@ class BudgetTests(unittest.TestCase):
             "clock_ok": True,
             "start_control_group": "/user.slice/hb02-launch.service",
             "start_invocation": INVOCATION,
+            "end_state_in_time": True,
         }
         return outer | change
 

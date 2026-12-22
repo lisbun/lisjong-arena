@@ -275,8 +275,12 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 | 残process | `cgroup.procs` | cgroupの消滅、または空 |
 | 同一性 | `ControlGroup`の一致 | 同じ値、またはcgroupの消滅を確認できた場合だけ空を許す。`InvocationID`の一致は必須 |
 
+- cap sliceの計数の差分は、「不明」（`memory_events_unknown`：欠損・減少）と「非ゼロ」（`memory_events_nonzero`）を別の理由にする。不明は全probeでFAIL、非ゼロは`oom`だけに許す。
+- 「消滅」は、開始時のpathの`stat`がENOENTの場合だけ。権限・I/Oエラーやdirectory以外は不明として扱い、受理も回収確認も成立しない。
+- cap sliceの`memory.events`に配下のイベントが集計されることが前提になる。cgroup v2が`memory_localevents`付きでmountされていると集計されない。対象のUbuntu-24.04のmount optionは`rw,nosuid,nodev,noexec,relatime,nsdelegate`で、付いていない（2026-12-22に`/proc/mounts`で確認。実際のOOMでの集計は未確認）。
+
 - serviceのmemory peakは診断値になった。service内の最後の記録（`launch.resources`）と、外側の標本の最大値（`outer.service_memory_peak_sampled`）を残す。終了直前の値は取りこぼしうる。
-- 最後のprocessが消えてから、systemdが終了状態を記録するまでには短い間がある。`start`は最大5秒、0.1秒間隔で`systemctl show`を読み直す（受理の30秒の枠内）。終了状態にならなければINVALID。
+- 最後のprocessが消えてから、systemdが終了状態を記録するまでには短い間がある。`start`は、serviceの終了を外側で検出した時点から5秒を期限に、0.1秒間隔で`systemctl show`を読み直す（受理の30秒の枠内）。最初の読取りも、待ちも、以後の読取りも残り時間で制限し、返った時点でもう一度期限を見る。期限までに終了状態が得られなければ`end_state_late`でINVALIDになり、どのprobeもこれを許さない。`systemctl`の打切りは最短1秒なので、最後の呼出しが期限を最大1秒ほど過ぎて返ることはあるが、その値は採用しない。
 - `acceptance.json`のschemaは`/2`。`cgroup`は終了後の状態（`exists`・`procs`・`populated`）に変わり、`slice_memory_events`を加えた。
 
 全10 probeの期待条件を、systemd v255のソースと照合した（実機では動かしていない）。`tests`の`test_every_probe_meets_its_expectation_with_a_released_cgroup`が、cgroupが消えた状態での期待条件を固定する。
@@ -288,8 +292,10 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 | late_exit | `exited`、success | `main_runtime_over_limit`、`service_wall_over_limit` |
 | runtime_timeout | `failed`、timeout | 終了状態の理由、recordの途中切断 |
 | launcher_kill | `failed`、signal 9 | 同上 |
-| oom | `failed`、oom-kill（またはsignal 9） | 同上と、`memory_events_nonzero_or_unreadable` |
+| oom | `failed`、oom-kill（またはsignal 9） | 同上と、`memory_events_nonzero` |
 | stdout_fsize | `failed`、exit-code | 終了状態の理由、recordの途中切断 |
+
+- killされる4つ（runtime_timeout・launcher_kill・oom・stdout_fsize）には、ほかに`timestamps_unreadable`と`stdout_unreadable_or_over`も許す（従来どおり）。
 
 - `oom`の期待条件を1点直した。kernelは`memory.events`の通知を約10 ms間引くので、systemdがlauncherの終了を先に処理すると、`Result`は`oom-kill`ではなく`signal`になる。cap sliceの`oom_kill`の差分が1以上であることを必須とし、`Result`は`oom-kill`、または`signal`かつstatus 9を認める。
 - `oom`で、service内の監視（0.5秒間隔）が上限到達をkillより先に見つけると、launcherが自分で止まり、probeはFAILになる。可能性は低いが、ソースだけでは否定できない。その場合も条件を緩めず、FAILとして報告する。
