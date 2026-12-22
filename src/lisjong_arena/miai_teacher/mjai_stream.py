@@ -334,8 +334,6 @@ class SeatEventStream:
         self._facts: list = []
         self._round: _Round | None = None
         self._close_round = False
-        self.rounds_sent = 0
-        self.rounds_without_decision = 0
 
     def on_delivery(self, items: tuple) -> None:
         """engineの1 transactionが公開した事実を、順番どおりに受け取る。"""
@@ -344,9 +342,7 @@ class SeatEventStream:
             if isinstance(item, MatchCompletionFact):
                 continue
             if isinstance(item, RoundCompletionFact):
-                if self._round is None:
-                    self.rounds_without_decision += 1
-                else:
+                if self._round is not None:
                     self._close_round = True
                 self._round = None
                 self._facts.clear()
@@ -369,7 +365,6 @@ class SeatEventStream:
             events.append({"type": "end_kyoku"})
         if self._round is None:
             self._round = _Round(self._seat, observation, self._facts)
-            self.rounds_sent += 1
             events.append(self._round.start_event)
         events += self._round.apply(self._facts)
         self._facts.clear()

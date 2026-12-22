@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -300,6 +301,10 @@ class RealSandboxTest(unittest.TestCase):
         cls.directory = os.path.realpath(temporary.name)
 
     def setUp(self):
+        # 停止した時も、読取りthreadは例外なしに終わる
+        hook = mock.patch.object(threading, "excepthook").start()
+        self.addCleanup(hook.assert_not_called)
+        self.addCleanup(mock.patch.stopall)
         if not controllers_available():
             # 上限の検査は、controllerのない環境では必ず失敗する（それが正しい動作）。
             # ほかの隔離を試すために、この環境に限って外す。
@@ -424,6 +429,24 @@ class RealSandboxTest(unittest.TestCase):
             self.skipTest("the memory controller is not available")
         stop = self._run_until_stop(fake_bot(self.directory, "memory"))
         self.assertEqual(stop.reason, "bot_exited")
+
+    def test_a_service_that_never_becomes_the_bot_is_removed(self):
+        """起動の途中で止まっても、作ったserviceとprocessを残さない。"""
+        bot = fake_bot(self.directory, "normal", start_seconds=2.0)
+        running = SandboxedBot(bot, 0)
+        with mock.patch.object(sandbox, "SERVICE_ENVIRONMENT", b"LC_ALL=other\0"):
+            original = service_argv
+
+            def other(*arguments):
+                command = original(*arguments)
+                return [x.replace("LC_ALL=other", "LC_ALL=C") for x in command]
+
+            with mock.patch.object(sandbox, "service_argv", other):
+                with self.assertRaisesRegex(TeacherStop, "sandbox_unavailable"):
+                    running.__enter__()
+        self.assertIsNotNone(running._group)
+        self.assertFalse(running._populated())
+        self.assertEqual(self._units(), "")
 
     def test_isolation_that_is_not_effective_stops_before_any_input(self):
         bot = fake_bot(self.directory, "normal")

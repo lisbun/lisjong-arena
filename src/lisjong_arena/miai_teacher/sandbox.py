@@ -358,12 +358,18 @@ class SandboxedBot:
                 stderr=subprocess.PIPE,
                 bufsize=0,
             )
-            for target in (self._read_stdout, self._read_stderr):
-                thread = threading.Thread(target=target, daemon=True)
+            for target, stream in (
+                (self._read_stdout, self._client.stdout),
+                (self._read_stderr, self._client.stderr),
+            ):
+                thread = threading.Thread(target=target, args=(stream,), daemon=True)
                 thread.start()
                 self._threads.append(thread)
             process = self._wait_for_bot()
-        self._group = self._cgroup_of(process)
+        if self._group is None or not self._contains(process):
+            raise TeacherStop(
+                "isolation_not_effective", "the bot is outside its cgroup"
+            )
         problems = isolation_problems(process, self._bot)
         problems += limit_problems(self._group, self._bot.limits)
         if problems:
@@ -375,7 +381,11 @@ class SandboxedBot:
         while time.monotonic() < deadline:
             if self._client.poll() is not None:
                 break
-            pid = _properties(self._unit, "MainPID").get("MainPID", "0")
+            state = _properties(self._unit, "MainPID", "ControlGroup")
+            if state.get("ControlGroup"):
+                # 起動の途中で失敗しても、残ったprocessを確かめられるように先に控える
+                self._group = CGROUP_ROOT / state["ControlGroup"].lstrip("/")
+            pid = state.get("MainPID", "0")
             process = PROC_ROOT / pid
             if pid != "0":
                 try:
@@ -388,19 +398,17 @@ class SandboxedBot:
             "sandbox_unavailable", f"no bot process: {self.stderr_tail()}"
         )
 
-    def _cgroup_of(self, process: Path) -> Path:
-        for line in (_read(process / "cgroup") or "").splitlines():
-            if line.startswith("0::") and line.endswith(f"/{self._unit}"):
-                return CGROUP_ROOT / line[3:].lstrip("/")
-        raise TeacherStop("isolation_not_effective", "the bot is outside its cgroup")
+    def _contains(self, process: Path) -> bool:
+        lines = (_read(process / "cgroup") or "").splitlines()
+        return f"0::/{self._group.relative_to(CGROUP_ROOT)}" in lines
 
     # -- 出力 --------------------------------------------------------------
 
-    def _read_stdout(self) -> None:
+    def _read_stdout(self, stream) -> None:
         limits = self._bot.limits
         buffer = bytearray()
         total = 0
-        while chunk := self._client.stdout.read(65_536):
+        while chunk := stream.read(65_536):
             total += len(chunk)
             buffer += chunk
             *complete, rest = buffer.split(b"\n")
@@ -418,9 +426,9 @@ class SandboxedBot:
             self._eof = True
             self._arrived.notify_all()
 
-    def _read_stderr(self) -> None:
+    def _read_stderr(self, stream) -> None:
         total = 0
-        while chunk := self._client.stderr.read(65_536):
+        while chunk := stream.read(65_536):
             total += len(chunk)
             self._stderr = bytearray((self._stderr + chunk)[-4_096:])
             if total > self._bot.limits.output_bytes:
@@ -499,6 +507,9 @@ class SandboxedBot:
         if self._client is None:
             return
         client, self._client = self._client, None
+        # 起動の依頼を出すprocessを先に止める。以後、serviceが新しく始まることはない
+        client.kill()
+        client.wait()
         try:
             _systemctl("kill", "--kill-whom=all", "--signal=SIGKILL", self._unit)
             _systemctl("stop", self._unit)
@@ -512,8 +523,6 @@ class SandboxedBot:
             except OSError:
                 pass
             time.sleep(_POLL_SECONDS)
-        client.kill()
-        client.wait()
         for thread in self._threads:
             thread.join(self._bot.limits.stop_seconds)
         for stream in (client.stdin, client.stdout, client.stderr):
