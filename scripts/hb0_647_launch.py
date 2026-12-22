@@ -2620,8 +2620,25 @@ def serve(arguments, stdout=None, stderr=None) -> int:
     try:
         _finish(out, record, watch, limits)
     except Exception:
-        pass
+        _discard_unwritten(out.stream)
     return 2
+
+
+def _discard_unwritten(stream) -> None:
+    """Point a stdout that no longer accepts data at /dev/null, for the exit only.
+
+    The interpreter flushes sys.stdout once more at exit. On a full file that fails
+    again: it adds its own text to stderr after our marker and turns the exit status
+    into 120. What was already written stays; the missing record is INVALID as before.
+    """
+    try:
+        null = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null, stream.fileno())
+        finally:
+            os.close(null)
+    except OSError, ValueError:  # not a real file
+        pass
 
 
 def _finish(

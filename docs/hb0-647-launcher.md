@@ -277,7 +277,7 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 
 - cap sliceの計数の差分は、「不明」（`memory_events_unknown`：欠損・減少）と「非ゼロ」（`memory_events_nonzero`）を別の理由にする。不明は全probeでFAIL、非ゼロは`oom`だけに許す。
 - 「消滅」は、開始時のpathの`stat`がENOENTの場合だけ。権限・I/Oエラーやdirectory以外は不明として扱い、受理も回収確認も成立しない。
-- cap sliceの`memory.events`に配下のイベントが集計されることが前提になる。cgroup v2が`memory_localevents`付きでmountされていると集計されない。対象のUbuntu-24.04のmount optionは`rw,nosuid,nodev,noexec,relatime,nsdelegate`で、付いていない（2026-12-22に`/proc/mounts`で確認。実際のOOMでの集計は未確認）。
+- cap sliceの`memory.events`に配下のイベントが集計されることが前提になる。cgroup v2が`memory_localevents`付きでmountされていると集計されない。対象のUbuntu-24.04のmount optionは`rw,nosuid,nodev,noexec,relatime,nsdelegate`で、付いていない（2026-12-22に`/proc/mounts`で確認。実際のOOMでの集計は、4回目のrehearsalの`oom`で確認した）。
 
 - serviceのmemory peakは診断値になった。service内の最後の記録（`launch.resources`）と、外側の標本の最大値（`outer.service_memory_peak_sampled`）を残す。終了直前の値は取りこぼしうる。
 - 最後のprocessが消えてから、systemdが終了状態を記録するまでには短い間がある。`start`は、serviceの終了を外側で検出した時点から5秒を期限に、0.1秒間隔で`systemctl show`を読み直す（受理の30秒の枠内）。最初の読取りも、待ちも、以後の読取りも残り時間で制限し、返った時点でもう一度期限を見る。期限までに終了状態が得られなければ`end_state_late`でINVALIDになり、どのprobeもこれを許さない。`systemctl`の打切りは最短1秒なので、最後の呼出しが期限を最大1秒ほど過ぎて返ることはあるが、その値は採用しない。
@@ -300,3 +300,11 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 - `oom`の期待条件を1点直した。kernelは`memory.events`の通知を約10 ms間引くので、systemdがlauncherの終了を先に処理すると、`Result`は`oom-kill`ではなく`signal`になる。cap sliceの`oom_kill`の差分が1以上であることを必須とし、`Result`は`oom-kill`、または`signal`かつstatus 9を認める。
 - `oom`で、service内の監視（0.5秒間隔）が上限到達をkillより先に見つけると、launcherが自分で止まり、probeはFAILになる。可能性は低いが、ソースだけでは否定できない。その場合も条件を緩めず、FAILとして報告する。
 - 差分はprobeごとに取るので、`oom`の計数は後のprobeに影響しない。
+
+## 合成rehearsal 4回目の結果（#647 comment 7953919744）への対応
+
+10 probeのうち9つが期待どおりだった。実際のOOMのcap sliceへの集計と、`isolation`の全検査も成立した。最後の`stdout_fsize`だけが不成立だった。
+
+- 原因：stdoutが上限に達した後、Pythonが終了時にstdoutをもう一度flushして失敗した。その警告文がstderrのmarkerの後に加わり、終了コードも2から120に変わった。受理は、stderrの全体がmarkerと一致する場合だけ認める。
+- 対応：最後の記録を書けなかった場合に限り、終了の直前にstdoutの出力先を`/dev/null`に切り替える。書込み済みの内容は変わらない。記録の欠損は従来どおりINVALIDになる。受理の条件と上限値は変えていない。
+- 試験：実際の子プロセスに`RLIMIT_FSIZE`をかけ、終了後のstdout・stderr・終了コードを確かめる。以前の試験は、markerだけのstderrを前提にしていたため、この動作を検出できなかった。
