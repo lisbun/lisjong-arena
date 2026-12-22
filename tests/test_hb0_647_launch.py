@@ -2143,7 +2143,7 @@ class StartAndAcceptTests(unittest.TestCase):
 class ServeTests(unittest.TestCase):
     """`serve` end to end with a fake cgroup and the synthetic runner as real children."""
 
-    def _serve(self, probe: str, measured=None, in_slice=True, sizes=True):
+    def _serve(self, probe: str, measured=None, in_slice=True, sizes=True, real=False):
         base = _temp(self)
         evidence = base / "evidence"
         evidence.mkdir()
@@ -2214,9 +2214,12 @@ class ServeTests(unittest.TestCase):
         arguments = launch._parser().parse_args(
             ["serve", "--evidence", str(evidence), "--plan-sha256", sha]
         )
+        self.plan = plan
+        if real:  # this process's own stdout and stderr, as in the unit
+            return launch.serve(arguments)
         stdout, stderr = io.BytesIO(), io.BytesIO()
         code = launch.serve(arguments, stdout=stdout, stderr=stderr)
-        self.raw, self.plan = stdout.getvalue(), plan
+        self.raw = stdout.getvalue()
         frames = launch.frame_sequence(launch.parse_frames(stdout.getvalue()))
         return code, frames, json.loads(frames["launch"]), sha
 
@@ -2413,6 +2416,57 @@ class ServeTests(unittest.TestCase):
             met, reasons = self._judge("stdout_fsize", filled, **options)
             self.assertTrue(met, reasons)
             self._rejects_foreign_causes("stdout_fsize", filled, **options)
+
+    def test_a_full_stdout_leaves_only_the_marker_on_stderr(self) -> None:
+        # Fourth rehearsal: the interpreter's flush at exit failed again, wrote its own
+        # text after the marker and changed the exit status to 120. Only a real process
+        # with a real file-size limit, up to its exit, shows that.
+        base = _temp(self)
+        limits = launch.probe_limits("stdout_fsize")
+        child = """
+import json, resource, sys
+sys.path.insert(0, sys.argv[1])
+import test_hb0_647_launch as t
+case = t.ServeTests("test_a_full_stdout_leaves_only_the_marker_on_stderr")
+size = int(sys.argv[3])
+resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))
+code = case._serve("stdout_fsize", real=True)
+with open(sys.argv[2], "w") as stream:
+    json.dump(case.plan, stream)
+case.doCleanups()
+raise SystemExit(code)
+"""
+        with (
+            open(base / "out", "ab") as out,
+            open(base / "err", "ab") as err,
+        ):
+            done = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    child,
+                    str(Path(__file__).resolve().parent),
+                    str(base / "plan.json"),
+                    str(limits.fsize),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                timeout=60,
+                check=False,
+            )
+        self.assertEqual((base / "err").read_bytes(), b"stdout_fsize_efbig\n")
+        self.assertEqual(done.returncode, 2)
+        written = (base / "out").read_bytes()
+        self.assertEqual(len(written), limits.fsize)
+        # what the acceptance makes of exactly these files
+        self.plan = json.loads((base / "plan.json").read_bytes())
+        options = {"result": "exit-code", "status": str(done.returncode)}
+        met, reasons = self._judge(
+            "stdout_fsize", written, marker="stdout_fsize_efbig", **options
+        )
+        self.assertTrue(met, reasons)
 
     def _rebind(self, *, only_begin: bool = False) -> bytes:
         """The recorded stream re-labelled for another probe's plan."""
