@@ -178,7 +178,7 @@ class Limits:
     service_wall_limit: float = 850.0  # accept: main exit since activation
     fsize: int = 48 * MIB  # LimitFSIZE for the service stdout and stderr files
     stdout_normal: int = 40 * MIB  # the last 8 MiB stays free for the stop record
-    work_size: int = 40 * MIB  # tmpfs /work
+    work_size: int = 40 * MIB  # tmpfs at WORK
     tmp_size: int = 16 * MIB  # tmpfs /tmp
     run_output_cap: int = 16 * MIB
     preflight_stdout_cap: int = 1 * MIB
@@ -225,7 +225,10 @@ CGROUP_ROOT = Path("/sys/fs/cgroup")
 DEFAULT_BASE = "lisjong-runs/arena647"
 DEFAULT_SOURCE = "/mnt/c/Dev/lisjong-artifacts/issue-399/strong-bot-pilot-20261214"
 SOURCE_FILESYSTEM_PROBE = "/mnt/c/Dev/lisjong-artifacts"
-WORK = "/work"  # the tmpfs of the unit (TemporaryFileSystem); its working directory
+# The tmpfs of the unit (TemporaryFileSystem) and its working directory. The mount point
+# must already exist: an unprivileged user manager cannot create one in `/`. Only the
+# unit's own mount namespace is covered; the host directory is not changed.
+WORK = "/srv"
 TMP_DIR = "/tmp"  # the second tmpfs of the unit
 DONE_SCHEMA = "lisjong-arena-647-hb02-done/1"
 REHEARSAL_DONE_SCHEMA = "lisjong-arena-647-hb02-rehearsal-done/1"
@@ -2033,7 +2036,7 @@ def isolation_checks(plan: dict, limits: Limits) -> dict:
 
     R1: this probe never writes to anything that is not proven private. The places that
     must be read-only are judged from the mount flags (statvfs), with no write attempt and
-    no directory listing. The writing part runs only after `/work` and `/tmp` are shown to
+    no directory listing. The writing part runs only after `WORK` and `/tmp` are shown to
     be tmpfs of the expected size and to be empty; it removes only the files it created.
     """
     import socket
@@ -2468,7 +2471,7 @@ def serve(arguments, stdout=None, stderr=None) -> int:
         record["checks"]["limits_live_before_input"] = True
         require(network_interfaces() == ["lo"], "network_not_private")
         record["checks"]["network_only_lo"] = True
-        # Before any input: the unit sits under the cap slice and /work and /tmp really
+        # Before any input: the unit sits under the cap slice and WORK and /tmp really
         # are the tmpfs of the planned size (judged from the mount table, nothing written).
         require(CAP_SLICE in group.parts, "service_not_in_cap_slice")
         require(tmpfs_size(WORK) == limits.work_size, "work_not_private_tmpfs")
@@ -2710,6 +2713,7 @@ SHOW_PROPERTIES = (
     "TimeoutStopUSec",
     "PrivateNetwork",
     "ProtectSystem",
+    "ProtectHome",
     "NoNewPrivileges",
     "LimitFSIZE",
     "LimitCORE",
@@ -2739,10 +2743,14 @@ def expected_settings(limits: Limits) -> dict:
         "TimeoutStopUSec": limits.timeout_stop_sec * 1_000_000,
         "PrivateNetwork": "yes",
         "ProtectSystem": "strict",
+        "ProtectHome": "read-only",
+        # an empty allow list: every family is denied (unrestricted is not shown as
+        # an empty value)
+        "RestrictAddressFamilies": "",
         "NoNewPrivileges": "yes",
         "LimitFSIZE": str(limits.fsize),
         "LimitCORE": "0",
-        "WorkingDirectory": "/work",
+        "WorkingDirectory": WORK,
         "UMask": "0077",
     }
 
@@ -2791,15 +2799,19 @@ def unit_argv(plan: dict, plan_sha256: str) -> list[str]:
         f"TimeoutStartSec={limits.timeout_start_sec}",
         f"TimeoutStopSec={limits.timeout_stop_sec}",
         "PrivateNetwork=yes",
-        "RestrictAddressFamilies=none",
+        # Empty allow list = deny all. `none` is unit-file syntax only: systemd-run
+        # sends it as a family name and the manager answers EINVAL (v255).
+        "RestrictAddressFamilies=",
         "ProtectSystem=strict",
+        # strict leaves /home, /root and /run/user writable
+        "ProtectHome=read-only",
         "NoNewPrivileges=yes",
         f"LimitFSIZE={limits.fsize}",
         "LimitCORE=0",
         "UMask=0077",
-        f"TemporaryFileSystem=/work:size={limits.work_size},mode=0700",
-        f"TemporaryFileSystem=/tmp:size={limits.tmp_size},mode=0700",
-        "WorkingDirectory=/work",
+        f"TemporaryFileSystem={WORK}:size={limits.work_size},mode=0700",
+        f"TemporaryFileSystem={TMP_DIR}:size={limits.tmp_size},mode=0700",
+        f"WorkingDirectory={WORK}",
         "StandardInput=null",
         f"StandardOutput=append:{evidence}/service.out",
         f"StandardError=append:{evidence}/service.err",

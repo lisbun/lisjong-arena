@@ -1480,8 +1480,11 @@ class UnitCommandTests(unittest.TestCase):
             "TimeoutStopSec=10",
             "PrivateNetwork=yes",
             "ProtectSystem=strict",
+            "ProtectHome=read-only",
+            "RestrictAddressFamilies=",
             "LimitFSIZE=50331648",
-            "TemporaryFileSystem=/work:size=41943040,mode=0700",
+            "TemporaryFileSystem=/srv:size=41943040,mode=0700",
+            "WorkingDirectory=/srv",
             "TemporaryFileSystem=/tmp:size=16777216,mode=0700",
             "TasksMax=32",
         ):
@@ -1494,6 +1497,27 @@ class UnitCommandTests(unittest.TestCase):
             argv[-5:],
             ["serve", "--evidence", plan["evidence_dir"], "--plan-sha256", "d" * 64],
         )
+
+    def test_isolation_settings_are_read_back(self) -> None:
+        # #647 comment 7951207988: `none` is refused by systemd-run, and strict alone
+        # leaves /home writable. What systemd reports must be the full restriction.
+        limits = launch.PRODUCTION_LIMITS
+        good = _properties(limits)
+        self.assertEqual(launch.settings_mismatch(good, limits), [])
+        for name, value in (
+            ("RestrictAddressFamilies", None),  # unrestricted: not printed
+            ("RestrictAddressFamilies", "~"),
+            ("RestrictAddressFamilies", "AF_UNIX"),
+            ("ProtectHome", "no"),
+            ("WorkingDirectory", "/work"),
+        ):
+            with self.subTest(name=name, value=value):
+                changed = {k: v for k, v in good.items() if k != name}
+                if value is not None:
+                    changed[name] = value
+                self.assertEqual(launch.settings_mismatch(changed, limits), [name])
+        for name in launch.expected_settings(limits):
+            self.assertIn(name, launch.SHOW_PROPERTIES)
 
     def test_rehearsal_units_have_the_same_property_names(self) -> None:
         rehearsal = launch.build_plan(
@@ -3186,11 +3210,11 @@ class IsolationProbeTests(unittest.TestCase):
             self.assertFalse(launch.mount_read_only("/anywhere"))
 
     def test_tmpfs_size_needs_a_tmpfs_mounted_exactly_there(self) -> None:
-        line = "30 25 0:27 / /work rw - tmpfs tmpfs rw,size=40960k,mode=755"
-        self.assertEqual(launch.tmpfs_size("/work", line), 40 * launch.MIB)
+        line = "30 25 0:27 / /srv rw - tmpfs tmpfs rw,size=40960k,mode=755"
+        self.assertEqual(launch.tmpfs_size("/srv", line), 40 * launch.MIB)
         self.assertIsNone(launch.tmpfs_size("/tmp", line))
         self.assertIsNone(
-            launch.tmpfs_size("/work", line.replace(" tmpfs tmpfs", " ext4 /dev/sda"))
+            launch.tmpfs_size("/srv", line.replace(" tmpfs tmpfs", " ext4 /dev/sda"))
         )
 
 

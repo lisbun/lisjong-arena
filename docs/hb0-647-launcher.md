@@ -13,7 +13,7 @@
   - memory・swap：`MemoryMax`と`MemorySwapMax=0`
   - 時間：`RuntimeMaxSec`と`TimeoutStopSec`
   - 回収：`KillMode=control-group`、`OOMPolicy=kill`
-- **永続の書込み先は2つだけ**：serviceのstdoutとstderrのfileです。どちらもsystemdが開き、`LimitFSIZE`がsizeを抑えます。serviceは`ProtectSystem=strict`で、書込み可のpathを持ちません。runnerの出力は、tmpfsの`/work`に書かれます。
+- **永続の書込み先は2つだけ**：serviceのstdoutとstderrのfileです。どちらもsystemdが開き、`LimitFSIZE`がsizeを抑えます。serviceは`ProtectSystem=strict`で、書込み可のpathを持ちません。runnerの出力は、tmpfsの`/srv`に書かれます。
 - **frame**：launcherはstdoutに、frame付きの記録だけを書きます。
   - 形式：`HB02 <kind> <length> <sha256>\n<payload>\n`
   - 順序：begin → event* → preflight → runsum → run → launch
@@ -63,7 +63,7 @@ python -I -B $L/launcher/scripts/hb0_647_launch.py rehearse \
 | 外側の時間 | latchと起動まで30秒、serviceの終了から`acceptance.json`まで30秒 | 外側のRAW時計 |
 | 永続disk | stdout・stderrが各48 MiB（`LimitFSIZE`）、latch・plan・acceptanceが各1 MiB以下。合計は約100 MiB（acceptance.done.jsonを含む。小fileの上限を実際に適用） | kernel、作成時の検査 |
 | stdoutの通常記録 | 40 MiBまで。残り8 MiBは停止記録用に空けておく | launcher |
-| tmpfs | `/work` 40 MiB、`/tmp` 16 MiB（memoryとして計上される） | systemd |
+| tmpfs | `/srv` 40 MiB、`/tmp` 16 MiB（memoryとして計上される） | systemd |
 | run出力 | 16 MiB以下。adapterの上限64 MiBより厳しい。超えたらSTOP | launcher |
 | byte予算 | runは`--run-byte-limit 25165824`（24 MiB）。preflightはadapterの16 MiB | adapter |
 | network | `PrivateNetwork=yes`、`RestrictAddressFamilies=none` | systemd |
@@ -145,7 +145,7 @@ isolationで確かめる項目：
 - networkが`lo`だけ。AF_INET・AF_UNIXのsocketを作れない
 - 書込みができない場所：証拠dir、その親、launcher dir、venv、HOME、`/mnt/c/Dev/lisjong-artifacts`
   - 書込みは試みず、mount flag（`statvfs`）だけを読む。一覧も取らない。原本とmanifestには触れない
-- `/work`と`/tmp`がtmpfsで、sizeが指定どおり。**成立し、空であると確かめた後にだけ**書込みを試す（不成立・非空なら、何も書かずにFAIL）。削除は、このprobeが作ったfileだけ
+- `/srv`と`/tmp`がtmpfsで、sizeが指定どおり。**成立し、空であると確かめた後にだけ**書込みを試す（不成立・非空なら、何も書かずにFAIL）。削除は、このprobeが作ったfileだけ
 - 1 fileは`LimitFSIZE`で止まる（EFBIG）
 - 複数fileの合計は、tmpfsのsizeで止まる（ENOSPC）
 
@@ -208,7 +208,7 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 ## 未確認（rehearsalとv2で確認する）
 
 - WSL・systemd 255での次の挙動
-  - `RestrictAddressFamilies=none`
+  - `RestrictAddressFamilies=`（空の許可リスト＝全拒否）
   - user manager下の`TemporaryFileSystem`
   - `LimitFSIZE`のEFBIG
   - `systemctl show`の出力形式
@@ -220,7 +220,7 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 ## 再々レビュー（#649 comment 7886397134）への対応
 
 - check: cap sliceの実効値をcheck/rehearse/startの全てで検証してから実行。`list-units`はslice自身だけを許可し、他のhb02 service/scope/sliceはFAIL。checkの壁時計とsliceのCPU実測を10分/5 CPU分の枠で判定する。rehearseも同じsliceのCPU実測を、自身の計数と比べて大きい方で課金する。
-- 本番の最終受理: 回収確認（既知cgroupの消滅、または空）を本番にも必須にし、`acceptance.done.json`の書込み後に予算を取り直す。入力を読む前に、serviceがcap slice配下にあり、/work・/tmpが所定のtmpfsであることを確認し、不成立ならSTOP。
+- 本番の最終受理: 回収確認（既知cgroupの消滅、または空）を本番にも必須にし、`acceptance.done.json`の書込み後に予算を取り直す。入力を読む前に、serviceがcap slice配下にあり、/srv・/tmpが所定のtmpfsであることを確認し、不成立ならSTOP。
 - rehearsalの期待故障: killされたserviceが残してよいrecords理由は、終端record欠損・frame途中切断の2つだけ。beginはplanとInvocationIDに束縛し、他の理由は全てFAIL。
 - readback: decision_sliceはadapterの固定表、teacher IDは245/357/358/552/non_teacherの固定集合。残っていた緩い数値比較（run_limit・audit・player_safe・hidden_counts・mechanism rows・launch coverage）を型厳密比較へ。
 - 実機でのみ確認できる事項（sliceの階層・実効値・scopeの回収、64/32 MiBの実用性、20秒の十分性、WSL/systemd 255の機能）はrehearsalで確認し、不成立はFAIL/HOLD（無断の再試行・時間延長なし）。
@@ -246,3 +246,16 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
   - `RLIMIT_DATA`はRSSの上限ではない（heap等のdata segmentの上限）。memoryの強制境界は、kernelが課すcap sliceの2 GiBとswap 0である。
   - rehearsalの期待条件：`oom`等のkillされるprobeに許す理由から、存在しなくなった`tree_memory_over_2gib_or_unknown`を除いた。要求する固有原因（sliceのsampleまたはcgroupのoom_kill等）は変えていない。
 - 原因が分からない起動失敗そのものは、F1で証拠を得た後に扱う。今回の修正は、起動の成否を変えない。
+
+## 合成rehearsal再試行の結果（#647 comment 7951207988）への対応
+
+`systemd-run`が`Failed to set unit properties: Invalid argument`でunitを作れなかった。serviceに渡す全propertyと、`systemctl show`の期待値を、systemd v255の公開ソースと照合した（実機では動かしていない）。直したのは次の3件。
+
+- **`RestrictAddressFamilies=none` → `RestrictAddressFamilies=`**：`none`はunitファイルの構文でだけ解釈される。`systemd-run -p`は`none`をfamily名として送り、managerがEINVALを返す。空の値は「空の許可リスト」になり、同じ全拒否になる。読戻し（`RestrictAddressFamilies`が空の値で表示されること）も受理条件に加えた。制限なしの場合は表示されないか`~`になるので、区別できる。
+- **tmpfsの`/work` → `/srv`**：mount先は既存のディレクトリでなければならない。user managerは非特権のuser namespaceで動くので、`/`の下に`/work`を作れず、mountに失敗する。`/srv`は標準で存在する空のディレクトリで、tmpfsはserviceのmount namespaceの中だけで重なる。ホストの`/srv`は変わらない。無い環境では、mountに失敗して起動しない。
+- **`ProtectHome=read-only`を追加**：`ProtectSystem=strict`は、`/home`・`/root`・`/run/user`を書込み可のまま残す。隔離検査の`home_read_only`・`evidence_parent_read_only`が成立せず、「書込み可のpathを持たない」という設計とも合わなかった。読戻しも受理条件に加えた。
+
+次の点はソースだけでは確定できない。rehearsalで確認し、不成立ならFAILになる。
+
+- WSLのkernelで、非特権のuser namespaceの中に新しいsysfsをmountできること（`network_only_lo`は`/sys/class/net`を読む）。cgroupが、その`/sys`の下に引き継がれること。
+- `/mnt/c`（9p）が、読取り専用で再mountされること。systemdは、下位mountの再mountの失敗を無視する。`source_filesystem_read_only`が検査する。
