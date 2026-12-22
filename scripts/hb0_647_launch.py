@@ -59,7 +59,7 @@ STAGE = "hb0.2"
 PLAN_SCHEMA = "lisjong-arena-647-hb02-plan/1"
 FRAME_SCHEMA = "lisjong-arena-647-hb02-frame/1"
 LAUNCH_SCHEMA = "lisjong-arena-647-hb02-launch/1"
-ACCEPTANCE_SCHEMA = "lisjong-arena-647-hb02-acceptance/1"
+ACCEPTANCE_SCHEMA = "lisjong-arena-647-hb02-acceptance/2"
 LATCH_SCHEMA = "lisjong-arena-647-hb02-latch/1"
 OUTPUT_SCHEMA = "lisjong-arena-647-hb0-feasibility/1"
 
@@ -205,6 +205,9 @@ OUTER_CPU_LIMIT = 10.0  # accept: self + children CPU seconds of start / accept
 OUTER_RSS_LIMIT = 64 * MIB
 START_WALL_LIMIT = 30.0  # latch and service start, RAW seconds
 ACCEPT_WALL_LIMIT = 30.0  # from the end of the service to acceptance.json
+SETTLE_LIMIT = 5.0  # from the end of the service (inside the accept budget): systemd
+# must show the unit's end state by then; a later answer is not used
+SETTLE_TICK = 0.1
 WAIT_MARGIN = 20.0  # extra RAW seconds start waits past the service's own limit
 FREE_DISK_MIN = 3 * GIB
 REHEARSAL_WALL_LIMIT = 600.0  # the first approval: check / rehearse 10 min, 5 CPU min
@@ -3174,12 +3177,69 @@ def cap_slice_dir(text: str | None = None) -> Path:
 
 def cap_slice_snapshot(group: Path) -> dict:
     peak = read_text(group / "memory.peak")
+    swap_peak = read_text(group / "memory.swap.peak")
+    events = flat_counters(read_text(group / "memory.events"))
     return {
         "memory_max": read_text(group / "memory.max"),
         "memory_swap_max": read_text(group / "memory.swap.max"),
         "cpu_max": read_text(group / "cpu.max"),
         "pids_max": read_text(group / "pids.max"),
         "memory_peak": int(peak) if peak is not None and peak.isdigit() else None,
+        "memory_swap_peak": int(swap_peak)
+        if swap_peak is not None and swap_peak.isdigit()
+        else None,
+        "memory_events": None
+        if events is None
+        else {k: events.get(k) for k in EVENT_KEYS},
+    }
+
+
+def slice_events_delta(before: dict | None, after: dict | None) -> dict | None:
+    """Memory events of the whole cap slice between two snapshots; None if unknown.
+
+    memory.events counts the events of every descendant cgroup and keeps them after the
+    descendant is removed. A missing or decreasing counter is unknown, never zero.
+    """
+    first = (before or {}).get("memory_events") or {}
+    last = (after or {}).get("memory_events") or {}
+    delta = {}
+    for key in EVENT_KEYS:
+        if type(first.get(key)) is not int or type(last.get(key)) is not int:
+            return None
+        delta[key] = last[key] - first[key]
+        if delta[key] < 0:
+            return None
+    return delta
+
+
+def cgroup_exists(group: Path) -> bool | None:
+    """False only if the path is really absent (ENOENT); any other doubt is None.
+
+    Path.is_dir() is not used: it also answers False when the path cannot be examined.
+    """
+    try:
+        mode = os.stat(group).st_mode
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    return True if stat.S_ISDIR(mode) else None
+
+
+def service_cgroup_state(group: Path | None) -> dict | None:
+    """The ended service's cgroup: gone, or what it still holds. None: not known."""
+    if group is None:
+        return None
+    snapshot = cgroup_snapshot(group)
+    exists = cgroup_exists(group)  # after the reads: it may vanish between them
+    if exists is None:
+        return None
+    if not exists:
+        return {"exists": False, "procs": None, "populated": None}
+    return {
+        "exists": True,
+        "procs": snapshot["procs"],
+        "populated": snapshot["populated"],
     }
 
 
@@ -3199,6 +3259,8 @@ def cap_slice_problem(snapshot: dict | None) -> str | None:
         return "cap_slice_peak_unreadable"
     if peak > CAP_MEMORY:
         return "cap_slice_peak_over_limit"
+    if snapshot.get("memory_swap_peak") != 0:
+        return "cap_slice_swap_used_or_unreadable"
     return None
 
 
@@ -3492,6 +3554,7 @@ def evaluate_acceptance(
     recovery: dict | None = None,
     evidence_check: dict | None = None,
     cap_slice: dict | None = None,
+    slice_events: dict | None = None,
 ) -> dict:
     """Independent acceptance from systemd's own values and the framed records."""
     limits = plan_limits(plan)
@@ -3545,35 +3608,17 @@ def evaluate_acceptance(
     wrong = settings_mismatch(properties, limits)
     need(not wrong, "settings_mismatch")
 
+    # systemd removes the service's cgroup as soon as the unit is `exited` or failed, so
+    # nothing here depends on it: it must be gone, or empty. Out-of-memory and limit events
+    # are the cap slice's own counters (they include every descendant and outlive it).
     need(cgroup is not None, "cgroup_unreadable")
-    if cgroup is not None:
+    if cgroup is not None and cgroup["exists"]:
         need(cgroup["procs"] == [] and cgroup["populated"] == 0, "processes_remain")
-        events = cgroup["memory_events"]
-        need(
-            events is not None and all(events.get(k) == 0 for k in EVENT_KEYS),
-            "memory_events_nonzero_or_unreadable",
-        )
-        need(
-            cgroup["memory_peak"] is not None
-            and cgroup["memory_peak"] <= limits.memory_max,
-            "memory_peak_over_or_unreadable",
-        )
-        need(cgroup["memory_swap_peak"] == 0, "swap_peak_nonzero_or_unreadable")
-        need(
-            cgroup["memory_max"] == str(limits.memory_max)
-            and cgroup["memory_swap_max"] == "0",
-            "cgroup_memory_limits_wrong",
-        )
-        need(
-            cgroup["cpu_max"] == CPU_MAX
-            and cgroup["pids_max"] == str(limits.tasks_max),
-            "cgroup_cpu_or_pids_limits_wrong",
-        )
-        usage = cgroup["cpu_usage_usec"]
-        need(
-            usage is not None and usage <= limits.service_cpu_limit * 1e6,
-            "cgroup_cpu_over_limit",
-        )
+    # Two reasons: an unknown difference is never an expected result of any probe, and a
+    # nonzero one only of the oom probe.
+    need(slice_events is not None, "memory_events_unknown")
+    if slice_events is not None:
+        need(all(slice_events[k] == 0 for k in EVENT_KEYS), "memory_events_nonzero")
     need(
         stop_code == 0 and after_stop.get("ActiveState") == "inactive",
         "unit_stop_failed",
@@ -3589,6 +3634,8 @@ def evaluate_acceptance(
         stderr_size is not None and stderr_size <= limits.fsize,
         "stderr_unreadable_or_over",
     )
+    # never an expected result: no probe allows this reason
+    need(outer.get("end_state_in_time") is True, "end_state_late")
     need(
         outer.get("start_elapsed") is not None
         and outer["start_elapsed"] <= START_WALL_LIMIT,
@@ -3614,7 +3661,15 @@ def evaluate_acceptance(
     need(
         type(started_group) is str
         and started_group != ""
-        and properties.get("ControlGroup") == started_group,
+        and (
+            properties.get("ControlGroup") == started_group
+            # released by systemd together with the cgroup itself
+            or (
+                properties.get("ControlGroup") in (None, "")
+                and cgroup is not None
+                and cgroup["exists"] is False
+            )
+        ),
         "control_group_changed",
     )
     need(
@@ -3771,6 +3826,7 @@ def evaluate_acceptance(
             "restrict_address_families": properties.get("RestrictAddressFamilies"),
         },
         "cgroup": cgroup,
+        "slice_memory_events": slice_events,
         "recovery": recovery,
         "cap_slice": cap_slice,
         "frames": frames_seen,
@@ -3781,6 +3837,39 @@ def evaluate_acceptance(
         "stderr_bytes": stderr_size,
         "outer": outer,
     }
+
+
+def _end_state(properties: dict) -> bool:
+    """The unit reached its end state: `exited`, failed or inactive."""
+    state = properties.get("ActiveState")
+    if state == "active":
+        return properties.get("SubState") == "exited"
+    return state in ("failed", "inactive")
+
+
+def await_end_state(show, elapsed, started: float) -> tuple[dict, bool]:
+    """systemd's view of the ended unit, and whether it came within SETTLE_LIMIT.
+
+    The last process is gone a moment before systemd has handled its exit. The limit
+    counts from `started`, when the outer loop saw the service end. The first read, every
+    pause and every further read take only what is left of it, and the time is judged
+    again after each answer: an end state that arrives later is reported as late.
+    """
+
+    def left() -> float:
+        return SETTLE_LIMIT - (elapsed() - started)
+
+    properties = show(max(left(), 0.0))
+    while not _end_state(properties):
+        remaining = left()
+        if remaining <= 0:
+            return properties, False
+        time.sleep(min(SETTLE_TICK, remaining))
+        remaining = left()
+        if remaining <= 0:
+            return properties, False
+        properties = show(remaining)
+    return properties, left() >= 0
 
 
 def start_and_accept(
@@ -3827,7 +3916,7 @@ def start_and_accept(
         "unit_already_loaded",
     )
     require(on_mains(), "not_on_mains_power")
-    verify_cap_slice(systemd)
+    cap_before = verify_cap_slice(systemd)
     parent = Path(plan["evidence_dir"]).parent
     require(shutil.disk_usage(parent).free >= FREE_DISK_MIN, "free_disk_below_minimum")
     evidence = latch(plan, plan_bytes, plan_sha256, origin["utc"])
@@ -3876,11 +3965,15 @@ def start_and_accept(
         deadline = start_elapsed + limits.service_wall_limit + WAIT_MARGIN
         seen = 0
         oom_seen = 0
+        peak_seen = None
         while group is not None and elapsed() < deadline:
             listed = read_text(group / "cgroup.procs")
             seen = max(seen, len((listed or "").split()))
             memory = flat_counters(read_text(group / "memory.events")) or {}
             oom_seen = max(oom_seen, memory.get("oom_kill") or 0)
+            peak = read_text(group / "memory.peak")
+            if peak is not None and peak.isdigit():
+                peak_seen = max(peak_seen or 0, int(peak))
             events = flat_counters(read_text(group / "cgroup.events"))
             if events is None or events.get("populated") == 0:
                 break
@@ -3890,17 +3983,20 @@ def start_and_accept(
         outer["service_observed_seconds"] = round(end_elapsed - start_elapsed, 3)
         outer["max_procs_seen"] = seen
         outer["max_oom_kill_seen"] = oom_seen
+        # Diagnostic: the last value sampled while the cgroup existed, not the final
+        # peak. The limit itself is MemoryMax, enforced by the kernel.
+        outer["service_memory_peak_sampled"] = peak_seen
 
         def left() -> float:
             """Seconds of the accept budget that remain (never below one second)."""
             return max(ACCEPT_WALL_LIMIT - (elapsed() - end_elapsed), 1.0)
 
-        properties = systemd.show(service, timeout=min(10.0, left()))
-        group = start_group  # never a path rebuilt from a changed or missing property
-        snapshot = cgroup_snapshot(group) if group and group.is_dir() else None
-        outer["service_memory_peak"] = (
-            None if snapshot is None else snapshot["memory_peak"]
+        properties, outer["end_state_in_time"] = await_end_state(
+            lambda timeout: systemd.show(service, timeout=timeout), elapsed, end_elapsed
         )
+        outer["end_state_seconds"] = round(elapsed() - end_elapsed, 3)
+        group = start_group  # never a path rebuilt from a changed or missing property
+        service_group = service_cgroup_state(group)
         cap_after = cap_slice_snapshot(cap_slice_dir())
         stop_code = systemd.stop(service, min(20.0, left()))
         after_stop = systemd.show(
@@ -3910,7 +4006,7 @@ def start_and_accept(
             "stop_exit": stop_code,
             "unit_inactive": after_stop.get("ActiveState") == "inactive",
             "group_known": group is not None,
-            "cgroup_dir_exists": None if group is None else group.is_dir(),
+            "cgroup_dir_exists": None if group is None else cgroup_exists(group),
             "procs_after": None,
             "populated_after": None,
         }
@@ -3934,7 +4030,7 @@ def start_and_accept(
             plan=plan,
             plan_sha256=plan_sha256,
             properties=properties,
-            cgroup=snapshot,
+            cgroup=service_group,
             stop_code=stop_code,
             after_stop=after_stop,
             files=files,
@@ -3944,6 +4040,7 @@ def start_and_accept(
             recovery=recovery,
             evidence_check=evidence_check,
             cap_slice=cap_after,
+            slice_events=slice_events_delta(cap_before, cap_after),
         )
         # Parsing, the coverage re-validation and building the record are inside the
         # measurement: it is taken after evaluate_acceptance returns and judged again.
@@ -4235,9 +4332,6 @@ _SYSTEMD_END = frozenset(
 )
 _KILLED = _SYSTEMD_END | {
     "timestamps_unreadable",
-    "cgroup_unreadable",
-    "memory_events_nonzero_or_unreadable",
-    "memory_peak_over_or_unreadable",
     "stdout_unreadable_or_over",
 }
 # The only reasons an expected-failure probe may carry. Anything else (settings,
@@ -4251,7 +4345,7 @@ PROBE_ALLOWED_REASONS = {
     "late_exit": frozenset(("main_runtime_over_limit", "service_wall_over_limit")),
     "runtime_timeout": _KILLED,
     "launcher_kill": _KILLED,
-    "oom": _KILLED,
+    "oom": _KILLED | {"memory_events_nonzero"},
     "stdout_fsize": _KILLED,
 }
 
@@ -4391,15 +4485,18 @@ def probe_expectation(probe: str, acceptance: dict) -> bool:
             and outer["max_procs_seen"] >= 3
         )
     if probe == "oom":
-        events = (acceptance.get("cgroup") or {}).get("memory_events") or {}
-        sampled = outer.get("max_oom_kill_seen")
+        events = acceptance.get("slice_memory_events") or {}
+        # The kernel's own count is the required cause. systemd names it `oom-kill` only
+        # if it reads the (rate-limited) event before the launcher's SIGCHLD; otherwise
+        # the same group kill is shown as signal 9.
         return (
-            result == "oom-kill"
-            and _frames_reached_run(acceptance)
-            and (
-                (type(events.get("oom_kill")) is int and events["oom_kill"] >= 1)
-                or (type(sampled) is int and sampled >= 1)
+            (
+                result == "oom-kill"
+                or (result == "signal" and systemd_value.get("exec_main_status") == "9")
             )
+            and _frames_reached_run(acceptance)
+            and type(events.get("oom_kill")) is int
+            and events["oom_kill"] >= 1
         )
     if probe == "stdout_fsize":
         out = acceptance.get("stdout") or {}
@@ -4504,7 +4601,7 @@ def command_rehearse(arguments) -> int:
                     "result": acceptance["systemd"]["result"],
                     "cpu_usage_nsec": acceptance["systemd"].get("cpu_usage_nsec"),
                     "main_runtime_usec": acceptance["systemd"].get("main_runtime_usec"),
-                    "memory_peak": (acceptance.get("cgroup") or {}).get("memory_peak"),
+                    "slice_memory_events": acceptance.get("slice_memory_events"),
                     "outer": acceptance.get("outer"),
                 }
             )

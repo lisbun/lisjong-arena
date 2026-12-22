@@ -9,10 +9,12 @@ through the launcher's readback, so the two schemas cannot drift apart unnoticed
 import base64
 import copy
 import dataclasses
+import errno
 import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1153,6 +1155,8 @@ GOOD_CAP = {
     "cpu_max": launch.CPU_MAX,
     "pids_max": str(launch.CAP_TASKS),
     "memory_peak": 600 * launch.MIB,
+    "memory_swap_peak": 0,
+    "memory_events": dict.fromkeys(launch.EVENT_KEYS, 0),
 }
 
 
@@ -1163,6 +1167,11 @@ def _properties(limits: launch.Limits) -> dict:
         840_000_000: "14min",
         30_000_000: "30s",
         10_000_000: "10s",
+        2_000_000: "2s",
+        5_000_000: "5s",
+        20_000_000: "20s",
+        40_000_000: "40s",
+        60_000_000: "1min",
     }
     properties = {}
     for name, value in launch.expected_settings(limits).items():
@@ -1187,18 +1196,24 @@ def _properties(limits: launch.Limits) -> dict:
     return properties
 
 
-def _cgroup(limits: launch.Limits) -> dict:
-    return {
-        "memory_max": str(limits.memory_max),
-        "memory_swap_max": "0",
-        "cpu_max": launch.CPU_MAX,
-        "pids_max": str(limits.tasks_max),
-        "memory_peak": 300 * launch.MIB,
-        "memory_swap_peak": 0,
-        "memory_events": {key: 0 for key in launch.EVENT_KEYS},
-        "cpu_usage_usec": 200_000_000,
-        "procs": [],
-        "populated": 0,
+GONE_CGROUP = {"exists": False, "procs": None, "populated": None}
+NO_EVENTS = dict.fromkeys(launch.EVENT_KEYS, 0)
+UNKNOWN_EVENTS = "unknown"  # missing or decreasing: slice_events_delta -> None
+
+
+def _ended(limits: launch.Limits, *, result="success", code="1", status="0", runtime=1):
+    """What systemd shows once the unit ended: its cgroup is already released."""
+    return _properties(limits) | {
+        "ActiveState": "active" if result == "success" else "failed",
+        "SubState": "exited" if result == "success" else "failed",
+        "Result": result,
+        "ExecMainCode": code,
+        "ExecMainStatus": status,
+        "ControlGroup": "",
+        "InactiveExitTimestampMonotonic": "1000000",
+        "ExecMainStartTimestampMonotonic": "1000000",
+        "ExecMainExitTimestampMonotonic": str(1_000_000 + int(runtime * 1e6)),
+        "CPUUsageNSec": "1000000000",
     }
 
 
@@ -1231,12 +1246,14 @@ class AcceptanceTests(unittest.TestCase):
         evidence=None,
         cap=None,
         recovery="default",
+        events="default",
     ):
         values = {
             "plan": self.plan,
             "plan_sha256": self.sha,
             "properties": properties or _properties(self.limits),
-            "cgroup": _cgroup(self.limits) if cgroup == "default" else cgroup,
+            "cgroup": GONE_CGROUP if cgroup == "default" else cgroup,
+            "slice_events": NO_EVENTS if events == "default" else events,
             "stop_code": stop_code,
             "after_stop": {"LoadState": "not-found", "ActiveState": "inactive"},
             "files": files or list(launch.EVIDENCE_FILES),
@@ -1252,6 +1269,7 @@ class AcceptanceTests(unittest.TestCase):
                 "clock_ok": True,
                 "start_control_group": "/user.slice/hb02-launch.service",
                 "start_invocation": INVOCATION,
+                "end_state_in_time": True,
             },
             "cap_slice": GOOD_CAP if cap is None else cap,
             "recovery": GOOD_RECOVERY if recovery == "default" else recovery,
@@ -1336,28 +1354,24 @@ class AcceptanceTests(unittest.TestCase):
                 self.assertIn(reason, acceptance["reasons"])
 
     def test_cgroup_and_file_failures_are_invalid(self) -> None:
-        def cgroup(**change):
-            return _cgroup(self.limits) | change
-
+        left = {"exists": True, "procs": [42], "populated": 1}
         cases = [
             ({"cgroup": None}, "cgroup_unreadable"),
-            ({"cgroup": cgroup(procs=[42], populated=1)}, "processes_remain"),
-            (
-                {
-                    "cgroup": cgroup(
-                        memory_events={
-                            **{k: 0 for k in launch.EVENT_KEYS},
-                            "oom_kill": 1,
-                        }
-                    )
-                },
-                "memory_events_nonzero_or_unreadable",
+            ({"cgroup": left}, "processes_remain"),
+            ({"cgroup": left | {"procs": None}}, "processes_remain"),
+            ({"events": None}, "memory_events_unknown"),
+            *(
+                ({"events": NO_EVENTS | {k: 1}}, "memory_events_nonzero")
+                for k in launch.EVENT_KEYS
             ),
             (
-                {"cgroup": cgroup(memory_swap_peak=None)},
-                "swap_peak_nonzero_or_unreadable",
+                {"cap": GOOD_CAP | {"memory_swap_peak": None}},
+                "cap_slice_swap_used_or_unreadable",
             ),
-            ({"cgroup": cgroup(memory_peak=None)}, "memory_peak_over_or_unreadable"),
+            (
+                {"cap": GOOD_CAP | {"memory_swap_peak": 4096}},
+                "cap_slice_swap_used_or_unreadable",
+            ),
             ({"files": [*launch.EVIDENCE_FILES, "extra"]}, "evidence_files_unexpected"),
             ({"stop_code": 1}, "unit_stop_failed"),
             (
@@ -1414,6 +1428,46 @@ class AcceptanceTests(unittest.TestCase):
                 acceptance = self._evaluate(**change)
                 self.assertEqual(acceptance["verdict"], "INVALID")
                 self.assertIn(reason, acceptance["reasons"])
+
+    def test_a_released_cgroup_is_accepted_only_when_it_is_really_gone(self) -> None:
+        # #647 comment 7952018524: systemd v255 removes the empty cgroup at `exited`.
+        released = _properties(self.limits) | {"ControlGroup": ""}
+        empty = {"exists": True, "procs": [], "populated": 0}
+        accepted = self._evaluate(properties=released)
+        self.assertEqual(accepted["verdict"], "ACCEPTED", accepted["reasons"])
+        self.assertEqual(self._evaluate(cgroup=empty)["verdict"], "ACCEPTED")
+        for name, change in {
+            "released_but_dir_exists": {"properties": released, "cgroup": empty},
+            "released_and_path_unknown": {"properties": released, "cgroup": None},
+            "other_group": {
+                "properties": released | {"ControlGroup": "/elsewhere.service"}
+            },
+        }.items():
+            with self.subTest(name=name):
+                reasons = self._evaluate(**change)["reasons"]
+                self.assertIn("control_group_changed", reasons)
+
+    def test_slice_events_are_a_difference_and_unknown_is_not_zero(self) -> None:
+        def snapshot(**events):
+            return GOOD_CAP | {"memory_events": NO_EVENTS | events}
+
+        # events of an earlier probe do not count, its own do
+        self.assertEqual(
+            launch.slice_events_delta(snapshot(oom_kill=3), snapshot(oom_kill=3)),
+            NO_EVENTS,
+        )
+        self.assertEqual(
+            launch.slice_events_delta(snapshot(max=1), snapshot(max=4, oom_kill=1)),
+            NO_EVENTS | {"max": 3, "oom_kill": 1},
+        )
+        for before, after in (
+            (None, snapshot()),
+            (snapshot(), None),
+            (snapshot(), GOOD_CAP | {"memory_events": None}),
+            (snapshot(), snapshot(oom=None)),
+            (snapshot(oom_kill=2), snapshot(oom_kill=1)),
+        ):
+            self.assertIsNone(launch.slice_events_delta(before, after))
 
     def test_records_must_agree_with_systemd_and_the_independent_readback(self) -> None:
         cases = {
@@ -1659,6 +1713,8 @@ class FakeSystemd(launch.Systemd):
         self.started = 0
         self.stopped = 0
         self.plan = None
+        self.shows = 0
+        self.running_shows = 0  # final reads that still say `running`
 
     def run(self, argv, timeout):
         if argv[0] == "systemd-run":
@@ -1671,6 +1727,7 @@ class FakeSystemd(launch.Systemd):
             group = self.cgroup_root / "hb02-launch.service"
             group.mkdir(parents=True)
             limits = launch.plan_limits(self.plan)
+            self.shows = 0
             files = {
                 "cgroup.events": "populated 0\nfrozen 0\n",
                 "cgroup.procs": "",
@@ -1700,6 +1757,15 @@ class FakeSystemd(launch.Systemd):
             "ExecMainStatus": self.status,
             "ControlGroup": "/hb02-launch.service",
         }
+        self.shows += 1
+        if self.shows > 1:  # after the start readback
+            if self.shows <= 1 + self.running_shows:
+                properties["SubState"] = "running"
+            else:
+                shutil.rmtree(
+                    self.cgroup_root / "hb02-launch.service", ignore_errors=True
+                )
+                properties["ControlGroup"] = ""
         return {name: properties.get(name, "") for name in names}
 
     def cgroup(self, control_group):
@@ -1798,6 +1864,127 @@ class StartAndAcceptTests(unittest.TestCase):
         self.assertFalse(done["late"])
         self.assertEqual(done["acceptance_sha256"], hashlib.sha256(stored).hexdigest())
         self.assertEqual(done["verdict_written"], "ACCEPTED")
+
+    def test_the_released_cgroup_of_a_finished_service_is_accepted(self) -> None:
+        systemd = self._systemd()
+        acceptance = launch.start_and_accept(self.data, self.sha, systemd)
+        self.assertEqual(acceptance["verdict"], "ACCEPTED", acceptance["reasons"])
+        self.assertEqual(acceptance["cgroup"], GONE_CGROUP)
+        self.assertEqual(acceptance["slice_memory_events"], NO_EVENTS)
+        self.assertEqual(
+            acceptance["outer"]["service_memory_peak_sampled"], 300 * launch.MIB
+        )
+
+    def test_the_end_state_is_awaited_for_a_bounded_time(self) -> None:
+        systemd = self._systemd()
+        systemd.running_shows = 2
+        with mock.patch.object(launch, "SETTLE_TICK", 0.01):
+            acceptance = launch.start_and_accept(self.data, self.sha, systemd)
+        self.assertEqual(acceptance["verdict"], "ACCEPTED", acceptance["reasons"])
+
+    def test_a_unit_that_never_ends_is_invalid(self) -> None:
+        systemd = self._systemd()
+        systemd.running_shows = 10**6
+        with (
+            mock.patch.object(launch, "SETTLE_TICK", 0.01),
+            mock.patch.object(launch, "SETTLE_LIMIT", 0.05),
+        ):
+            acceptance = launch.start_and_accept(self.data, self.sha, systemd)
+        self.assertEqual(acceptance["verdict"], "INVALID")
+        self.assertIn("unit_not_exited", acceptance["reasons"])
+        self.assertIn("end_state_late", acceptance["reasons"])
+
+    def test_an_end_state_after_the_limit_is_never_used(self) -> None:
+        running = {"ActiveState": "active", "SubState": "running"}
+        exited = {"ActiveState": "active", "SubState": "exited"}
+        failed = {"ActiveState": "failed", "SubState": "failed"}
+
+        def wait(answers):
+            # answers: (seconds the read takes, what it says); time moves only here
+            now, timeouts, queue = [100.0], [], list(answers)
+
+            def show(timeout):
+                timeouts.append(timeout)
+                took, shown = queue.pop(0)
+                now[0] += took
+                return shown
+
+            def sleep(seconds):
+                self.assertLessEqual(now[0] + seconds, 100.0 + launch.SETTLE_LIMIT)
+                now[0] += seconds
+
+            with mock.patch.object(launch.time, "sleep", sleep):
+                shown, in_time = launch.await_end_state(show, lambda: now[0], 100.0)
+            return shown, in_time, timeouts
+
+        self.assertEqual(wait([(0.1, exited)])[:2], (exited, True))
+        self.assertEqual(wait([(0.1, running), (0.1, failed)])[:2], (failed, True))
+        # the review's case: the loop is entered at 4.8 s, the answer comes at 6 s
+        for late in (exited, failed):
+            shown, in_time, timeouts = wait([(4.8, running), (1.1, late)])
+            self.assertEqual((shown, in_time), (late, False))
+            self.assertAlmostEqual(timeouts[0], launch.SETTLE_LIMIT)
+            self.assertAlmostEqual(timeouts[1], 0.1)
+        self.assertFalse(wait([(6.0, exited)])[1])  # the first read counts too
+        # no time for another read after the pause: none is started
+        self.assertEqual(len(wait([(4.95, running)])[2]), 1)
+        for unknown in ({}, {"ActiveState": "deactivating"}):
+            self.assertFalse(wait([(5.0, unknown)])[1])
+
+    def test_a_late_end_state_makes_the_run_invalid(self) -> None:
+        with mock.patch.object(
+            launch,
+            "await_end_state",
+            side_effect=lambda show, elapsed, started: (show(1.0), False),
+        ):
+            acceptance = launch.start_and_accept(self.data, self.sha, self._systemd())
+        self.assertEqual(acceptance["verdict"], "INVALID")
+        self.assertEqual(acceptance["reasons"], ["end_state_late"])
+
+    def test_only_enoent_means_the_cgroup_is_gone(self) -> None:
+        directory = self.base / "group"
+        directory.mkdir()
+        self.assertIs(launch.cgroup_exists(directory), True)
+        self.assertIs(launch.cgroup_exists(self.base / "absent"), False)
+        plain = self.base / "plain"
+        plain.write_text("")
+        self.assertIsNone(launch.cgroup_exists(plain))
+        self.assertIsNone(launch.cgroup_exists(plain / "below"))  # ENOTDIR
+        self.assertIsNone(launch.service_cgroup_state(plain))
+        real = os.stat
+        for code in (errno.EACCES, errno.EIO):
+            with self.subTest(code=errno.errorcode[code]):
+
+                def stat(path, *args, code=code, **kwargs):
+                    if str(path).endswith("hb02-launch.service"):
+                        raise OSError(code, "denied")
+                    return real(path, *args, **kwargs)
+
+                base = self.base / errno.errorcode[code]
+                base.mkdir(mode=0o700)
+                plan = self.plan | {"evidence_dir": str(base / "launch")}
+                data = launch.canonical(plan)
+                with mock.patch.object(launch.os, "stat", stat):
+                    acceptance = launch.start_and_accept(
+                        data, hashlib.sha256(data).hexdigest(), self._systemd()
+                    )
+                self.assertEqual(acceptance["verdict"], "INVALID")
+                self.assertIsNone(acceptance["cgroup"])
+                self.assertIsNone(acceptance["recovery"]["cgroup_dir_exists"])
+                for reason in (
+                    "cgroup_unreadable",
+                    "control_group_changed",
+                    "recovery_unconfirmed",
+                ):
+                    self.assertIn(reason, acceptance["reasons"])
+
+    def test_an_oom_kill_missed_by_the_sampler_is_still_invalid(self) -> None:
+        after = GOOD_CAP | {"memory_events": NO_EVENTS | {"oom": 1, "oom_kill": 1}}
+        with mock.patch.object(launch, "cap_slice_snapshot", return_value=after):
+            acceptance = launch.start_and_accept(self.data, self.sha, self._systemd())
+        self.assertEqual(acceptance["outer"]["max_oom_kill_seen"], 0)
+        self.assertEqual(acceptance["verdict"], "INVALID")
+        self.assertIn("memory_events_nonzero", acceptance["reasons"])
 
     def test_an_unknown_control_group_at_start_is_never_an_acceptance(self) -> None:
         systemd = self._systemd()
@@ -2029,6 +2216,7 @@ class ServeTests(unittest.TestCase):
         )
         stdout, stderr = io.BytesIO(), io.BytesIO()
         code = launch.serve(arguments, stdout=stdout, stderr=stderr)
+        self.raw, self.plan = stdout.getvalue(), plan
         frames = launch.frame_sequence(launch.parse_frames(stdout.getvalue()))
         return code, frames, json.loads(frames["launch"]), sha
 
@@ -2090,6 +2278,158 @@ class ServeTests(unittest.TestCase):
             (code, record["verdict"], record["stop_reason"]),
             (2, "STOP", "readback_deadline"),
         )
+
+    def _judge(self, probe, stdout, *, marker=None, events=None, outer=None, **ended):
+        """The real acceptance and expectation, with the cgroup released by systemd."""
+        limits = launch.probe_limits(probe)
+        acceptance = launch.evaluate_acceptance(
+            plan=self.plan,
+            plan_sha256=hashlib.sha256(launch.canonical(self.plan)).hexdigest(),
+            properties=_ended(limits, **ended),
+            cgroup=GONE_CGROUP,
+            slice_events=(
+                None if events is UNKNOWN_EVENTS else NO_EVENTS | (events or {})
+            ),
+            stop_code=0,
+            after_stop={"LoadState": "not-found", "ActiveState": "inactive"},
+            files=list(launch.EVIDENCE_FILES),
+            stdout=stdout,
+            stderr_size=0,
+            outer={
+                "start_elapsed": 0.1,
+                "accept_elapsed": 0.1,
+                "cpu_seconds": 0.1,
+                "max_rss_bytes": 37 * launch.MIB,
+                "clock_ok": True,
+                "start_control_group": "/x/hb02-cap.slice/unit.service",
+                "start_invocation": INVOCATION,
+                "end_state_in_time": True,
+            }
+            | (outer or {}),
+            recovery=GOOD_RECOVERY,
+            evidence_check={
+                "latch_ok": True,
+                "plan_ok": True,
+                "stderr": {"bytes": 0, "sha256": "0" * 64},
+                "stderr_marker": marker,
+            },
+            cap_slice=GOOD_CAP,
+        )
+        return launch.probe_expectation(probe, acceptance), acceptance["reasons"]
+
+    def _rejects_foreign_causes(self, probe, stdout, **options) -> None:
+        """An unknown or foreign slice count, or a late end state, fails the probe."""
+        injected = [UNKNOWN_EVENTS]
+        if probe != "oom":  # its own cause raises these counters
+            injected += [{key: 1} for key in launch.EVENT_KEYS]
+        for events in injected:
+            with self.subTest(probe=probe, events=events):
+                changed = options | {"events": events}
+                self.assertFalse(self._judge(probe, stdout, **changed)[0])
+        with self.subTest(probe=probe, end_state="late"):
+            outer = (options.get("outer") or {}) | {"end_state_in_time": False}
+            changed = options | {"outer": outer}
+            self.assertFalse(self._judge(probe, stdout, **changed)[0])
+
+    def _until_run(self) -> bytes:
+        """The stream of a service killed while the run child was working."""
+        kept = b""
+        for kind, payload in launch.parse_frames(self.raw):
+            if kind == "runsum":
+                break
+            kept += launch.encode_frame(kind, payload)
+        return kept
+
+    def test_every_probe_meets_its_expectation_with_a_released_cgroup(self) -> None:
+        # Desk check of all ten probes (#647): real records from serve() where the test
+        # host can produce them, and systemd's view after the cgroup was removed.
+        failed = {"result": "exit-code", "status": "2"}
+        for probe, options in (
+            ("normal", {}),
+            ("hold", {}),
+            ("preflight_stop", failed),
+            ("late_deadline", failed | {"runtime": 5}),
+            ("late_exit", {"runtime": 21.5}),
+        ):
+            with self.subTest(probe=probe):
+                self._serve("normal" if probe == "late_exit" else probe)
+                if probe == "late_exit":
+                    self.plan = self.plan | {"probe": probe}
+                    raw = self._rebind()
+                else:
+                    raw = self.raw
+                met, reasons = self._judge(probe, raw, **options)
+                self.assertTrue(met, reasons)
+                self._rejects_foreign_causes(probe, raw, **options)
+        names = dict.fromkeys(launch.ISOLATION_CHECK_NAMES, True)
+        with (
+            self.subTest(probe="isolation"),
+            mock.patch.object(launch, "isolation_checks", return_value=names),
+        ):
+            self._serve("isolation")
+            met, reasons = self._judge("isolation", self.raw)
+            self.assertTrue(met, reasons)
+            self._rejects_foreign_causes("isolation", self.raw)
+        killed = {
+            "runtime_timeout": {
+                "result": "timeout",
+                "code": "2",
+                "status": "15",
+                "runtime": 20,
+                "outer": {"service_observed_seconds": 20.2},
+            },
+            "launcher_kill": {
+                "result": "signal",
+                "code": "2",
+                "status": "9",
+                "outer": {"max_procs_seen": 3},
+            },
+            "oom": {
+                "result": "oom-kill",
+                "code": "2",
+                "status": "9",
+                "events": {"max": 40, "oom": 1, "oom_kill": 3, "oom_group_kill": 1},
+            },
+        }
+        for probe, options in killed.items():
+            with self.subTest(probe=probe):
+                self._serve("normal")
+                self.plan = self.plan | {"probe": probe}
+                self.raw = self._rebind()
+                met, reasons = self._judge(probe, self._until_run(), **options)
+                self.assertTrue(met, reasons)
+                self._rejects_foreign_causes(probe, self._until_run(), **options)
+                if probe == "oom":  # the slice counters are the required evidence
+                    options = options | {"events": {}}
+                    self.assertFalse(
+                        self._judge(probe, self._until_run(), **options)[0]
+                    )
+        with self.subTest(probe="stdout_fsize"):
+            limits = launch.probe_limits("stdout_fsize")
+            self.plan = self.plan | {"probe": "stdout_fsize"}
+            begin = self._rebind(only_begin=True)
+            filled = begin + bytes(limits.fsize - len(begin))
+            options = failed | {"marker": "stdout_fsize_efbig"}
+            met, reasons = self._judge("stdout_fsize", filled, **options)
+            self.assertTrue(met, reasons)
+            self._rejects_foreign_causes("stdout_fsize", filled, **options)
+
+    def _rebind(self, *, only_begin: bool = False) -> bytes:
+        """The recorded stream re-labelled for another probe's plan."""
+        limits = launch.probe_limits(self.plan["probe"])
+        self.plan = self.plan | {"limits": limits.to_value()}
+        sha = hashlib.sha256(launch.canonical(self.plan)).hexdigest()
+        stream = b""
+        for kind, payload in launch.parse_frames(self.raw):
+            if kind in ("begin", "launch"):
+                document = json.loads(payload) | {"plan_sha256": sha}
+                if "probe" in document:
+                    document["probe"] = self.plan["probe"]
+                payload = launch.canonical(document)
+            stream += launch.encode_frame(kind, payload)
+            if only_begin:
+                break
+        return stream
 
 
 class FakeRunnerTests(unittest.TestCase):
@@ -2154,6 +2494,7 @@ class AcceptanceBudgetTests(unittest.TestCase):
                     "clock_ok": True,
                     "start_control_group": "/user.slice/hb02-launch.service",
                     "start_invocation": INVOCATION,
+                    "end_state_in_time": True,
                 } | change
                 self.assertIn(reason, self._evaluate(outer=outer)["reasons"])
 
@@ -2367,7 +2708,7 @@ class ProbeExpectationTests(unittest.TestCase):
         if probe == "oom":
             return base | {
                 "systemd": {"result": "oom-kill"},
-                "outer": {"max_oom_kill_seen": 1},
+                "slice_memory_events": NO_EVENTS | {"oom_kill": 1},
             }
         return base | {
             "stdout": {"bytes": limits.fsize},
@@ -2462,7 +2803,12 @@ class ProbeExpectationTests(unittest.TestCase):
                 },
             )
         )
-        self.assertFalse(broken("oom", outer={}))
+        self.assertFalse(broken("oom", slice_memory_events=None))
+        # the same kill, seen by systemd as the launcher's signal first
+        killed = {"result": "signal", "exec_main_status": "9"}
+        self.assertTrue(broken("oom", systemd=killed))
+        self.assertFalse(broken("oom", systemd=killed, slice_memory_events=NO_EVENTS))
+        self.assertFalse(broken("oom", systemd=killed | {"exec_main_status": "15"}))
         self.assertFalse(broken("stdout_fsize", evidence={"stderr_marker": None}))
         self.assertFalse(
             broken(
@@ -2479,12 +2825,10 @@ class ProbeExpectationTests(unittest.TestCase):
         self.assertFalse(
             broken(
                 "oom",
-                cgroup={"memory_events": {"oom_kill": 0}},
-                outer={"max_oom_kill_seen": 0},
+                slice_memory_events=NO_EVENTS,
+                outer={"max_oom_kill_seen": 1},
             )
         )
-        # an event seen only by the sampler is evidence too, a zero everywhere is not
-        self.assertTrue(broken("oom", cgroup={"memory_events": {"oom_kill": 0}}))
         self.assertFalse(broken("late_deadline", launch={"stop_reason": "deadline"}))
         self.assertFalse(
             broken("late_exit", launch={"verdict": "PASS", "elapsed_at_record": 99.0})
@@ -2662,6 +3006,8 @@ class CapSliceTests(unittest.TestCase):
             "cpu.max": launch.CPU_MAX,
             "pids.max": str(launch.CAP_TASKS),
             "memory.peak": "1000",
+            "memory.swap.peak": "0",
+            "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 2\noom_group_kill 0\n",
         }.items():
             (base / name).write_text(text)
         shown = {
@@ -2675,7 +3021,9 @@ class CapSliceTests(unittest.TestCase):
         with (
             mock.patch.object(launch, "cap_slice_dir", return_value=base),
         ):
-            self.assertEqual(launch.verify_cap_slice(systemd)["memory_peak"], 1000)
+            snapshot = launch.verify_cap_slice(systemd)
+            self.assertEqual(snapshot["memory_peak"], 1000)
+            self.assertEqual(snapshot["memory_events"]["oom_kill"], 2)
             (base / "memory.max").write_text("max")
             self.assertEqual(
                 _stop(self, launch.verify_cap_slice, systemd), "cap_slice_limits_wrong"
@@ -2886,6 +3234,7 @@ class BudgetTests(unittest.TestCase):
             "clock_ok": True,
             "start_control_group": "/user.slice/hb02-launch.service",
             "start_invocation": INVOCATION,
+            "end_state_in_time": True,
         }
         return outer | change
 
