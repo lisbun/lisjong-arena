@@ -18,9 +18,10 @@
   - 形式：`HB02 <kind> <length> <sha256>\n<payload>\n`
   - 順序：begin → event* → preflight → runsum → run → launch
   - accept側は、全byteが完全なframeに属することと、この順序を照合します。
-- **受理（accept）はserviceの外**：`start`は、`--remain-after-exit`でserviceを起動します。launcherが終わった後もunitとcgroupが残るので、`start`はそのまま次の値を読みます（unitのGC対策）。
+- **受理（accept）はserviceの外**：`start`は、`--remain-after-exit`でserviceを起動します。launcherが終わった後もunitは残るので、`start`はそのまま次の値を読みます（unitのGC対策）。serviceのcgroupは、終了と同時にsystemdが削除するので、証拠に使いません。
   - systemdの値：`Result`、終了status、timestamp、`CPUUsageNSec`、実効設定
-  - cgroupの値：`memory.peak`、`memory.swap.peak`、`memory.events`、`cpu.stat`、`cgroup.procs`
+  - 共有cap slice（`hb02-cap.slice`）の値：`memory.peak`、`memory.swap.peak`、`memory.events`（起動前との差分）、実効上限
+  - serviceのcgroupが消えたこと（または空であること）
   - そのうえで、preflightとrunの出力を自分で検証し直し、launcherの判定と比べます。最後にunitを止め、`acceptance.json`を書きます。
 
 ## コマンド
@@ -58,7 +59,7 @@ python -I -B $L/launcher/scripts/hb0_647_launch.py rehearse \
 | launcherの内部期限 | identity 90秒、preflight 120秒、run 600秒、readback 800秒、自己停止 820秒 | 起点は、launcherの最初の`CLOCK_MONOTONIC_RAW`。等号を含めて超過とする |
 | CPU | serviceは`CPUQuota=100%`で、受理条件は`CPUUsageNSec`≦850秒。外側（start・accept）は自身と子の合計で≦10秒 | systemd、`RLIMIT_CPU`（15秒）、getrusage |
 | memory | serviceは`MemoryMax=1920M`、外側は`RLIMIT_DATA` 64 MiB、各子は32 MiB（補助）。2 GiBの実効上限は共有cap slice（kernel）が課す | systemd、rlimit |
-| swap | `MemorySwapMax=0`。`memory.swap.peak`=0を、開始前と受理時に確認する | systemd、cgroup |
+| swap | `MemorySwapMax=0`。`memory.swap.peak`=0を、service内で開始前に、cap sliceで開始前と受理時に確認する | systemd、cgroup |
 | process | `TasksMax=32` | systemd |
 | 外側の時間 | latchと起動まで30秒、serviceの終了から`acceptance.json`まで30秒 | 外側のRAW時計 |
 | 永続disk | stdout・stderrが各48 MiB（`LimitFSIZE`）、latch・plan・acceptanceが各1 MiB以下。合計は約100 MiB（acceptance.done.jsonを含む。小fileの上限を実際に適用） | kernel、作成時の検査 |
@@ -66,7 +67,7 @@ python -I -B $L/launcher/scripts/hb0_647_launch.py rehearse \
 | tmpfs | `/srv` 40 MiB、`/tmp` 16 MiB（memoryとして計上される） | systemd |
 | run出力 | 16 MiB以下。adapterの上限64 MiBより厳しい。超えたらSTOP | launcher |
 | byte予算 | runは`--run-byte-limit 25165824`（24 MiB）。preflightはadapterの16 MiB | adapter |
-| network | `PrivateNetwork=yes`、`RestrictAddressFamilies=none` | systemd |
+| network | `PrivateNetwork=yes`、`RestrictAddressFamilies=`（空の許可リスト＝全拒否） | systemd |
 | 開始前 | AC電源、空き3 GiB以上、unitが未load | `start` |
 
 - 全工程の合計は、設定の上ではwall 910秒以下（30＋850＋30）、CPU 860秒以下（850＋10）です。従来の1,800秒・900 CPU秒の内側に収まります。
@@ -105,11 +106,10 @@ python -I -B $L/launcher/scripts/hb0_647_launch.py rehearse \
   - `CPUUsageNSec`が850秒以下
   - 実効設定が期待値と一致
 - cgroupの値
-  - 残processが0
-  - `memory.events`のmax・oom・oom_kill・oom_group_killがすべて0
-  - `memory.peak`が上限以下
-  - `memory.swap.peak`が0
-  - limitの値が期待どおり
+  - serviceのcgroupが消えている、または残processが0
+  - cap sliceの`memory.events`（配下の全cgroupを含む）のmax・oom・oom_kill・oom_group_killが、起動前からすべて増えていない。読めない、または減った場合は不明としてINVALID
+  - cap sliceの`memory.peak`が2 GiB以下、`memory.swap.peak`が0、limitの値が期待どおり
+  - service自身のlimitは、入力を読む前にservice内で照合した記録（`limits_live_before_input`）と、`systemctl show`の実効設定で確かめる
 - 証拠file：dirの中身が4 fileだけで、stdout・stderrが上限以下
 - 外側：時間・CPU・memory・時計
 - 記録の照合
@@ -154,12 +154,12 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 ## 設計（v1.2）からの差と理由
 
 - **`MemoryMax`は1920M**（v1.2では2G）：外側の`start`・acceptと合わせて2 GiBに収めるためです（設計レビューの「重なる場合も全体RAM2 GiB」）。
-- **`--remain-after-exit`**：成功したtransient unitは、参照が無くなるとGCされます（設計レビューの注意）。終了後もunitとcgroupを残し、同じ`start`の手順の中で、期限内に読みます。設計レビューの「同一のstart/accept手順から即時受理」に当たります。
+- **`--remain-after-exit`**：成功したtransient unitは、参照が無くなるとGCされます（設計レビューの注意）。終了後もunitを残し、同じ`start`の手順の中で、期限内に読みます（cgroupは残りません）。設計レビューの「同一のstart/accept手順から即時受理」に当たります。
   - 残processがあると、`populated`が0になりません。その場合は`RuntimeMaxSec`まで待った後、INVALIDになります。
 - **acceptは`start`の後半**：別コマンドにすると、unitの保持と時間の管理が分かれるためです。
 - **`runsum` frame**：runのstdoutの要約もframeに残し、acceptが独立に再検証できるようにしました。
 - **HOLDもexit 0**：HOLDは正当な結果なので、systemdの終了証拠を残し、受理の値をHOLDにします。
-- **`RestrictAddressFamilies=none`を追加**：socketを作れなくし、host socketの利用を能力として断ちます（設計レビューのR2「read-only mountはUNIX socket通信を禁止しない」）。
+- **`RestrictAddressFamilies=`（空）を追加**：socketを作れなくし、host socketの利用を能力として断ちます（設計レビューのR2「read-only mountはUNIX socket通信を禁止しない」）。
 - **原本dirに`ReadOnlyPaths`を付けない**：`ProtectSystem=strict`で既に読み取り専用です。rehearsalに無いpropertyを本番だけに足さないためです。
 - **`check`は原本dirを受け付けない**：第一承認の「check/rehearseに実manifest・原本を渡さない」に従います。
 
@@ -199,7 +199,7 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
   - `acceptance.json`だけは成功の証拠ではありません。最終の測定は書込み後に取り、`acceptance.done.json`（受理ファイルのsha256、最終counter、late判定）が最後に書かれます。`start`は、done markerの判定を含む結果を返します。
 - **R4：回収と固有原因**
   - 回収の証拠は、開始時に取ったcgroupだけです。不明（pathなし）はFAILで、正常・hold・isolationにも適用します。
-  - `frames`はpreflightの内容を再検証し、run開始のphase eventを要求します。`oom`はsliceのsampleまたはcgroupのoom_killを、`stdout_fsize`はstderrの固有marker（`stdout_fsize_efbig`）を要求します。
+  - `frames`はpreflightの内容を再検証し、run開始のphase eventを要求します。`oom`はcap sliceの`oom_kill`の差分を、`stdout_fsize`はstderrの固有marker（`stdout_fsize_efbig`）を要求します。
 - **R5：語彙と型**
   - strataの各次元の値は、adapterの表（座席・巡目帯・待ち種別・立直状態など）で固定しました。必須mapは、実adapter出力と同じ形のキーと整数を要求します。
   - 選択・identity・audit・exit codeの比較は、型まで含めて厳密です。
@@ -213,7 +213,6 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
   - `LimitFSIZE`のEFBIG
   - `systemctl show`の出力形式
   - 失敗したunitの`CPUUsageNSec`
-  - `exited`状態のcgroupが残ること
 - 実データでの完走、提供率、時間、memory。rehearsalの性能は、実Pilotで完走することの証明ではありません。
 
 
@@ -259,3 +258,39 @@ rehearsalの上限：全体でwall 600秒、CPU 300秒（第一承認の10分・
 
 - WSLのkernelで、非特権のuser namespaceの中に新しいsysfsをmountできること（`network_only_lo`は`/sys/class/net`を読む）。cgroupが、その`/sys`の下に引き継がれること。
 - `/mnt/c`（9p）が、読取り専用で再mountされること。systemdは、下位mountの再mountの失敗を無視する。`source_filesystem_read_only`が検査する。
+
+## 合成rehearsal 3回目の結果（#647 comment 7952018524）への対応
+
+最初のprobe（`normal`）で、service自体は成功した（launchはPASS、`Result=success`）。受理は`cgroup_unreadable`と`control_group_changed`でINVALIDになった。systemd v255は、unitが`exited`・`failed`になると空のcgroupを削除し、`ControlGroup`を空にする。「終了後もcgroupが残る」という受理の前提が誤っていた。
+
+受理の証拠を、終了後も残るものに置き換えた（ユーザー承認：#647 comment 7952072740）。上限値と停止線、「不明はINVALID」は変えていない。
+
+| 確認すること | 以前（終了後のservice cgroup） | 現在 |
+|---|---|---|
+| OOM・上限到達 | `memory.events` | cap sliceの`memory.events`の、起動前との差分 |
+| swap | `memory.swap.peak` | cap sliceの`memory.swap.peak`=0 |
+| memoryの上限 | `memory.peak`≦`MemoryMax` | cap sliceの`memory.peak`≦2 GiB。`MemoryMax`はkernelが強制し、到達すれば上の差分に出る |
+| 実効上限 | 各limitのfile | service内の開始前の照合と、`systemctl show`の実効設定 |
+| CPU | `cpu.stat` | `CPUUsageNSec`（systemdが削除の前に保存する） |
+| 残process | `cgroup.procs` | cgroupの消滅、または空 |
+| 同一性 | `ControlGroup`の一致 | 同じ値、またはcgroupの消滅を確認できた場合だけ空を許す。`InvocationID`の一致は必須 |
+
+- serviceのmemory peakは診断値になった。service内の最後の記録（`launch.resources`）と、外側の標本の最大値（`outer.service_memory_peak_sampled`）を残す。終了直前の値は取りこぼしうる。
+- 最後のprocessが消えてから、systemdが終了状態を記録するまでには短い間がある。`start`は最大5秒、0.1秒間隔で`systemctl show`を読み直す（受理の30秒の枠内）。終了状態にならなければINVALID。
+- `acceptance.json`のschemaは`/2`。`cgroup`は終了後の状態（`exists`・`procs`・`populated`）に変わり、`slice_memory_events`を加えた。
+
+全10 probeの期待条件を、systemd v255のソースと照合した（実機では動かしていない）。`tests`の`test_every_probe_meets_its_expectation_with_a_released_cgroup`が、cgroupが消えた状態での期待条件を固定する。
+
+| probe | systemdの終了状態 | 受理の理由（許すもの） |
+|---|---|---|
+| normal・hold・isolation | `exited`、success | なし |
+| preflight_stop・late_deadline | `failed`、exit-code | 終了状態の理由、`records:launch_not_pass` |
+| late_exit | `exited`、success | `main_runtime_over_limit`、`service_wall_over_limit` |
+| runtime_timeout | `failed`、timeout | 終了状態の理由、recordの途中切断 |
+| launcher_kill | `failed`、signal 9 | 同上 |
+| oom | `failed`、oom-kill（またはsignal 9） | 同上と、`memory_events_nonzero_or_unreadable` |
+| stdout_fsize | `failed`、exit-code | 終了状態の理由、recordの途中切断 |
+
+- `oom`の期待条件を1点直した。kernelは`memory.events`の通知を約10 ms間引くので、systemdがlauncherの終了を先に処理すると、`Result`は`oom-kill`ではなく`signal`になる。cap sliceの`oom_kill`の差分が1以上であることを必須とし、`Result`は`oom-kill`、または`signal`かつstatus 9を認める。
+- `oom`で、service内の監視（0.5秒間隔）が上限到達をkillより先に見つけると、launcherが自分で止まり、probeはFAILになる。可能性は低いが、ソースだけでは否定できない。その場合も条件を緩めず、FAILとして報告する。
+- 差分はprobeごとに取るので、`oom`の計数は後のprobeに影響しない。
