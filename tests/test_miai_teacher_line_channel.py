@@ -6,9 +6,13 @@
 
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+from _miai_teacher_fixtures import BrokenAtTheEnd
 
 from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.miai_teacher.line_channel import LineChannel
@@ -25,7 +29,19 @@ def after(seconds: float) -> float:
 
 
 class LineChannelTest(unittest.TestCase):
-    def _open(self, *mode: str, line_bytes=64 * 1024, output_bytes=1024 * 1024):
+    def setUp(self):
+        # 読取りの失敗は、threadの中で消えずに、待つ側へ伝わる
+        hook = mock.patch.object(threading, "excepthook").start()
+        self.addCleanup(mock.patch.stopall)
+        self.addCleanup(hook.assert_not_called)
+
+    def _open(
+        self,
+        *mode: str,
+        line_bytes=64 * 1024,
+        output_bytes=1024 * 1024,
+        broken: str | None = None,
+    ):
         process = subprocess.Popen(
             [sys.executable, "-I", "-S", "-B", str(FAKE_BOT), "0", *mode],
             stdin=subprocess.PIPE,
@@ -33,12 +49,15 @@ class LineChannelTest(unittest.TestCase):
             stderr=subprocess.PIPE,
             bufsize=0,
         )
+        if broken is not None:
+            setattr(process, broken, BrokenAtTheEnd(getattr(process, broken)))
         channel = LineChannel(process, line_bytes=line_bytes, output_bytes=output_bytes)
 
         def cleanup():
             process.kill()
             process.wait()
-            self.assertTrue(channel.close(after(10)))
+            # 異常で止めた後も、出力の終端までは読む。終端を読めなければ、終わりと認めない
+            self.assertIs(channel.close(after(10)), broken is None)
 
         self.addCleanup(cleanup)
         return channel
@@ -118,6 +137,26 @@ class LineChannelTest(unittest.TestCase):
         with self._stops("output_incomplete"):
             channel.finish(after(1.5))
         self.assertFalse(channel.close(time.monotonic()))
+
+    def test_output_that_cannot_be_read_to_its_end_is_rejected(self):
+        """最後の返答まで正しく、終了コードも0だが、終端を読めない場合。"""
+        for broken in ("stdout", "stderr"):
+            with self.subTest(broken=broken):
+                channel = self._open("normal", broken=broken)
+                self.assertEqual(channel.exchange(START, after(10)), NONE)
+                with self._stops(f"output_unreadable: {broken}"):
+                    channel.finish(after(10))
+                self.assertEqual(channel._process.returncode, 0)
+
+    def test_a_reading_failure_during_the_game_reaches_the_waiting_side(self):
+        for broken in ("stdout", "stderr"):
+            with self.subTest(broken=broken):
+                channel = self._open("crash", broken=broken)
+                channel.exchange(START, after(10))
+                started = time.monotonic()
+                with self._stops("(output_unreadable|bot_exited)"):
+                    channel.exchange(OWN_DRAW, after(10))
+                self.assertLess(time.monotonic() - started, 5)
 
     def test_a_process_that_does_not_end_is_rejected(self):
         channel = self._open("deaf")

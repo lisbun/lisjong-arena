@@ -28,6 +28,7 @@ from lisjong_arena.miai_teacher.sandbox import (
     ExternalBot,
     SandboxedBot,
     SandboxLimits,
+    SystemFile,
     content_sha256,
     service_argv,
     verify_files,
@@ -78,8 +79,8 @@ def controllers_available() -> bool:
 
 
 @functools.cache
-def python_files(directory: str) -> tuple[BoundFile, ...]:
-    """偽botを動かすための、小さなPython一式（標準ライブラリと、必要な共有ライブラリ）。"""
+def python_files(directory: str) -> dict[str, tuple]:
+    """偽botを動かすための、小さなPython一式（標準ライブラリと、OSの共有ライブラリ）。"""
     executable = os.path.realpath(sys.executable)
     version = f"python{sys.version_info.major}.{sys.version_info.minor}"
     ignored = ("site-packages", "test", "__pycache__", "idlelib", "tkinter")
@@ -99,25 +100,25 @@ def python_files(directory: str) -> tuple[BoundFile, ...]:
         part for line in listing.splitlines() for part in line.split() if part[0] == "/"
     ]
     libraries = [name for name in libraries if name not in sandbox.SYSTEM_FILES]
-    return (
-        BoundFile.measure(directory, "/bot"),
-        *(BoundFile.measure(library) for library in dict.fromkeys(libraries)),
-    )
+    return {
+        "files": (BoundFile.measure(directory, "/bot/python"),),
+        "system_files": tuple(SystemFile.measure(x) for x in dict.fromkeys(libraries)),
+    }
 
 
 def fake_bot(directory: str, *mode: str, **limits) -> ExternalBot:
     return ExternalBot(
         identity=f"fake-{mode[0]}",
         argv=(
-            "/bot/bin/python3",
+            "/bot/python/bin/python3",
             "-I",
             "-S",
             "-B",
-            "/bot/fake_bot.py",
+            "/bot/python/fake_bot.py",
             "{seat}",
             *mode,
         ),
-        files=python_files(directory),
+        **python_files(directory),
         limits=dataclasses.replace(LIMITS, **limits),
     )
 
@@ -129,6 +130,7 @@ def small_bot(directory: Path, **changes) -> ExternalBot:
         "identity": "small",
         "argv": ("/bot/program", "--seat", "{seat}"),
         "files": (BoundFile.measure(program, "/bot/program"),),
+        "system_files": (),
         "limits": LIMITS,
     }
     return ExternalBot(**{**values, **changes})
@@ -162,6 +164,8 @@ class DescriptionTest(unittest.TestCase):
             "TemporaryFileSystem=/:ro,mode=0755,size=64k",
             "PrivateNetwork=yes",
             "RestrictAddressFamilies=",
+            "UnsetEnvironment=GCONV_PATH GLIBC_TUNABLES LD_AUDIT LD_LIBRARY_PATH "
+            "LD_PRELOAD LOCPATH",
             "NoNewPrivileges=yes",
             "CapabilityBoundingSet=",
             "KillMode=control-group",
@@ -239,14 +243,79 @@ class DescriptionTest(unittest.TestCase):
         with self.assertRaisesRegex(TeacherStop, "bundle_mismatch"):
             verify_files(bot, root)
 
-    def test_programs_of_the_gate_must_belong_to_the_system(self):
-        sandbox.require_system_files()
+    def test_files_outside_the_bot_area_must_belong_to_the_system(self):
+        bot = small_bot(self.directory)
+        sandbox.require_system_files(bot)
         own = self.directory / "sh"
         own.write_bytes(b"")
         own.chmod(0o777)
         with mock.patch.object(sandbox, "SYSTEM_FILES", (str(own),)):
             with self.assertRaisesRegex(TeacherStop, "sandbox_unavailable"):
-                sandbox.require_system_files()
+                sandbox.require_system_files(bot)
+        name = sandbox.SYSTEM_FILES[-1]
+        library = SystemFile("/lib/x86_64-linux-gnu/libm.so.6", "0" * 64)
+        bot = dataclasses.replace(bot, system_files=(library,))
+        for found in (
+            {"st_uid": 1000, "st_mode": 0o100755},
+            {"st_uid": 0, "st_mode": 0o100775},
+            {"st_uid": 0, "st_mode": 0o100757},
+            {"st_uid": 0, "st_mode": 0o040755},
+        ):
+            real = os.stat(name)
+
+            def fake(path, real=real, found=found):
+                return mock.Mock(**found) if path == library.path else real
+
+            with (
+                self.subTest(found=found),
+                mock.patch.object(sandbox.os, "stat", fake),
+                self.assertRaisesRegex(TeacherStop, "libm.so.6 is not system-owned"),
+            ):
+                sandbox.require_system_files(bot)
+
+    def test_nothing_of_the_bot_is_shown_where_the_gate_looks(self):
+        """門番の起動に関わる場所・その親・重なるmountは、起動の前に拒否する。"""
+        good = small_bot(self.directory).files[0]
+        targets = ["/", "/etc", "/etc/ld.so.preload", "/etc/ld.so.cache", "/usr"]
+        targets += ["/usr/bin", "/usr/lib", "/lib", "/lib64", "/lib/x86_64-linux-gnu"]
+        targets += ["/lib/x86_64-linux-gnu/glibc-hwcaps", "/lib/x86_64-linux-gnu/x.so"]
+        targets += ["/opt/bot", "/botx", "/tmp", "/tmp/x", "/sys", "/proc/x"]
+        targets += ["/dev", "/dev/kvm", *sandbox.SYSTEM_FILES]
+        targets += ["/bot", "/bot/program", "/bot/program/inner"]
+        launched = mock.patch.object(sandbox.subprocess, "Popen")
+        with launched as popen:
+            for target in targets:
+                extra = dataclasses.replace(good, target=target)
+                with self.subTest(target=target), self.assertRaises(ValueError):
+                    small_bot(self.directory, files=(good, extra))
+            for path in (
+                "/etc/ld.so.preload",
+                "/bot/x.so",
+                "/lib",
+                "/lib/../etc/ld.so.preload",
+                "/home/user/x.so",
+                "/lib/x86_64-linux-gnu",
+                *sandbox.SYSTEM_FILES,
+            ):
+                library = SystemFile(path, "0" * 64)
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    small_bot(self.directory, system_files=(library,))
+            library = SystemFile("/lib/x86_64-linux-gnu/libm.so.6", "0" * 64)
+            with self.assertRaises(ValueError):
+                small_bot(self.directory, system_files=(library, library))
+        popen.assert_not_called()
+
+    def test_system_files_are_part_of_the_identity(self):
+        library = SystemFile("/lib/x86_64-linux-gnu/libm.so.6", "0" * 64)
+        documents = [
+            small_bot(self.directory, system_files=files).to_document()
+            for files in (
+                (),
+                (library,),
+                (dataclasses.replace(library, sha256="1" * 64),),
+            )
+        ]
+        self.assertEqual(len({json.dumps(x, sort_keys=True) for x in documents}), 3)
 
     def test_directory_digest_covers_names_kinds_links_and_content(self):
         tree = self.directory / "tree"
@@ -273,12 +342,6 @@ class DescriptionTest(unittest.TestCase):
             (dataclasses.replace(good, target="relative"),),
             (dataclasses.replace(good, target="/bot/other"),),
             (good, good),
-            (good, dataclasses.replace(good, target="/tmp/x")),
-            (good, dataclasses.replace(good, target="/sys")),
-            (good, dataclasses.replace(good, target="/proc/x")),
-            (good, dataclasses.replace(good, target="/dev/kvm")),
-            (good, dataclasses.replace(good, target="/usr/bin/env")),
-            (good, dataclasses.replace(good, target="/usr/bin/sh")),
         ):
             with self.subTest(files=files), self.assertRaises(ValueError):
                 small_bot(self.directory, files=files)
@@ -619,7 +682,7 @@ class RealSandboxTest(unittest.TestCase):
         source = Path(temporary.name, "weights")
         source.write_bytes(b"planned")
         bot = dataclasses.replace(
-            bot, files=(*bot.files, BoundFile.measure(source, "/weights"))
+            bot, files=(*bot.files, BoundFile.measure(source, "/bot/weights"))
         )
         with SandboxedBot(bot, 0) as running:
             self.assertEqual(self._exchange(running, START), NONE)
@@ -631,7 +694,7 @@ class RealSandboxTest(unittest.TestCase):
             return original(*arguments)
 
         with mock.patch.object(sandbox, "service_argv", swapped):
-            self._assert_never_started(bot, "bundle_mismatch: /weights")
+            self._assert_never_started(bot, "bundle_mismatch: /bot/weights")
 
     def test_an_unconfirmed_recovery_stops_even_after_a_normal_end(self):
         bot = fake_bot(self.directory, "normal", stop_seconds=2.0)

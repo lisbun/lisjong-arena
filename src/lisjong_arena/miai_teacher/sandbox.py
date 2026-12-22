@@ -10,6 +10,8 @@ Arena（仲介役） --stdin/stdoutのpipe--> systemd-run --user --pipe が作�
 serviceの中：  門番（OSのsh）が1行を待つ --Arenaが検査してから許可--> 同じprocessがbotに切り替わる
 ```
 
+- botのファイルは ``/bot`` の中だけに見せる。その外に見せるのは、rootだけが書けるOSのファイル
+  だけなので、門番の起動にbotのファイルが混ざることはない。
 - **botのコードは、隔離を確かめるまで1つも動かない。** serviceが最初に動かすのはOSのshだけで、
   Arenaはその ``/proc`` とcgroupの値、見えているファイルのSHA-256を外側から読む。1つでも
   合わなければ許可を送らずに止める。systemdは、使えない隔離を警告だけで飛ばす場合がある
@@ -22,6 +24,7 @@ Linux x86_64、systemd 255、cgroup v2を前提にする。rootでは動かさ�
 """
 
 import hashlib
+import itertools
 import os
 import re
 import secrets
@@ -62,6 +65,18 @@ GATE_SCRIPT = (
 SERVICE_ENVIRONMENT = b"LC_ALL=C\0"
 SCRATCH = "/tmp"
 DEVICES = ("/dev/null", "/dev/urandom")
+BOT_AREA = "/bot"
+"""botのファイルを見せる唯一の場所。門番と、OSのloaderは、ここを参照しない。"""
+SYSTEM_LIBRARY_AREAS = ("/lib/", "/lib64/", "/usr/lib/")
+LOADER_VARIABLES = (
+    "GCONV_PATH",
+    "GLIBC_TUNABLES",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "LOCPATH",
+)
+"""user managerの環境から、門番の最初のprocessにも渡さない変数。"""
 MASKED_SYSTEM = "/sys"
 """network namespaceと一緒にmountされる。空のdirectoryを重ねて隠す。"""
 
@@ -104,18 +119,32 @@ _POLL_SECONDS = 0.02
 
 @dataclass(frozen=True, slots=True)
 class BoundFile:
-    """sandboxの中に読取り専用で見せる1つのファイル、またはdirectory。"""
+    """botの1つのファイル、またはdirectory。``/bot`` の中に読取り専用で見せる。"""
 
     source: str
     target: str
     sha256: str
 
     @classmethod
-    def measure(cls, source: str | Path, target: str | None = None) -> "BoundFile":
+    def measure(cls, source: str | Path, target: str) -> "BoundFile":
         real = os.path.realpath(source)
-        return cls(
-            real, str(source) if target is None else target, content_sha256(real)
-        )
+        return cls(real, target, content_sha256(real))
+
+
+@dataclass(frozen=True, slots=True)
+class SystemFile:
+    """botが使うOSの共有ライブラリ。OSと同じ場所に見せ、rootだけが書けることを求める。
+
+    門番からも見える場所に置くので、botのファイルとは分ける。中身は必ずOSのその場所のもので、
+    別の置き場所は指定できない。
+    """
+
+    path: str
+    sha256: str
+
+    @classmethod
+    def measure(cls, path: str) -> "SystemFile":
+        return cls(path, content_sha256(os.path.realpath(path)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,24 +170,26 @@ class ExternalBot:
     identity: str
     argv: tuple[str, ...]
     files: tuple[BoundFile, ...]
+    system_files: tuple[SystemFile, ...]
     limits: SandboxLimits
 
     def __post_init__(self) -> None:
         targets = [item.target for item in self.files]
-        paths = targets + [item.source for item in self.files]
+        system = [item.path for item in self.system_files]
+        paths = [*targets, *system, *(item.source for item in self.files)]
         if any(not _PATH.fullmatch(p) or os.path.normpath(p) != p for p in paths):
             raise ValueError("sandbox paths must be plain, absolute and normalized")
-        if len(set(targets)) != len(targets):
-            raise ValueError("sandbox targets must be unique")
-        if not self.argv or not any(
-            self.argv[0] == t or self.argv[0].startswith(f"{t}/") for t in targets
-        ):
-            raise ValueError("the executable must be one of the bound files")
+        if not all(_inside(target, BOT_AREA) for target in targets):
+            raise ValueError(f"the files of a bot are shown only inside {BOT_AREA}")
+        if not all(path.startswith(SYSTEM_LIBRARY_AREAS) for path in system):
+            raise ValueError("system files must be libraries of the system")
+        shown = [*targets, *system, *SYSTEM_FILES]
+        if any(_inside(a, b) for a, b in itertools.permutations(shown, 2)):
+            raise ValueError("sandbox targets must not repeat or cover each other")
+        if not self.argv or not any(_inside(self.argv[0], t) for t in targets):
+            raise ValueError("the executable must be one of the files of the bot")
         if not all(_ARGUMENT.fullmatch(x.replace("{seat}", "0")) for x in self.argv):
             raise ValueError("bot arguments must be plain text")
-        reserved = (SCRATCH, MASKED_SYSTEM, *SYSTEM_FILES, "/proc", "/dev")
-        if any(t == r or t.startswith(f"{r}/") for t in targets for r in reserved):
-            raise ValueError("a bound file covers a reserved sandbox path")
         if any(value <= 0 for value in asdict(self.limits).values()):
             raise ValueError("every sandbox limit must be positive")
 
@@ -172,7 +203,15 @@ class ExternalBot:
             ],
             "identity": self.identity,
             "limits": asdict(self.limits),
+            "system_files": [
+                asdict(item)
+                for item in sorted(self.system_files, key=lambda item: item.path)
+            ],
         }
+
+
+def _inside(path: str, area: str) -> bool:
+    return path == area or path.startswith(f"{area}/")
 
 
 def content_sha256(path: str | Path) -> str:
@@ -203,23 +242,31 @@ def verify_files(bot: ExternalBot, root: Path) -> None:
     ``root`` は門番の ``/proc/<pid>/root``。元の置き場所ではなく、実際にbindされ、botから
     見えるものを読む。
     """
-    for item in bot.files:
-        if content_sha256(f"{root}{item.target}") != item.sha256:
-            raise TeacherStop("bundle_mismatch", f"{item.target} has another SHA-256")
+    expected = [(item.target, item.sha256) for item in bot.files]
+    expected += [(item.path, item.sha256) for item in bot.system_files]
+    for target, sha256 in expected:
+        if content_sha256(f"{root}{target}") != sha256:
+            raise TeacherStop("bundle_mismatch", f"{target} has another SHA-256")
 
 
-def require_system_files() -> None:
-    for name in SYSTEM_FILES:
+def require_system_files(bot: ExternalBot) -> None:
+    """``/bot`` の外に見せるものが、rootだけが書ける普通のファイルであること。"""
+    for name in (*SYSTEM_FILES, *(item.path for item in bot.system_files)):
         found = os.stat(name)
-        if found.st_uid != 0 or found.st_mode & 0o022:
+        if (
+            not stat.S_ISREG(found.st_mode)
+            or found.st_uid != 0
+            or found.st_mode & 0o022
+        ):
             raise TeacherStop("sandbox_unavailable", f"{name} is not system-owned")
 
 
 def service_argv(bot: ExternalBot, seat: int, unit: str, empty: str) -> list[str]:
     """``systemd-run`` のcommand line。``empty`` は空のdirectory（/sysを隠すため）。"""
     limits = bot.limits
+    system = (*SYSTEM_FILES, *(item.path for item in bot.system_files))
     binds = [
-        *(f"{os.path.realpath(name)}:{name}" for name in SYSTEM_FILES),
+        *(f"{os.path.realpath(name)}:{name}" for name in system),
         *DEVICES,
         f"{empty}:{MASKED_SYSTEM}",
         *(f"{item.source}:{item.target}" for item in bot.files),
@@ -244,6 +291,7 @@ def service_argv(bot: ExternalBot, seat: int, unit: str, empty: str) -> list[str
         "noexec,nosuid,nodev",
         f"BindReadOnlyPaths={' '.join(binds)}",
         f"WorkingDirectory={SCRATCH}",
+        f"UnsetEnvironment={' '.join(LOADER_VARIABLES)}",
         "PrivateNetwork=yes",
         "PrivateIPC=yes",
         "RestrictAddressFamilies=",
@@ -334,6 +382,7 @@ def isolation_problems(process: Path, bot: ExternalBot) -> list[str]:
     writable = {SCRATCH, "/dev/mqueue"}
     expected = {"/", MASKED_SYSTEM, *SYSTEM_FILES, *DEVICES, *writable}
     expected |= {item.target for item in bot.files}
+    expected |= {item.path for item in bot.system_files}
     if set(mounts) != expected:
         difference = ", ".join(sorted(set(mounts) ^ expected))
         problems.append(f"mounts ({difference})")
@@ -410,7 +459,7 @@ class SandboxedBot:
     def _start(self) -> None:
         limits = self._bot.limits
         deadline = time.monotonic() + limits.start_seconds
-        require_system_files()
+        require_system_files(self._bot)
         with tempfile.TemporaryDirectory(prefix="lisjong-teacher-") as empty:
             self._client = subprocess.Popen(
                 service_argv(self._bot, self._seat, self._unit, empty),
@@ -561,6 +610,7 @@ __all__ = [
     "ExternalBot",
     "SandboxLimits",
     "SandboxedBot",
+    "SystemFile",
     "SYSTEM_FILES",
     "content_sha256",
     "group_doubt",

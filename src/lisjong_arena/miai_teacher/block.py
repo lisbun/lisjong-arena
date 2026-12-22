@@ -5,10 +5,13 @@ BlockSpec（実行前に固定） --digest--> すべての記録
 run_block（公開の唯一の入口）
   保存先を作り、実行IDを started.json に固定
   -> 半荘ごとに、終わった時点の記録のdigestを取る
-  -> 一時directoryに書いて読み直し、digestと照合
-  -> 受領記録 receipt.json を書き、result/ として公開
-  途中で止まれば result/ を作らず、stopped.json に理由を残す
+  -> 一時directoryに、受領記録 receipt.json を含めてすべて書き、読み直して照合
+  -> 名前を outcome/ に変えて公開
+  途中で止まれば、理由だけを入れたdirectoryを、同じ名前 outcome/ に変える
 ```
+
+- **結果と停止は、同じ名前 ``outcome/`` を1回だけ取り合う。** 中身のあるdirectoryへの名前の変更は
+  OSが拒むので、先に決まった方だけが残る。両方が残ることも、停止の後に成功を返すこともない。
 
 - roleは **A＝教師、B＝lisjong Policy**。配置表・D・局単位recordの検査は、engine版AABB
   （``heuristic_candidate_engine_aabb``）のものをそのまま使う。
@@ -105,7 +108,7 @@ LAYOUT = replace(
 STARTED_FILENAME = "started.json"
 RECEIPT_FILENAME = "receipt.json"
 STOPPED_FILENAME = "stopped.json"
-RESULT_DIRNAME = "result"
+OUTCOME_DIRNAME = "outcome"
 MANIFEST_FILENAME = "manifest.json"
 SPEC_FILENAME = "spec.json"
 TEACHER_SEATS_FILENAME = "teacher-seats.jsonl"
@@ -442,11 +445,21 @@ def run_block(
         played = [play_hanchan(spec, placement, run_id) for placement in PLACEMENTS]
         return _publish(destination, spec, run_id, played)
     except BaseException as error:
-        write_new_artifact_file(
-            destination / STOPPED_FILENAME,
-            canonical_json_text(_stop_document(spec, run_id, error)),
-        )
+        try:
+            _stop(destination, _stop_document(spec, run_id, error))
+        except OSError:
+            # 先に決まった結果や停止は上書きしない。どちらでも、成功は返さない
+            if not (destination / OUTCOME_DIRNAME).exists():
+                raise
         raise
+
+
+def _stop(destination: Path, document: Mapping) -> None:
+    """停止を確定する。既に結果か停止が決まっていれば ``OSError``。"""
+    with staged_artifact_directory(destination / OUTCOME_DIRNAME) as staging:
+        write_new_artifact_file(
+            staging / STOPPED_FILENAME, canonical_json_text(document)
+        )
 
 
 def _started_text(spec: BlockSpec, run_id: str) -> str:
@@ -485,69 +498,76 @@ def _stop_document(
     }
 
 
-def _require_running(
-    destination: Path, spec: BlockSpec, run_id: str, *, allowed: set[str]
-) -> None:
-    """この実行が始めた保存先で、まだ止まっても終わってもいないこと。"""
-    names = {item.name for item in destination.iterdir()}
-    if STOPPED_FILENAME in names:
-        raise TeacherStop("already_stopped", "the run has stopped")
-    if names - allowed != {STARTED_FILENAME}:
-        raise TeacherStop("destination_in_use", "the run is not the only writer")
+def _require_started(destination: Path, spec: BlockSpec, run_id: str) -> None:
+    """この実行が始めた保存先で、結果も停止もまだ決まっていないこと。"""
+    if {item.name for item in destination.iterdir()} != {STARTED_FILENAME}:
+        raise TeacherStop("already_settled", "the destination is not only started")
     started = (destination / STARTED_FILENAME).read_text(encoding="utf-8")
     if started != _started_text(spec, run_id):
-        raise TeacherStop("destination_in_use", "another run started here")
+        raise TeacherStop("already_settled", "another run started here")
 
 
 def _publish(
     destination: Path, spec: BlockSpec, run_id: str, played: Sequence[PlayedHanchan]
 ) -> VerifiedBlock:
     """``run_block`` だけが使う。保存したbytesを読み直し、検査に通れば公開する。"""
-    _require_running(destination, spec, run_id, allowed=set())
+    _require_started(destination, spec, run_id)
     for item in played:
         # 保存の条件ではなく、対局した時の条件・実行IDと照合する
         if (item.run_id, item.spec_digest) != (run_id, spec.digest):
             raise TeacherStop("foreign_hanchan", "played by another run or spec")
+    outcome = destination / OUTCOME_DIRNAME
+    try:
+        with staged_artifact_directory(outcome) as staging:
+            receipt_sha256 = _write_result(staging, spec, run_id, played)
+            verified = _read_result(staging, spec, run_id, receipt_sha256)
+    except OSError as error:
+        if not outcome.exists():
+            raise
+        raise TeacherStop("already_settled", "the run stopped first") from error
+    return verified
+
+
+def _write_result(
+    root: Path, spec: BlockSpec, run_id: str, played: Sequence[PlayedHanchan]
+) -> str:
+    """結果をすべて書き、受領記録のSHA-256を返す。"""
     rows = [row for item in played for row in item.teacher_seats]
     text = "".join(canonical_line(row) for row in rows)
-    with staged_artifact_directory(destination / RESULT_DIRNAME) as staging:
-        records = write_kyoku_records(
-            staging / RECORDS_DIRNAME,
-            [item.capture for item in played],
-            producer_revision=spec.arena_revision,
-            event_facts_required=True,
-            bindings=spec.bindings,
-            layout=LAYOUT,
-        )
-        write_new_artifact_file(staging / TEACHER_SEATS_FILENAME, text)
-        write_new_artifact_file(
-            staging / SPEC_FILENAME, canonical_json_text(spec.to_document())
-        )
-        manifest_text = canonical_json_text(
-            {
-                "protocol": PROTOCOL_ID,
-                "records_manifest_sha256": records.manifest_sha256,
-                "run_id": run_id,
-                "schema": MANIFEST_SCHEMA,
-                "spec_digest": spec.digest,
-                "teacher_seats": _payload(text.encode("utf-8"), len(rows)),
-            }
-        )
-        write_new_artifact_file(staging / MANIFEST_FILENAME, manifest_text)
-        receipt = {
+    records = write_kyoku_records(
+        root / RECORDS_DIRNAME,
+        [item.capture for item in played],
+        producer_revision=spec.arena_revision,
+        event_facts_required=True,
+        bindings=spec.bindings,
+        layout=LAYOUT,
+    )
+    write_new_artifact_file(root / TEACHER_SEATS_FILENAME, text)
+    write_new_artifact_file(
+        root / SPEC_FILENAME, canonical_json_text(spec.to_document())
+    )
+    manifest_text = canonical_json_text(
+        {
+            "protocol": PROTOCOL_ID,
+            "records_manifest_sha256": records.manifest_sha256,
+            "run_id": run_id,
+            "schema": MANIFEST_SCHEMA,
+            "spec_digest": spec.digest,
+            "teacher_seats": _payload(text.encode("utf-8"), len(rows)),
+        }
+    )
+    write_new_artifact_file(root / MANIFEST_FILENAME, manifest_text)
+    receipt_text = canonical_json_text(
+        {
             "hanchans": [item.digest for item in played],
             "manifest_sha256": sha256_bytes(manifest_text.encode("utf-8")),
             "run_id": run_id,
             "schema": RECEIPT_SCHEMA,
             "spec_digest": spec.digest,
         }
-        receipt_text = canonical_json_text(receipt)
-        verified = _verify_result(
-            staging, spec, receipt, sha256_bytes(receipt_text.encode("utf-8"))
-        )
-        _require_running(destination, spec, run_id, allowed={staging.name})
-        write_new_artifact_file(destination / RECEIPT_FILENAME, receipt_text)
-    return verified
+    )
+    write_new_artifact_file(root / RECEIPT_FILENAME, receipt_text)
+    return sha256_bytes(receipt_text.encode("utf-8"))
 
 
 def _payload(data: bytes, rows: int) -> dict[str, object]:
@@ -579,37 +599,46 @@ def read_block(
     """
     root = Path(path)
     names = {item.name for item in root.iterdir()}
+    _require(names == {STARTED_FILENAME, OUTCOME_DIRNAME}, "unexpected artifact files")
+    started = parse_json_text((root / STARTED_FILENAME).read_text(encoding="utf-8"))
+    _require(
+        type(started) is dict
+        and started.get("schema") == START_SCHEMA
+        and started.get("spec_digest") == spec.digest
+        and type(started.get("run_id")) is str,
+        "another run started here",
+    )
+    return _read_result(root / OUTCOME_DIRNAME, spec, started["run_id"], receipt_sha256)
+
+
+def _read_result(
+    root: Path, spec: BlockSpec, run_id: str, receipt_sha256: str
+) -> VerifiedBlock:
+    names = {item.name for item in root.iterdir()}
     _require(STOPPED_FILENAME not in names, "the run has stopped")
     _require(
-        names == {STARTED_FILENAME, RECEIPT_FILENAME, RESULT_DIRNAME},
-        "unexpected files beside the result",
+        names
+        == {
+            MANIFEST_FILENAME,
+            RECEIPT_FILENAME,
+            RECORDS_DIRNAME,
+            SPEC_FILENAME,
+            TEACHER_SEATS_FILENAME,
+        },
+        "unexpected artifact files",
     )
-    data = (root / RECEIPT_FILENAME).read_bytes()
-    _require(sha256_bytes(data) == receipt_sha256, "the receipt is different")
-    receipt = parse_json_text(data.decode("utf-8"))
-    started = (root / STARTED_FILENAME).read_text(encoding="utf-8")
+    receipt_bytes = (root / RECEIPT_FILENAME).read_bytes()
+    _require(sha256_bytes(receipt_bytes) == receipt_sha256, "the receipt is different")
+    receipt = parse_json_text(receipt_bytes.decode("utf-8"))
     _require(
-        started == _started_text(spec, receipt["run_id"]), "another run started here"
-    )
-    return _verify_result(root / RESULT_DIRNAME, spec, receipt, receipt_sha256)
-
-
-def _verify_result(
-    root: Path, spec: BlockSpec, receipt: Mapping, receipt_sha256: str
-) -> VerifiedBlock:
-    names = {MANIFEST_FILENAME, SPEC_FILENAME, TEACHER_SEATS_FILENAME, RECORDS_DIRNAME}
-    _require(
-        {item.name for item in root.iterdir()} == names, "unexpected artifact files"
+        (receipt["schema"], receipt["spec_digest"], receipt["run_id"])
+        == (RECEIPT_SCHEMA, spec.digest, run_id),
+        "the receipt belongs to another schema, spec or run",
     )
     saved_spec = (root / SPEC_FILENAME).read_text(encoding="utf-8")
     _require(
         saved_spec == canonical_json_text(spec.to_document()), "the spec is different"
     )
-    _require(
-        (receipt["schema"], receipt["spec_digest"]) == (RECEIPT_SCHEMA, spec.digest),
-        "the receipt belongs to another schema or spec",
-    )
-    run_id = receipt["run_id"]
     manifest_bytes = (root / MANIFEST_FILENAME).read_bytes()
     _require(
         sha256_bytes(manifest_bytes) == receipt["manifest_sha256"],

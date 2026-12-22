@@ -8,6 +8,8 @@
 import copy
 import dataclasses
 import json
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -23,6 +25,7 @@ from _miai_teacher_fixtures import (
     BOT,
     MEASURED,
     SPEC,
+    BrokenAtTheEnd,
     InProcessBot,
     PassivePolicy,
 )
@@ -47,10 +50,13 @@ from lisjong_arena.miai_teacher.block import (
     summarize_block,
 )
 from lisjong_arena.miai_teacher.errors import TeacherStop
+from lisjong_arena.miai_teacher.line_channel import LineChannel
 from lisjong_arena.miai_teacher.mjai_stream import WINDS
 
 RUN = "0" * 32
 OTHER_RUN = "1" * 32
+STOPPED_NAMES = {block.STARTED_FILENAME, block.OUTCOME_DIRNAME}
+"""結果と停止は同じ名前を使うので、どちらの場合もこの2つになる。"""
 
 
 def patched(**attributes):
@@ -211,6 +217,42 @@ class PlayHanchanTest(unittest.TestCase):
             )
 
 
+class ChannelBot(InProcessBot):
+    """隔離しない子processの偽bot。やり取りは本物の ``LineChannel`` を通す。"""
+
+    broken = "stdout"
+
+    def __enter__(self):
+        program = Path(__file__).with_name("_miai_teacher_fake_bot.py")
+        self._process = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-B", program, str(self.seat), "normal"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        if self.seat == 1:
+            stream = BrokenAtTheEnd(getattr(self._process, self.broken))
+            setattr(self._process, self.broken, stream)
+        self._channel = LineChannel(
+            self._process, line_bytes=1 << 16, output_bytes=1 << 24
+        )
+        return self
+
+    def __exit__(self, *_exception):
+        self._process.kill()
+        self._process.wait()
+        self._channel.close(time.monotonic() + 10)
+
+    def exchange(self, line, deadline):
+        self.lines.append(line)
+        return self._channel.exchange(line, deadline)
+
+    def finish(self):
+        self._channel.finish(time.monotonic() + 10)
+        self.finished = True
+
+
 class BlockTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -254,14 +296,20 @@ class BlockTest(unittest.TestCase):
         with self.assertRaisesRegex(kinds, message):
             block._publish(destination, spec, run_id, played)
         self.assertEqual(self._names(destination), {block.STARTED_FILENAME})
+        self.assertEqual(self._names(destination.parent), {"block"})
 
     @staticmethod
     def _names(directory):
         return {item.name for item in directory.iterdir()}
 
     def _stops(self, destination=None):
-        path = (destination or self.destination) / block.STOPPED_FILENAME
-        return json.loads(path.read_text(encoding="utf-8"))
+        """停止した保存先には、開始の記録と停止の理由だけがあること。"""
+        destination = destination or self.destination
+        self.assertEqual(self._names(destination), STOPPED_NAMES)
+        outcome = destination / block.OUTCOME_DIRNAME
+        self.assertEqual(self._names(outcome), {block.STOPPED_FILENAME})
+        text = (outcome / block.STOPPED_FILENAME).read_text(encoding="utf-8")
+        return json.loads(text)
 
     def _read(self, written, spec=SPEC):
         return read_block(self.destination, spec, receipt_sha256=written.receipt_sha256)
@@ -272,7 +320,7 @@ class BlockTest(unittest.TestCase):
         self.assertEqual([p.name for p in self.parent.iterdir()], ["block"])
         self.assertEqual(
             self._names(self.destination),
-            {block.STARTED_FILENAME, block.RECEIPT_FILENAME, block.RESULT_DIRNAME},
+            {block.STARTED_FILENAME, block.OUTCOME_DIRNAME},
         )
         self.assertEqual(written.records.bindings.lock_digest, SPEC.digest)
         summary = summarize_block(written)
@@ -305,10 +353,6 @@ class BlockTest(unittest.TestCase):
 
         with self.assertRaises(TeacherStop):
             self._run(play=play)
-        self.assertEqual(
-            self._names(self.destination),
-            {block.STARTED_FILENAME, block.STOPPED_FILENAME},
-        )
         document = self._stops()
         # 元の異常と、その後の回収の失敗を、起きた順に残す
         self.assertEqual(
@@ -321,39 +365,108 @@ class BlockTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self._run()
 
+    def _publish(self):
+        return block._publish(self.destination, SPEC, RUN, self.played)
+
     def test_a_stopped_destination_never_holds_a_result(self):
-        stopped = block.STOPPED_FILENAME
-        # 停止した後の、直接の公開
-        self._start(self.destination)
-        (self.destination / stopped).write_text("{}", encoding="utf-8")
-        with self.assertRaisesRegex(TeacherStop, "already_stopped"):
-            block._publish(self.destination, SPEC, RUN, self.played)
-        self.assertNotIn(block.RESULT_DIRNAME, self._names(self.destination))
+        external = {"reason": "external"}
         for name in ("write_block", "stop_path"):
             self.assertFalse(hasattr(block, name))
 
-        # 一時directoryで検査している間の停止
-        self.destination = self.parent / "staging"
-        verify = block._verify_result
-
-        def stop_meanwhile(*arguments):
-            verified = verify(*arguments)
-            (self.destination / stopped).write_text("{}", encoding="utf-8")
-            return verified
-
+        # 停止した後の、直接の公開
         self._start(self.destination)
-        with patched(_verify_result=stop_meanwhile):
-            with self.assertRaisesRegex(TeacherStop, "already_stopped"):
-                block._publish(self.destination, SPEC, RUN, self.played)
-        self.assertEqual(
-            self._names(self.destination), {block.STARTED_FILENAME, stopped}
-        )
+        block._stop(self.destination, external)
+        with self.assertRaisesRegex(TeacherStop, "already_settled"):
+            self._publish()
+        self.assertEqual(self._stops(), external)
 
-        # 停止記録と結果が併存する保存物
-        self.destination = self.parent / "both"
+        # 公開の途中のどの時点で停止が決まっても、成功を返さず、結果も残さない
+        real_write, real_rename = block.write_new_artifact_file, Path.rename
+        real_read = block._read_result
+        for moment in ("receipt", "verify", "rename"):
+            self.destination = self.parent / moment
+
+            def stop_once():
+                if not (self.destination / block.OUTCOME_DIRNAME).exists():
+                    with (
+                        patched(write_new_artifact_file=real_write),
+                        mock.patch.object(Path, "rename", real_rename),
+                    ):
+                        block._stop(self.destination, external)
+
+            def write(path, text, moment=moment, stop_once=stop_once):
+                if moment == "receipt" and path.name == block.RECEIPT_FILENAME:
+                    stop_once()
+                real_write(path, text)
+
+            def read(*arguments, moment=moment, stop_once=stop_once):
+                verified = real_read(*arguments)
+                if moment == "verify":
+                    stop_once()
+                return verified
+
+            def rename(path, target, moment=moment, stop_once=stop_once):
+                if moment == "rename" and target.name == block.OUTCOME_DIRNAME:
+                    stop_once()
+                return real_rename(path, target)
+
+            self._start(self.destination)
+            with (
+                self.subTest(moment=moment),
+                patched(write_new_artifact_file=write, _read_result=read),
+                mock.patch.object(Path, "rename", rename),
+                self.assertRaisesRegex(TeacherStop, "already_settled"),
+            ):
+                self._publish()
+            self.assertEqual(self._stops(), external)
+
+    def test_output_that_cannot_be_read_to_its_end_publishes_nothing(self):
+        """最後の返答まで正しく終了コードも0だが、出力の終端だけを読めない席がある場合。
+
+        半荘の終わり方だけを見るので、engineの対局は省く。
+        """
+        for broken in ("stdout", "stderr"):
+            self.destination = self.parent / broken
+            InProcessBot.created = []
+            with (
+                self.subTest(broken=broken),
+                mock.patch.object(ChannelBot, "broken", broken),
+                patched(
+                    measure_environment=mock.Mock(return_value=MEASURED),
+                    SandboxedBot=ChannelBot,
+                    run_hanchan=mock.Mock(),
+                    resolve_factory=mock.Mock(return_value=PassivePolicy),
+                ),
+                self.assertRaisesRegex(TeacherStop, f"output_unreadable: {broken}"),
+            ):
+                run_block(self.destination, SPEC, wheel_path=WHEEL_PATH)
+            (stop,) = self._stops()["stops"]
+            self.assertEqual(stop["reason"], "output_unreadable")
+            self.assertEqual(
+                (stop["context"]["placement"], stop["context"]["seat"]), (0, 1)
+            )
+            self.assertEqual([b.finished for b in InProcessBot.created], [True, False])
+            self.assertEqual(InProcessBot.created[1]._process.returncode, 0)
+
+    def test_a_stop_during_a_run_is_kept_and_the_run_does_not_succeed(self):
+        def play(_spec, placement, run_id):
+            if placement == 5:
+                block._stop(self.destination, {"reason": "external"})
+            return again(self.played[placement], run_id)
+
+        with self.assertRaisesRegex(TeacherStop, "already_settled"):
+            self._run(play=play)
+        self.assertEqual(self._stops(), {"reason": "external"})
+
+    def test_a_published_result_cannot_be_stopped_afterwards(self):
         written = self._run()
-        self._read(written)
-        (self.destination / stopped).write_text("{}", encoding="utf-8")
+        with self.assertRaises(OSError):
+            block._stop(self.destination, {"reason": "late"})
+        self.assertEqual(self._read(written), written)
+        self.assertEqual(self._names(self.destination), STOPPED_NAMES)
+        # 手で両方を置いた保存物は読まない
+        outcome = self.destination / block.OUTCOME_DIRNAME
+        (outcome / block.STOPPED_FILENAME).write_text("{}", encoding="utf-8")
         with self.assertRaisesRegex(BlockArtifactError, "the run has stopped"):
             self._read(written)
 
@@ -368,9 +481,9 @@ class BlockTest(unittest.TestCase):
         ):
             with self.assertRaisesRegex(TeacherStop, "another run started here"):
                 block._publish(self.destination, spec, run_id, self.played)
-        block._publish(self.destination, SPEC, RUN, self.played)
-        with self.assertRaisesRegex(TeacherStop, "destination_in_use"):
-            block._publish(self.destination, SPEC, RUN, self.played)
+        self._publish()
+        with self.assertRaisesRegex(TeacherStop, "already_settled"):
+            self._publish()
 
     def test_other_errors_and_other_environments_stop_too(self):
         with self.assertRaises(RuntimeError):
@@ -503,10 +616,10 @@ class BlockTest(unittest.TestCase):
 
     def test_tampered_files_are_rejected_on_read(self):
         written = self._run()
-        result = self.destination / block.RESULT_DIRNAME
+        result = self.destination / block.OUTCOME_DIRNAME
         for path in (
             self.destination / block.STARTED_FILENAME,
-            self.destination / block.RECEIPT_FILENAME,
+            result / block.RECEIPT_FILENAME,
             result / block.MANIFEST_FILENAME,
             result / block.SPEC_FILENAME,
             result / block.TEACHER_SEATS_FILENAME,
@@ -529,7 +642,7 @@ class BlockTest(unittest.TestCase):
     def test_consistently_rewritten_files_are_rejected_on_read(self):
         """値と、保存物の中のhashを、つじつまが合うように全部書き換えた場合。"""
         written = self._run()
-        result = self.destination / block.RESULT_DIRNAME
+        result = self.destination / block.OUTCOME_DIRNAME
         rows = copy.deepcopy(list(written.teacher_seats))
         rows[0]["usage"]["cpu_microseconds"] -= 1
         text = "".join(canonical_line(row) for row in rows)
@@ -548,7 +661,7 @@ class BlockTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(BlockArtifactError, "differs from the receipt"):
             self._read(written)
-        receipt = self.destination / block.RECEIPT_FILENAME
+        receipt = result / block.RECEIPT_FILENAME
         document = json.loads(receipt.read_text(encoding="utf-8"))
         first = written.records.hanchans[0], written.records.event_facts[0]
         digest = block.hanchan_digest(written.run_id, SPEC.digest, *first, rows[:2])

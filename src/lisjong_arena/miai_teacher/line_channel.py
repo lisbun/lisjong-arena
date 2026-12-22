@@ -3,6 +3,8 @@
 - 期限は絶対時刻で、送信・待ち・受信の全体に適用する。期限より後に届いた行は、待ち合わせの都合で
   見えていても受け取らない。
 - 1行の依頼に1行の返答だけを認める。余分な行、改行のない端数、読み切れない出力は異常とする。
+- 標準出力・標準エラー出力のどちらも、正常な終端（EOF）まで読めた時だけ、読み終えたとみなす。
+  読取りの失敗は終端と区別し、待っている側へ伝える。
 """
 
 import os
@@ -34,15 +36,17 @@ class LineChannel:
         self._arrived = threading.Condition()
         self._lines: deque[tuple[float, bytes]] = deque()
         """読み取った時刻と行。"""
-        self._eof = False
+        self._ended: set[str] = set()
+        """正常な終端まで読めたstream。"""
         self._fault: tuple[str, str] | None = None
+        self._rest = b""
         self._stderr = b""
         os.set_blocking(process.stdin.fileno(), False)
         self._threads = [
-            threading.Thread(target=target, args=(stream,), daemon=True)
-            for target, stream in (
-                (self._read_stdout, process.stdout),
-                (self._read_stderr, process.stderr),
+            threading.Thread(target=self._read, args=item, daemon=True)
+            for item in (
+                ("stdout", process.stdout, self._take_stdout),
+                ("stderr", process.stderr, self._take_stderr),
             )
         ]
         for thread in self._threads:
@@ -55,33 +59,35 @@ class LineChannel:
             self._fault = self._fault or (reason, detail)
             self._arrived.notify_all()
 
-    def _read_stdout(self, stream) -> None:
-        rest = b""
+    def _read(self, name: str, stream, take) -> None:
+        """終端まで読む。上限を超えた後は、終端を確かめるためだけに読み捨てる。"""
         total = 0
-        while chunk := stream.read(_CHUNK):
-            now = time.monotonic()
-            total += len(chunk)
-            *complete, rest = (rest + chunk).split(b"\n")
-            if total > self._output_bytes:
-                return self._set_fault("output_limit", "stdout")
-            if any(len(line) > self._line_bytes for line in (*complete, rest)):
-                return self._set_fault("line_limit", "stdout")
-            with self._arrived:
-                self._lines.extend((now, line) for line in complete)
-                self._arrived.notify_all()
-        if rest:
-            self._set_fault("unexpected_output", "the output ends inside a line")
+        try:
+            while (chunk := stream.read(_CHUNK)) != b"":
+                total += len(chunk)
+                if total > self._output_bytes:
+                    self._set_fault("output_limit", name)
+                if self._fault is None:
+                    take(chunk)
+            if name == "stdout" and self._rest:
+                self._set_fault("unexpected_output", "the output ends inside a line")
+        except Exception as error:
+            return self._set_fault("output_unreadable", f"{name}: {error!r}")
         with self._arrived:
-            self._eof = True
+            self._ended.add(name)
             self._arrived.notify_all()
 
-    def _read_stderr(self, stream) -> None:
-        total = 0
-        while chunk := stream.read(_CHUNK):
-            total += len(chunk)
-            self._stderr = (self._stderr + chunk)[-_STDERR_TAIL:]
-            if total > self._output_bytes:
-                return self._set_fault("output_limit", "stderr")
+    def _take_stdout(self, chunk: bytes) -> None:
+        now = time.monotonic()
+        *complete, self._rest = (self._rest + chunk).split(b"\n")
+        if any(len(line) > self._line_bytes for line in (*complete, self._rest)):
+            return self._set_fault("line_limit", "stdout")
+        with self._arrived:
+            self._lines.extend((now, line) for line in complete)
+            self._arrived.notify_all()
+
+    def _take_stderr(self, chunk: bytes) -> None:
+        self._stderr = (self._stderr + chunk)[-_STDERR_TAIL:]
 
     def stderr_tail(self) -> str:
         return self._stderr.decode("utf-8", errors="replace")[-1_000:]
@@ -95,7 +101,7 @@ class LineChannel:
                 raise TeacherStop(*self._fault)
             if self._lines:
                 raise TeacherStop("unexpected_output", "a line without a request")
-            if self._eof:
+            if "stdout" in self._ended:
                 raise TeacherStop("bot_exited", self.stderr_tail())
 
     def send(self, line: bytes, deadline: float) -> None:
@@ -124,7 +130,8 @@ class LineChannel:
         """``deadline`` までに届いた、ちょうど1行。"""
         with self._arrived:
             self._arrived.wait_for(
-                lambda: self._lines or self._eof or self._fault, _remaining(deadline)
+                lambda: self._lines or self._fault or "stdout" in self._ended,
+                _remaining(deadline),
             )
             if self._fault is not None:
                 raise TeacherStop(*self._fault)
@@ -134,7 +141,7 @@ class LineChannel:
                 arrived, reply = self._lines.popleft()
                 if arrived <= deadline:
                     return reply
-            elif self._eof:
+            elif "stdout" in self._ended:
                 raise TeacherStop("bot_exited", self.stderr_tail())
         raise TeacherStop("reply_timeout", "no reply before the deadline")
 
@@ -147,23 +154,27 @@ class LineChannel:
             code = self._process.wait(_remaining(deadline))
         except subprocess.TimeoutExpired:
             raise TeacherStop("exit_timeout", "still running after the end") from None
-        if not self._drained(deadline):
-            raise TeacherStop("output_incomplete", "the output is still open")
+        drained = self._drained(deadline)
         if self._fault is not None:
             raise TeacherStop(*self._fault)
+        if not drained:
+            raise TeacherStop("output_incomplete", "the output is still open")
         if self._lines:
             raise TeacherStop("unexpected_output", "output after the last request")
         if code != 0:
             raise TeacherStop("bot_exited", f"exit code {code}: {self.stderr_tail()}")
 
     def _drained(self, deadline: float) -> bool:
+        """どちらのstreamも、期限までに正常な終端まで読めたこと。"""
         for thread in self._threads:
             thread.join(_remaining(deadline))
-        return not any(thread.is_alive() for thread in self._threads)
+        with self._arrived:
+            return self._ended == {"stdout", "stderr"}
 
     def close(self, deadline: float) -> bool:
-        """processを止めた後の片付け。出力がまだ開いていれば ``False``。"""
-        if not self._drained(deadline):
+        """processを止めた後の片付け。出力の終わりを確かめられなければ ``False``。"""
+        drained = self._drained(deadline)
+        if any(thread.is_alive() for thread in self._threads):
             return False
         for stream in (
             self._process.stdin,
@@ -171,7 +182,7 @@ class LineChannel:
             self._process.stderr,
         ):
             stream.close()
-        return True
+        return drained
 
 
 __all__ = ["LineChannel"]

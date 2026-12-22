@@ -21,7 +21,12 @@ from lisjong_engine.wind import Wind
 
 from lisjong_arena.miai_teacher.block import BlockSpec
 from lisjong_arena.miai_teacher.mjai_stream import SEAT_INDEX, SEATS
-from lisjong_arena.miai_teacher.sandbox import BoundFile, ExternalBot, SandboxLimits
+from lisjong_arena.miai_teacher.sandbox import (
+    BoundFile,
+    ExternalBot,
+    SandboxLimits,
+    SystemFile,
+)
 from lisjong_arena.miai_teacher.tiles import tile_from_name, tile_name
 
 E, S, W, N = SEATS
@@ -42,6 +47,7 @@ BOT = ExternalBot(
     identity="fake-teacher-v1",
     argv=("/bot/program", "{seat}"),
     files=(BoundFile("/somewhere/program", "/bot/program", "b" * 64),),
+    system_files=(SystemFile("/lib/x86_64-linux-gnu/libm.so.6", "c" * 64),),
     limits=LIMITS,
 )
 
@@ -227,3 +233,18 @@ class InProcessBot:
 
     def finish(self):
         self.finished = True
+
+
+class BrokenAtTheEnd:
+    """終端（EOF）だけを読めない標準出力。そこまでの行は正しく届く。"""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def read(self, size):
+        if chunk := self._stream.read(size):
+            return chunk
+        raise OSError(5, "Input/output error")
+
+    def close(self):
+        self._stream.close()

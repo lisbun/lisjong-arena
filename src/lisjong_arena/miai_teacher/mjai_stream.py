@@ -418,7 +418,7 @@ def require_visible(event: Mapping, seat: int) -> None:
     送る直前と、保存物の読込時に使う。
     """
     kind = event.get("type")
-    if set(event) != {"type", *_FIELDS.get(kind, ("unknown type",))}:
+    if kind not in _FIELDS or set(event) != {"type", *_FIELDS[kind]}:
         raise TeacherStop("hidden_information", f"unexpected fields in {kind!r}")
     if kind == "start_kyoku":
         hidden = [hand for index, hand in enumerate(event["tehais"]) if index != seat]
