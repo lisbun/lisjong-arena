@@ -401,6 +401,13 @@ class EventStreamTest(unittest.TestCase):
         hidden = ["?"] * 13
         start = {
             "type": "start_kyoku",
+            "bakaze": "E",
+            "dora_marker": "1m",
+            "honba": 0,
+            "kyoku": 1,
+            "kyotaku": 0,
+            "oya": 0,
+            "scores": [25_000] * 4,
             "tehais": [HAND.split(), hidden, hidden, hidden],
         }
         require_visible(start, 0)
@@ -413,6 +420,20 @@ class EventStreamTest(unittest.TestCase):
                 require_visible(event, 0)
         with self.assertRaisesRegex(TeacherStop, "hidden_information"):
             require_visible(start, 1)
+
+    def test_unknown_events_and_extra_fields_are_never_sent(self):
+        discard = {"type": "dahai", "actor": 1, "pai": "1m", "tsumogiri": True}
+        require_visible(discard, 0)
+        for event in (
+            {**discard, "hand": ["1m"]},
+            {"type": "dahai", "actor": 1, "pai": "1m"},
+            {"type": "hora", "actor": 1, "uradora_markers": ["1m"]},
+            {"type": "start_game", "seed": 1},
+            {"actor": 1},
+        ):
+            with self.subTest(event=event):
+                with self.assertRaisesRegex(TeacherStop, "hidden_information"):
+                    require_visible(event, 0)
 
 
 class ReplyTest(unittest.TestCase):

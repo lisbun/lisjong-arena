@@ -6,16 +6,19 @@ Arena（仲介役） --stdin/stdoutのpipe--> systemd-run --user --pipe が作�
   書込みは /tmp（専用のtmpfs）だけ。環境変数は LC_ALL だけ
   通信、外のprocessへの信号・観察・優先度の変更、特権操作は、system callごと拒否する
   service全体（子を含む）のメモリ・process数・CPU・時間に上限を付ける
+
+serviceの中：  門番（OSのsh）が1行を待つ --Arenaが検査してから許可--> 同じprocessがbotに切り替わる
 ```
 
-- **設定したことではなく、効いていることを確かめてから使う。** systemdは、使えない隔離を警告だけで
-  飛ばす場合がある（例：network namespaceを作れない時）。そこで、起動したprocessの ``/proc`` と
-  cgroupの値を外側から読み、1つでも合わなければ、何も渡さずに止める。起動から検査までの短い
-  間はbotが動いているので、新しい環境では、先に自作の偽botで試験を通しておく。
-- 実行物・重み・ライブラリは、起動のたびにSHA-256を照合する。
-- 異常時はserviceのcgroupを丸ごと終了し、processが残っていないことを確かめる。
+- **botのコードは、隔離を確かめるまで1つも動かない。** serviceが最初に動かすのはOSのshだけで、
+  Arenaはその ``/proc`` とcgroupの値、見えているファイルのSHA-256を外側から読む。1つでも
+  合わなければ許可を送らずに止める。systemdは、使えない隔離を警告だけで飛ばす場合がある
+  （例：network namespaceを作れない時）ので、設定したことではなく効いていることを見る。
+- 門番からbotへは ``exec`` で切り替わるので、検査した隔離・上限・ファイルはそのまま引き継がれる。
+- 終わる時は、unitが止まりcgroupにprocessが残っていないことを確かめる。**確かめられない時も、
+  残っている時と同じく止める。**
 
-Linux、systemd 255、cgroup v2を前提にする。rootでは動かさない。
+Linux x86_64、systemd 255、cgroup v2を前提にする。rootでは動かさない。
 """
 
 import hashlib
@@ -25,17 +28,37 @@ import secrets
 import stat
 import subprocess
 import tempfile
-import threading
 import time
-from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .errors import TeacherStop
+from .line_channel import LineChannel
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 PROC_ROOT = Path("/proc")
 ENV_BINARY = "/usr/bin/env"
+GATE_SHELL = "/usr/bin/sh"
+SYSTEM_FILES = (
+    ENV_BINARY,
+    GATE_SHELL,
+    "/lib64/ld-linux-x86-64.so.2",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+)
+"""門番が使うOSのファイル。botの実行より前に動くので、rootだけが書けることを求める。"""
+
+GATE_WAITING = b"waiting"
+GATE_OPEN = b"open"
+GATE_SCRIPT = (
+    "if kill -0 $$ 2>&-; then echo unfiltered; read -r line; exit 1; fi; "
+    'echo waiting; IFS= read -r line && [ "$line" = open ] && '
+    f'exec {ENV_BINARY} -i LC_ALL=C "$@"'
+)
+"""門番。拒否するはずのsystem call（自分自身へのkill）を1つ試し、拒否された時だけ待つ。
+
+``/proc`` のSeccompは、systemdのほかの設定だけでも ``2`` になる。拒否の一覧が効いていることは、
+外からは分からないので、中で試す。
+"""
 SERVICE_ENVIRONMENT = b"LC_ALL=C\0"
 SCRATCH = "/tmp"
 DEVICES = ("/dev/null", "/dev/urandom")
@@ -133,7 +156,7 @@ class ExternalBot:
             raise ValueError("the executable must be one of the bound files")
         if not all(_ARGUMENT.fullmatch(x.replace("{seat}", "0")) for x in self.argv):
             raise ValueError("bot arguments must be plain text")
-        reserved = (SCRATCH, MASKED_SYSTEM, ENV_BINARY, "/proc", "/dev")
+        reserved = (SCRATCH, MASKED_SYSTEM, *SYSTEM_FILES, "/proc", "/dev")
         if any(t == r or t.startswith(f"{r}/") for t in targets for r in reserved):
             raise ValueError("a bound file covers a reserved sandbox path")
         if any(value <= 0 for value in asdict(self.limits).values()):
@@ -174,19 +197,29 @@ def content_sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def verify_files(bot: ExternalBot) -> None:
+def verify_files(bot: ExternalBot, root: Path) -> None:
+    """``root`` から見えるファイルの中身が、計画の値と同じこと。
+
+    ``root`` は門番の ``/proc/<pid>/root``。元の置き場所ではなく、実際にbindされ、botから
+    見えるものを読む。
+    """
     for item in bot.files:
-        if os.path.realpath(item.source) != item.source:
-            raise TeacherStop("bundle_mismatch", f"{item.target} moved behind a link")
-        if content_sha256(item.source) != item.sha256:
+        if content_sha256(f"{root}{item.target}") != item.sha256:
             raise TeacherStop("bundle_mismatch", f"{item.target} has another SHA-256")
+
+
+def require_system_files() -> None:
+    for name in SYSTEM_FILES:
+        found = os.stat(name)
+        if found.st_uid != 0 or found.st_mode & 0o022:
+            raise TeacherStop("sandbox_unavailable", f"{name} is not system-owned")
 
 
 def service_argv(bot: ExternalBot, seat: int, unit: str, empty: str) -> list[str]:
     """``systemd-run`` のcommand line。``empty`` は空のdirectory（/sysを隠すため）。"""
     limits = bot.limits
     binds = [
-        ENV_BINARY,
+        *(f"{os.path.realpath(name)}:{name}" for name in SYSTEM_FILES),
         *DEVICES,
         f"{empty}:{MASKED_SYSTEM}",
         *(f"{item.source}:{item.target}" for item in bot.files),
@@ -222,27 +255,35 @@ def service_argv(bot: ExternalBot, seat: int, unit: str, empty: str) -> list[str
         "SystemCallErrorNumber=EPERM",
     ]
     command = ["systemd-run", "--user", "--pipe", "--wait", "--quiet"]
-    command += [f"--unit={unit}"]
+    command += ["--expand-environment=no", f"--unit={unit}"]
     command += [f"--property={item}" for item in properties]
     arguments = [part.replace("{seat}", str(seat)) for part in bot.argv]
     environment = SERVICE_ENVIRONMENT.rstrip(b"\0").decode()
-    return [*command, "--", ENV_BINARY, "-i", environment, *arguments]
+    gate = [ENV_BINARY, "-i", environment, GATE_SHELL, "-c", GATE_SCRIPT, "sh"]
+    return [*command, "--", *gate, *arguments]
 
 
-def _systemctl(*arguments: str) -> str:
-    completed = subprocess.run(
-        ["systemctl", "--user", *arguments],
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=10,
-    )
-    return completed.stdout
+def _systemctl(*arguments: str) -> str | None:
+    """標準出力を返す。失敗・時間切れは ``None``（空の結果と区別する）。"""
+    try:
+        completed = subprocess.run(
+            ["systemctl", "--user", *arguments],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=10,
+        )
+    except OSError, subprocess.SubprocessError:
+        return None
+    return completed.stdout if completed.returncode == 0 else None
 
 
-def _properties(unit: str, *names: str) -> dict[str, str]:
+def _properties(unit: str, *names: str) -> dict[str, str] | None:
+    """unitの値。1つでも得られなければ ``None``。"""
     text = _systemctl("show", unit, f"--property={','.join(names)}")
-    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    lines = (text or "").splitlines()
+    values = dict(line.split("=", 1) for line in lines if "=" in line)
+    return values if set(values) == set(names) else None
 
 
 def _read(path: Path) -> str | None:
@@ -269,7 +310,7 @@ def _mounts(text: str) -> dict[str, frozenset[str]]:
 
 
 def isolation_problems(process: Path, bot: ExternalBot) -> list[str]:
-    """起動したprocessの隔離を外側から読む。効いていない項目の名前を返す。"""
+    """門番の隔離を外側から読む。効いていない項目の名前を返す。"""
     problems = []
     status = _status_fields(_read(process / "status") or "")
     if set(status.get("Uid", "0").split()) != {str(os.geteuid())}:
@@ -291,7 +332,7 @@ def isolation_problems(process: Path, bot: ExternalBot) -> list[str]:
         problems.append("environment")
     mounts = _mounts(_read(process / "mountinfo") or "")
     writable = {SCRATCH, "/dev/mqueue"}
-    expected = {"/", ENV_BINARY, MASKED_SYSTEM, *DEVICES, *writable}
+    expected = {"/", MASKED_SYSTEM, *SYSTEM_FILES, *DEVICES, *writable}
     expected |= {item.target for item in bot.files}
     if set(mounts) != expected:
         difference = ", ".join(sorted(set(mounts) ^ expected))
@@ -318,6 +359,27 @@ def limit_problems(group: Path, limits: SandboxLimits) -> list[str]:
     ]
 
 
+def group_doubt(group: Path) -> str | None:
+    """cgroupにprocessが残っていないと言い切れない理由。言い切れるなら ``None``。"""
+    try:
+        lines = (group / "cgroup.events").read_text(encoding="ascii").splitlines()
+    except FileNotFoundError:
+        try:
+            group.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            pass
+        return "the cgroup cannot be read"
+    except OSError, UnicodeError:
+        return "the cgroup cannot be read"
+    if "populated 0" in lines:
+        return None
+    if "populated 1" in lines:
+        return "processes remain in the cgroup"
+    return "the cgroup state is unknown"
+
+
 class SandboxedBot:
     """1席・1半荘分の、隔離したbot。``with`` で使い、出る時に必ずprocessを残さない。"""
 
@@ -329,27 +391,26 @@ class SandboxedBot:
         self._unit = f"lisjong-teacher-{os.getpid()}-{secrets.token_hex(6)}.service"
         self._group: Path | None = None
         self._client: subprocess.Popen | None = None
-        self._lines: deque[bytes] = deque()
-        self._arrived = threading.Condition()
-        self._eof = False
-        self._fault: str | None = None
-        self._stderr = bytearray()
-        self._threads: list[threading.Thread] = []
+        self._channel: LineChannel | None = None
 
     # -- 起動 --------------------------------------------------------------
 
     def __enter__(self) -> "SandboxedBot":
         try:
             self._start()
+        except (OSError, subprocess.SubprocessError) as error:
+            stop = TeacherStop("sandbox_unavailable", str(error))
+            self._stop_after(stop)
+            raise stop from None
         except BaseException as error:
-            self.kill()
-            if isinstance(error, OSError | subprocess.SubprocessError):
-                raise TeacherStop("sandbox_unavailable", str(error)) from None
+            self._stop_after(error)
             raise
         return self
 
     def _start(self) -> None:
-        verify_files(self._bot)
+        limits = self._bot.limits
+        deadline = time.monotonic() + limits.start_seconds
+        require_system_files()
         with tempfile.TemporaryDirectory(prefix="lisjong-teacher-") as empty:
             self._client = subprocess.Popen(
                 service_argv(self._bot, self._seat, self._unit, empty),
@@ -358,114 +419,58 @@ class SandboxedBot:
                 stderr=subprocess.PIPE,
                 bufsize=0,
             )
-            for target, stream in (
-                (self._read_stdout, self._client.stdout),
-                (self._read_stderr, self._client.stderr),
-            ):
-                thread = threading.Thread(target=target, args=(stream,), daemon=True)
-                thread.start()
-                self._threads.append(thread)
-            process = self._wait_for_bot()
-        if self._group is None or not self._contains(process):
-            raise TeacherStop(
-                "isolation_not_effective", "the bot is outside its cgroup"
+            self._channel = LineChannel(
+                self._client,
+                line_bytes=limits.line_bytes,
+                output_bytes=limits.output_bytes,
             )
-        problems = isolation_problems(process, self._bot)
-        problems += limit_problems(self._group, self._bot.limits)
+            gate = self._wait_for_gate(deadline)
+        if self._channel.receive(deadline) != GATE_WAITING:
+            raise TeacherStop("isolation_not_effective", "syscall_filter")
+        problems = isolation_problems(gate, self._bot)
+        problems += limit_problems(self._group, limits)
         if problems:
             raise TeacherStop("isolation_not_effective", "; ".join(problems))
+        verify_files(self._bot, gate / "root")
+        self._channel.require_silence()
+        self._channel.send(GATE_OPEN, deadline)
 
-    def _wait_for_bot(self) -> Path:
-        """serviceの主processが ``env`` からbotへ切り替わるまで待つ。"""
-        deadline = time.monotonic() + self._bot.limits.start_seconds
-        while time.monotonic() < deadline:
-            if self._client.poll() is not None:
-                break
-            state = _properties(self._unit, "MainPID", "ControlGroup")
+    def _wait_for_gate(self, deadline: float) -> Path:
+        """serviceの主processが門番になり、許可を待つ状態になるまで待つ。"""
+        shell = os.stat(GATE_SHELL)
+        while time.monotonic() < deadline and self._client.poll() is None:
+            state = _properties(self._unit, "MainPID", "ControlGroup") or {}
             if state.get("ControlGroup"):
-                # 起動の途中で失敗しても、残ったprocessを確かめられるように先に控える
+                # 起動の途中で失敗しても残ったprocessを確かめられるように、先に控える
                 self._group = CGROUP_ROOT / state["ControlGroup"].lstrip("/")
-            pid = state.get("MainPID", "0")
-            process = PROC_ROOT / pid
-            if pid != "0":
-                try:
-                    if (process / "environ").read_bytes() == SERVICE_ENVIRONMENT:
-                        return process
-                except OSError:
-                    pass
+            process = PROC_ROOT / state.get("MainPID", "0")
+            try:
+                if (
+                    self._group is not None
+                    and os.path.samestat(os.stat(process / "exe"), shell)
+                    and (process / "environ").read_bytes() == SERVICE_ENVIRONMENT
+                ):
+                    if not self._contains(process):
+                        raise TeacherStop(
+                            "isolation_not_effective", "the bot is outside its cgroup"
+                        )
+                    return process
+            except OSError:
+                pass
             time.sleep(_POLL_SECONDS)
         raise TeacherStop(
-            "sandbox_unavailable", f"no bot process: {self.stderr_tail()}"
+            "sandbox_unavailable", f"no waiting gate: {self._channel.stderr_tail()}"
         )
 
     def _contains(self, process: Path) -> bool:
         lines = (_read(process / "cgroup") or "").splitlines()
         return f"0::/{self._group.relative_to(CGROUP_ROOT)}" in lines
 
-    # -- 出力 --------------------------------------------------------------
-
-    def _read_stdout(self, stream) -> None:
-        limits = self._bot.limits
-        buffer = bytearray()
-        total = 0
-        while chunk := stream.read(65_536):
-            total += len(chunk)
-            buffer += chunk
-            *complete, rest = buffer.split(b"\n")
-            buffer = bytearray(rest)
-            with self._arrived:
-                self._lines.extend(bytes(line) for line in complete)
-                if total > limits.output_bytes:
-                    self._fault = "output_limit"
-                elif any(len(x) > limits.line_bytes for x in (*complete, rest)):
-                    self._fault = "line_limit"
-                self._arrived.notify_all()
-                if self._fault is not None:
-                    return
-        with self._arrived:
-            self._eof = True
-            self._arrived.notify_all()
-
-    def _read_stderr(self, stream) -> None:
-        total = 0
-        while chunk := stream.read(65_536):
-            total += len(chunk)
-            self._stderr = bytearray((self._stderr + chunk)[-4_096:])
-            if total > self._bot.limits.output_bytes:
-                with self._arrived:
-                    self._fault = "output_limit"
-                    self._arrived.notify_all()
-                return
-
-    def stderr_tail(self) -> str:
-        return self._stderr.decode("utf-8", errors="replace")[-1_000:]
-
     # -- やり取り ----------------------------------------------------------
 
-    def exchange(self, line: bytes, seconds: float) -> bytes:
-        """1行を渡し、1行を受け取る。余分な行、終了、期限切れは止める。"""
-        deadline = time.monotonic() + seconds
-        with self._arrived:
-            if self._lines:
-                raise TeacherStop("unexpected_output", "a line without a request")
-        try:
-            self._client.stdin.write(line + b"\n")
-        except OSError:
-            raise TeacherStop("bot_exited", self.stderr_tail()) from None
-        with self._arrived:
-            self._arrived.wait_for(
-                lambda: self._lines or self._eof or self._fault,
-                max(0.0, deadline - time.monotonic()),
-            )
-            if self._fault is not None:
-                raise TeacherStop(self._fault)
-            if len(self._lines) > 1:
-                raise TeacherStop("unexpected_output", "more than one reply line")
-            if self._lines:
-                return self._lines.popleft()
-            if self._eof:
-                raise TeacherStop("bot_exited", self.stderr_tail())
-        raise TeacherStop("reply_timeout", f"no reply within {seconds:.1f} s")
+    def exchange(self, line: bytes, deadline: float) -> bytes:
+        """1行を渡し、絶対時刻 ``deadline`` までに届いた1行を受け取る。"""
+        return self._channel.exchange(line, deadline)
 
     def usage(self) -> dict[str, int]:
         """service全体（子を含む）の、これまでのCPU時間と最大メモリ。"""
@@ -478,57 +483,77 @@ class SandboxedBot:
 
     def finish(self) -> None:
         """入力を閉じ、余分な出力なしに終了コード0で終わること。"""
-        seconds = self._bot.limits.stop_seconds
-        self._client.stdin.close()
-        try:
-            code = self._client.wait(seconds)
-        except subprocess.TimeoutExpired:
-            raise TeacherStop("exit_timeout", f"still running after {seconds} s")
-        for thread in self._threads:
-            thread.join(seconds)
-        if self._lines or self._fault is not None:
-            raise TeacherStop("unexpected_output", "output after the last request")
-        if code != 0:
-            raise TeacherStop("bot_exited", f"exit code {code}: {self.stderr_tail()}")
+        self._channel.finish(time.monotonic() + self._bot.limits.stop_seconds)
 
     # -- 停止 --------------------------------------------------------------
 
-    def __exit__(self, *_exception) -> None:
-        self.kill()
+    def __exit__(self, _type, error: BaseException | None, _traceback) -> None:
+        self._stop_after(error)
 
-    def _populated(self) -> bool:
-        if self._group is None:
-            return False
-        events = _read(self._group / "cgroup.events")
-        return events is not None and "populated 1" in events.splitlines()
+    def _stop_after(self, error: BaseException | None) -> None:
+        """止める。回収を確かめられなければ、元の異常とつなげて両方を残す。"""
+        try:
+            self.kill()
+        except TeacherStop as failure:
+            raise failure from error
 
     def kill(self) -> None:
         """serviceのprocessをすべて終わらせ、残っていないことを確かめる。"""
         if self._client is None:
             return
         client, self._client = self._client, None
-        # 起動の依頼を出すprocessを先に止める。以後、serviceが新しく始まることはない
+        # 起動の依頼を出すprocessを先に止める。依頼だけが残っていても、渡した標準出力が
+        # 開いたままになるので、下のcloseで分かる
         client.kill()
         client.wait()
-        try:
-            _systemctl("kill", "--kill-whom=all", "--signal=SIGKILL", self._unit)
-            _systemctl("stop", self._unit)
-            _systemctl("reset-failed", self._unit)
-        except OSError, subprocess.SubprocessError:
-            pass
+        # 既に終わったunitではどれも失敗し得る。成否ではなく、下の状態で確かめる
+        _systemctl("kill", "--kill-whom=all", "--signal=SIGKILL", self._unit)
+        _systemctl("stop", self._unit)
+        _systemctl("reset-failed", self._unit)
         deadline = time.monotonic() + self._bot.limits.stop_seconds
-        while self._populated() and time.monotonic() < deadline:
-            try:
-                (self._group / "cgroup.kill").write_text("1", encoding="ascii")
-            except OSError:
-                pass
+        while (doubt := self.doubt()) and time.monotonic() < deadline:
+            if self._group is not None:
+                try:
+                    (self._group / "cgroup.kill").write_text("1", encoding="ascii")
+                except OSError:
+                    pass
             time.sleep(_POLL_SECONDS)
-        for thread in self._threads:
-            thread.join(self._bot.limits.stop_seconds)
-        for stream in (client.stdin, client.stdout, client.stderr):
-            stream.close()
-        if self._populated():
-            raise TeacherStop("residual_process", f"{self._unit} is still populated")
+        closed = self._channel is None or self._channel.close(
+            time.monotonic() + self._bot.limits.stop_seconds
+        )
+        if doubt or not closed:
+            reason = doubt or "the output is still open"
+            raise TeacherStop(
+                "recovery_unconfirmed", f"{self._unit}: {reason}", seat=self._seat
+            )
+
+    def doubt(self) -> str | None:
+        """終わったと言い切れない理由。unitとcgroupの両方で確かめる。"""
+        state = _properties(self._unit, "LoadState", "ActiveState", "MainPID")
+        if state is None:
+            return "systemd does not report the unit"
+        if state["LoadState"] != "not-found" and (
+            state["ActiveState"] not in ("inactive", "failed")
+            or state["MainPID"] != "0"
+        ):
+            return "the unit is still active"
+        try:
+            group = self._group or self._find_group()
+        except OSError:
+            return "the cgroup tree cannot be read"
+        return None if group is None else group_doubt(group)
+
+    def _find_group(self) -> Path | None:
+        """起動の途中で失敗し、cgroupの場所を控えられなかった時に探す。"""
+
+        def failed(error: OSError) -> None:
+            if not isinstance(error, FileNotFoundError):
+                raise error
+
+        for directory, names, _ in os.walk(CGROUP_ROOT, onerror=failed):
+            if self._unit in names:
+                return Path(directory, self._unit)
+        return None
 
 
 __all__ = [
@@ -536,9 +561,12 @@ __all__ = [
     "ExternalBot",
     "SandboxLimits",
     "SandboxedBot",
+    "SYSTEM_FILES",
     "content_sha256",
+    "group_doubt",
     "isolation_problems",
     "limit_problems",
+    "require_system_files",
     "service_argv",
     "verify_files",
 ]

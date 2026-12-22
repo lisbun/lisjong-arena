@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from _miai_teacher_fake_bot import STARTED
 from _miai_teacher_fixtures import SPEC, PassivePolicy
 
 from lisjong_arena.miai_teacher import block, sandbox
@@ -97,6 +98,7 @@ def python_files(directory: str) -> tuple[BoundFile, ...]:
     libraries = [
         part for line in listing.splitlines() for part in line.split() if part[0] == "/"
     ]
+    libraries = [name for name in libraries if name not in sandbox.SYSTEM_FILES]
     return (
         BoundFile.measure(directory, "/bot"),
         *(BoundFile.measure(library) for library in dict.fromkeys(libraries)),
@@ -151,8 +153,9 @@ class DescriptionTest(unittest.TestCase):
         self.assertEqual(
             binds,
             [
-                "BindReadOnlyPaths=/usr/bin/env /dev/null /dev/urandom /empty:/sys "
-                f"{source}:/bot/program"
+                "BindReadOnlyPaths="
+                + " ".join(f"{os.path.realpath(x)}:{x}" for x in sandbox.SYSTEM_FILES)
+                + f" /dev/null /dev/urandom /empty:/sys {source}:/bot/program"
             ],
         )
         for required in (
@@ -171,8 +174,35 @@ class DescriptionTest(unittest.TestCase):
         tail = command[command.index("--") + 1 :]
         self.assertEqual(
             tail,
-            ["/usr/bin/env", "-i", "LC_ALL=C", "/bot/program", "--seat", "2"],
+            ["/usr/bin/env", "-i", "LC_ALL=C", "/usr/bin/sh", "-c"]
+            + [sandbox.GATE_SCRIPT, "sh", "/bot/program", "--seat", "2"],
         )
+        self.assertIn("--expand-environment=no", command)
+
+    def test_the_gate_starts_the_program_only_after_the_permission(self):
+        """門番のscriptだけを、隔離なしで試す。"""
+        marker = self.directory / "marker"
+
+        def gate(script, line):
+            command = ["/usr/bin/sh", "-c", script, "sh"]
+            command += ["/usr/bin/touch", str(marker)]
+            return subprocess.run(command, input=line, capture_output=True, timeout=10)
+
+        # system callを拒否していなければ、許可が来ても起動しない
+        done = gate(sandbox.GATE_SCRIPT, b"open\n")
+        self.assertEqual((done.returncode, done.stdout), (1, b"unfiltered\n"))
+        self.assertFalse(marker.exists())
+        filtered = sandbox.GATE_SCRIPT.replace("kill -0 $$", "false", 1)
+        self.assertNotEqual(filtered, sandbox.GATE_SCRIPT)
+        for line in (b"", b"\n", b"closed\n", b"open", b"open x\n", b"$(open)\n"):
+            with self.subTest(line=line):
+                done = gate(filtered, line)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertFalse(marker.exists())
+        done = gate(filtered, b"open\n")
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, sandbox.GATE_WAITING + b"\n")
+        self.assertTrue(marker.exists())
 
     def test_syscalls_reaching_other_processes_are_denied(self):
         denied = set(sandbox.DENIED_SYSCALLS)
@@ -194,19 +224,29 @@ class DescriptionTest(unittest.TestCase):
             ).to_document(),
         )
 
-    def test_changed_or_relocated_files_are_rejected_before_launch(self):
+    def test_files_are_compared_where_the_bot_sees_them(self):
         bot = small_bot(self.directory)
-        source = Path(bot.files[0].source)
-        verify_files(bot)
-        source.write_bytes(b"replaced")
+        root = self.directory / "root"
+        seen = root / "bot" / "program"
+        seen.parent.mkdir(parents=True)
+        seen.write_bytes(b"program")
+        verify_files(bot, root)
+        seen.write_bytes(b"replaced")
         with self.assertRaisesRegex(TeacherStop, "bundle_mismatch"):
-            verify_files(bot)
-        source.unlink()
-        moved = self.directory / "moved"
-        moved.write_bytes(b"program")
-        source.symlink_to(moved)
+            verify_files(bot, root)
+        seen.unlink()
+        seen.symlink_to(bot.files[0].source)
         with self.assertRaisesRegex(TeacherStop, "bundle_mismatch"):
-            verify_files(bot)
+            verify_files(bot, root)
+
+    def test_programs_of_the_gate_must_belong_to_the_system(self):
+        sandbox.require_system_files()
+        own = self.directory / "sh"
+        own.write_bytes(b"")
+        own.chmod(0o777)
+        with mock.patch.object(sandbox, "SYSTEM_FILES", (str(own),)):
+            with self.assertRaisesRegex(TeacherStop, "sandbox_unavailable"):
+                sandbox.require_system_files()
 
     def test_directory_digest_covers_names_kinds_links_and_content(self):
         tree = self.directory / "tree"
@@ -238,6 +278,7 @@ class DescriptionTest(unittest.TestCase):
             (good, dataclasses.replace(good, target="/proc/x")),
             (good, dataclasses.replace(good, target="/dev/kvm")),
             (good, dataclasses.replace(good, target="/usr/bin/env")),
+            (good, dataclasses.replace(good, target="/usr/bin/sh")),
         ):
             with self.subTest(files=files), self.assertRaises(ValueError):
                 small_bot(self.directory, files=files)
@@ -273,6 +314,95 @@ class DescriptionTest(unittest.TestCase):
                 (group / name).unlink()
                 self.assertEqual(sandbox.limit_problems(group, LIMITS), [name])
                 (group / name).write_text(f"{values[name]}\n", encoding="ascii")
+
+    def test_only_an_empty_or_removed_cgroup_counts_as_recovered(self):
+        group = self.directory / "group"
+        self.assertIsNone(sandbox.group_doubt(group))
+        group.mkdir()
+        self.assertRegex(sandbox.group_doubt(group), "cannot be read")
+        events = group / "cgroup.events"
+        for content, doubt in (
+            (b"populated 0\nfrozen 0\n", None),
+            (b"populated 1\nfrozen 0\n", "processes remain"),
+            (b"", "unknown"),
+            (b"frozen 0\n", "unknown"),
+            (b"populated 00\n", "unknown"),
+            (b"\xff", "cannot be read"),
+        ):
+            with self.subTest(content=content):
+                events.write_bytes(content)
+                found = sandbox.group_doubt(group)
+                if doubt is None:
+                    self.assertIsNone(found)
+                else:
+                    self.assertRegex(found, doubt)
+        events.unlink()
+        events.mkdir()
+        self.assertRegex(sandbox.group_doubt(group), "cannot be read")
+
+    def _stopped(self, systemctl, *, group: Path | None, error=None):
+        """起動した後の状態から止める。serviceの代わりに、ただのprocessを使う。"""
+        limits = dataclasses.replace(LIMITS, stop_seconds=0.2)
+        with mock.patch.object(sandbox.os, "geteuid", return_value=1000):
+            running = SandboxedBot(small_bot(self.directory, limits=limits), 2)
+        client = running._client = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(client.kill)
+        running._group = group
+        tree = self.directory / "tree"
+        tree.mkdir(exist_ok=True)
+        with (
+            mock.patch.object(sandbox, "_systemctl", systemctl),
+            mock.patch.object(sandbox, "CGROUP_ROOT", tree),
+        ):
+            try:
+                running.__exit__(None, error, None)
+            finally:
+                self.assertIsNotNone(client.poll())
+
+    def test_an_unconfirmed_recovery_is_a_stop_that_keeps_the_first_error(self):
+        gone = "LoadState=not-found\nActiveState=inactive\nMainPID=0\n"
+        active = "LoadState=loaded\nActiveState=active\nMainPID=7\n"
+        unreadable = self.directory / "unreadable"
+        unreadable.mkdir()
+        absent = self.directory / "absent"
+        self._stopped(lambda *_: gone, group=absent)
+        self._stopped(lambda *_: gone, group=None)
+        first = TeacherStop("reply_timeout")
+        for name, answer, group in (
+            ("both", None, unreadable),
+            ("events", gone, unreadable),
+            ("systemctl", None, absent),
+            ("incomplete", "LoadState=not-found\n", absent),
+            ("active", active, absent),
+            ("no group", None, None),
+        ):
+            for error in (None, first):
+                with self.subTest(name=name, error=error):
+                    with self.assertRaises(TeacherStop) as caught:
+                        self._stopped(lambda *_: answer, group=group, error=error)
+                    self.assertEqual(caught.exception.reason, "recovery_unconfirmed")
+                    self.assertIs(caught.exception.__cause__, error)
+                    self.assertEqual(caught.exception.context, {"seat": 2})
+        # cgroupの場所を控える前に失敗しても、残っていれば見つける
+        (self.directory / "tree").mkdir(exist_ok=True)
+        with mock.patch.object(sandbox.secrets, "token_hex", return_value="x"):
+            left = self.directory / "tree" / "a.slice"
+            left = left / f"lisjong-teacher-{os.getpid()}-x.service"
+            left.mkdir(parents=True)
+            (left / "cgroup.events").write_bytes(b"populated 1\n")
+            with self.assertRaisesRegex(TeacherStop, "processes remain"):
+                self._stopped(lambda *_: gone, group=None)
+
+    def test_a_failed_systemctl_differs_from_an_empty_answer(self):
+        failed = subprocess.CompletedProcess([], 1, stdout="LoadState=x\n")
+        for result in (
+            {"return_value": failed},
+            {"side_effect": subprocess.TimeoutExpired("systemctl", 10)},
+            {"side_effect": FileNotFoundError()},
+        ):
+            with mock.patch.object(sandbox.subprocess, "run", **result):
+                self.assertIsNone(sandbox._systemctl("stop", "x"))
+                self.assertIsNone(sandbox._properties("x", "LoadState"))
 
     def test_an_ordinary_process_is_not_accepted_as_isolated(self):
         problems = sandbox.isolation_problems(
@@ -325,26 +455,42 @@ class RealSandboxTest(unittest.TestCase):
             text=True,
         ).stdout.strip()
 
+    def _exchange(self, running: SandboxedBot, line: bytes, seconds=5.0) -> bytes:
+        return running.exchange(line, time.monotonic() + seconds)
+
+    def _assert_nothing_left(self, running: SandboxedBot) -> None:
+        self.assertIsNone(running.doubt())
+        self.assertEqual(self._units(), "")
+
+    def _assert_never_started(self, bot: ExternalBot, message: str) -> SandboxedBot:
+        """起動を許可する前に止まり、botのコードが1行も動いていないこと。"""
+        running = SandboxedBot(bot, 0)
+        with self.assertRaisesRegex(TeacherStop, message):
+            running.__enter__()
+        self.assertNotIn(STARTED, running._channel.stderr_tail())
+        self._assert_nothing_left(running)
+        return running
+
     def _run_until_stop(self, bot: ExternalBot, seconds: float = 5.0) -> TeacherStop:
         with self.assertRaises(TeacherStop) as caught:
             with SandboxedBot(bot, 0) as running:
-                self.assertEqual(running.exchange(START, seconds), NONE)
-                self.assertEqual(running.exchange(OWN_DRAW, seconds), OWN_DISCARD)
+                self.assertEqual(self._exchange(running, START), NONE)
+                reply = self._exchange(running, OWN_DRAW, seconds)
+                self.assertEqual(reply, OWN_DISCARD)
                 running.finish()
-        self.assertFalse(running._populated())
-        self.assertEqual(self._units(), "")
+        self._assert_nothing_left(running)
         return caught.exception
 
     def test_normal_exchange_and_exit(self):
         with SandboxedBot(fake_bot(self.directory, "normal"), 0) as running:
-            self.assertEqual(running.exchange(START, 5.0), NONE)
-            self.assertEqual(running.exchange(OWN_DRAW, 5.0), OWN_DISCARD)
+            self.assertEqual(self._exchange(running, START), NONE)
+            self.assertEqual(self._exchange(running, OWN_DRAW), OWN_DISCARD)
             if controllers_available():
                 self.assertGreater(running.usage()["cpu_microseconds"], 0)
                 self.assertGreater(running.usage()["memory_peak_bytes"], 0)
             running.finish()
-        self.assertFalse(running._populated())
-        self.assertEqual(self._units(), "")
+        self.assertIn(STARTED, running._channel.stderr_tail())
+        self._assert_nothing_left(running)
 
     def test_the_bot_cannot_reach_anything_outside(self):
         victim = subprocess.Popen(["sleep", "60"])
@@ -358,7 +504,7 @@ class RealSandboxTest(unittest.TestCase):
             mock.patch.dict(os.environ, {"LISJONG_TEST_SECRET": "x"}),
             SandboxedBot(bot, 0) as running,
         ):
-            report = json.loads(running.exchange(START, 10.0))
+            report = json.loads(self._exchange(running, START, 10.0))
         self.assertIsNone(victim.poll())
         self.assertEqual(report.pop("environment"), {"LC_ALL": "C"})
         self.assertEqual(report.pop("system"), [])
@@ -376,6 +522,7 @@ class RealSandboxTest(unittest.TestCase):
             "crash": "bot_exited",
             "exit-code": "bot_exited",
             "late": "unexpected_output",
+            "partial": "unexpected_output",
         }.items():
             with self.subTest(mode=mode):
                 stop = self._run_until_stop(fake_bot(self.directory, mode))
@@ -395,17 +542,17 @@ class RealSandboxTest(unittest.TestCase):
         bot = fake_bot(self.directory, "extra")
         with self.assertRaisesRegex(TeacherStop, "unexpected_output"):
             with SandboxedBot(bot, 0) as running:
-                running.exchange(OWN_DRAW, 5.0)
+                self._exchange(running, OWN_DRAW)
                 time.sleep(0.5)
-                running.exchange(START, 5.0)
+                self._exchange(running, START)
 
     def test_children_are_killed_with_the_bot(self):
         with SandboxedBot(fake_bot(self.directory, "child"), 0) as running:
-            self.assertEqual(running.exchange(START, 5.0), NONE)
+            self.assertEqual(self._exchange(running, START), NONE)
             group = running._group
             pids = (group / "cgroup.procs").read_text(encoding="ascii").split()
             self.assertEqual(len(pids), 2)
-        self.assertFalse(running._populated())
+        self._assert_nothing_left(running)
         for pid in pids:
             self.assertFalse(Path("/proc", pid).exists())
 
@@ -417,7 +564,7 @@ class RealSandboxTest(unittest.TestCase):
             replay_placements=(3,),
         )
         with mock.patch.object(block, "resolve_factory", return_value=PassivePolicy):
-            played = block.play_hanchan(spec, 3)
+            played = block.play_hanchan(spec, 3, "0" * 32)
         self.assertEqual([row["seat"] for row in played.teacher_seats], [1, 2])
         for row in played.teacher_seats:
             self.assertGreater(row["usage"]["cpu_microseconds"], 0)
@@ -430,36 +577,72 @@ class RealSandboxTest(unittest.TestCase):
         stop = self._run_until_stop(fake_bot(self.directory, "memory"))
         self.assertEqual(stop.reason, "bot_exited")
 
-    def test_a_service_that_never_becomes_the_bot_is_removed(self):
+    def test_a_service_that_never_shows_the_gate_is_removed(self):
         """起動の途中で止まっても、作ったserviceとprocessを残さない。"""
         bot = fake_bot(self.directory, "normal", start_seconds=2.0)
-        running = SandboxedBot(bot, 0)
-        with mock.patch.object(sandbox, "SERVICE_ENVIRONMENT", b"LC_ALL=other\0"):
-            original = service_argv
-
-            def other(*arguments):
-                command = original(*arguments)
-                return [x.replace("LC_ALL=other", "LC_ALL=C") for x in command]
-
-            with mock.patch.object(sandbox, "service_argv", other):
-                with self.assertRaisesRegex(TeacherStop, "sandbox_unavailable"):
-                    running.__enter__()
-        self.assertIsNotNone(running._group)
-        self.assertFalse(running._populated())
-        self.assertEqual(self._units(), "")
-
-    def test_isolation_that_is_not_effective_stops_before_any_input(self):
-        bot = fake_bot(self.directory, "normal")
         original = service_argv
 
-        def weaker(*arguments):
-            return [x for x in original(*arguments) if "PrivateNetwork" not in x]
+        def other(*arguments):
+            return [x.replace("LC_ALL=C", "LC_ALL=other") for x in original(*arguments)]
 
-        with mock.patch.object(sandbox, "service_argv", weaker):
-            with self.assertRaisesRegex(TeacherStop, "isolation_not_effective.*net_"):
-                with SandboxedBot(bot, 0):
-                    self.fail("the bot must not be used")
-        self.assertEqual(self._units(), "")
+        with mock.patch.object(sandbox, "service_argv", other):
+            running = self._assert_never_started(bot, "sandbox_unavailable")
+        self.assertIsNotNone(running._group)
+
+    def test_no_bot_code_runs_when_isolation_is_not_effective(self):
+        bot = fake_bot(self.directory, "normal")
+        original = service_argv
+        for name, problem in (
+            ("PrivateNetwork", "net_"),
+            ("PrivateIPC", "ipc_"),
+            ("SystemCallFilter=", "syscall_filter"),
+        ):
+
+            def weaker(*arguments, name=name):
+                return [x for x in original(*arguments) if name not in x]
+
+            with self.subTest(name=name):
+                with mock.patch.object(sandbox, "service_argv", weaker):
+                    self._assert_never_started(
+                        bot, f"isolation_not_effective.*{problem}"
+                    )
+
+    def test_no_bot_code_runs_when_limits_are_not_effective(self):
+        bot = fake_bot(self.directory, "normal")
+        with mock.patch.object(sandbox, "limit_problems", return_value=["pids.max"]):
+            self._assert_never_started(bot, "isolation_not_effective: pids.max")
+
+    def test_no_bot_code_runs_when_the_bound_files_are_different(self):
+        bot = fake_bot(self.directory, "normal")
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        source = Path(temporary.name, "weights")
+        source.write_bytes(b"planned")
+        bot = dataclasses.replace(
+            bot, files=(*bot.files, BoundFile.measure(source, "/weights"))
+        )
+        with SandboxedBot(bot, 0) as running:
+            self.assertEqual(self._exchange(running, START), NONE)
+        original = service_argv
+
+        def swapped(*arguments):
+            # 計画と照合した後、bindされる直前に差し替える
+            source.write_bytes(b"swapped")
+            return original(*arguments)
+
+        with mock.patch.object(sandbox, "service_argv", swapped):
+            self._assert_never_started(bot, "bundle_mismatch: /weights")
+
+    def test_an_unconfirmed_recovery_stops_even_after_a_normal_end(self):
+        bot = fake_bot(self.directory, "normal", stop_seconds=2.0)
+        with self.assertRaisesRegex(TeacherStop, "recovery_unconfirmed"):
+            with SandboxedBot(bot, 0) as running:
+                self.assertEqual(self._exchange(running, START), NONE)
+                running.finish()
+                broken = mock.patch.object(sandbox, "_systemctl", return_value=None)
+                broken.start()
+        broken.stop()
+        self._assert_nothing_left(running)
 
 
 if __name__ == "__main__":

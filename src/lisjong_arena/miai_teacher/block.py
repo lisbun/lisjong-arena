@@ -1,24 +1,29 @@
 """教師bot 2席 対 lisjong Policy 2席の1ブロック（同じseedの6配置）と、その保存・検査。
 
 ```text
-BlockSpec（実行前に固定） --digest--> 局単位record（#439）のlock_digest
-実行 -> 局単位record + 教師の記録（渡した行と返答、CPU、メモリ）
-     -> 一時directoryで読み直して検査 -> 公開（途中で止まれば何も公開しない）
+BlockSpec（実行前に固定） --digest--> すべての記録
+run_block（公開の唯一の入口）
+  保存先を作り、実行IDを started.json に固定
+  -> 半荘ごとに、終わった時点の記録のdigestを取る
+  -> 一時directoryに書いて読み直し、digestと照合
+  -> 受領記録 receipt.json を書き、result/ として公開
+  途中で止まれば result/ を作らず、stopped.json に理由を残す
 ```
 
 - roleは **A＝教師、B＝lisjong Policy**。配置表・D・局単位recordの検査は、engine版AABB
   （``heuristic_candidate_engine_aabb``）のものをそのまま使う。
 - 席ごと・半荘ごとに、新しいbot processと新しいPolicyを作る。
-- 1つの半荘でも止まれば、ブロック全体を止める。飛ばしたり、やり直したりしない。
+- 1つの半荘でも止まれば、ブロック全体を止める。飛ばしたり、やり直したりしない。使った保存先は、
+  止まった後も、processが強制終了した後も、二度と使えない。
 - ここで使えるseedは、既知の開発用seedだけ。強さの対局に使うseedの予約・並列実行・時間の
   予算・t区間による判定は、まだ実装していない（#654）。
 """
 
 import contextlib
-import hashlib
 import platform
+import secrets
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -28,6 +33,7 @@ from lisjong_engine.match_state import MatchState
 from lisjong_arena._artifact_io import (
     canonical_json_text,
     parse_json_text,
+    sha256_bytes,
     staged_artifact_directory,
     write_new_artifact_file,
 )
@@ -55,6 +61,7 @@ from lisjong_arena.heuristic_candidate_engine_aabb.record_store import (
     HanchanCapture,
     RecordBindings,
     VerifiedKyokuRecords,
+    build_records,
     read_kyoku_records,
     require_bindings,
     write_kyoku_records,
@@ -72,13 +79,15 @@ from lisjong_arena.overall_champion_aabb.lock import document_identity
 from .errors import TeacherStop
 from .mjai_replies import NONE_REPLY, parse_reply
 from .mjai_stream import OPENING_EVENT, SEATS, WINDS, require_visible
-from .sandbox import ExternalBot, SandboxedBot
+from .sandbox import SYSTEM_FILES, ExternalBot, SandboxedBot, content_sha256
 from .seat import TeacherSeat, require_same_replies
 
 PROTOCOL_ID = "arena-miai-teacher-hanchan-v1"
 SPEC_SCHEMA = "arena-miai-teacher-block-spec-v1"
 MANIFEST_SCHEMA = "arena-miai-teacher-block-manifest-v1"
 TEACHER_SEAT_SCHEMA = "arena-miai-teacher-seat-v1"
+START_SCHEMA = "arena-miai-teacher-start-v1"
+RECEIPT_SCHEMA = "arena-miai-teacher-receipt-v1"
 STOP_SCHEMA = "arena-miai-teacher-stop-v1"
 METRICS_SCHEMA = "arena-miai-teacher-secondary-metrics-v1"
 
@@ -93,6 +102,10 @@ LAYOUT = replace(
     manifest_schema="arena-miai-teacher-record-manifest-v1",
 )
 
+STARTED_FILENAME = "started.json"
+RECEIPT_FILENAME = "receipt.json"
+STOPPED_FILENAME = "stopped.json"
+RESULT_DIRNAME = "result"
 MANIFEST_FILENAME = "manifest.json"
 SPEC_FILENAME = "spec.json"
 TEACHER_SEATS_FILENAME = "teacher-seats.jsonl"
@@ -113,6 +126,7 @@ _TEACHER_SEAT_FIELDS = frozenset(
         "decision_lines",
         "placement",
         "replayed",
+        "run_id",
         "schema",
         "seat",
         "seed",
@@ -121,7 +135,14 @@ _TEACHER_SEAT_FIELDS = frozenset(
     }
 )
 _MANIFEST_FIELDS = frozenset(
-    {"protocol", "records_manifest_sha256", "schema", "spec_digest", "teacher_seats"}
+    {
+        "protocol",
+        "records_manifest_sha256",
+        "run_id",
+        "schema",
+        "spec_digest",
+        "teacher_seats",
+    }
 )
 
 
@@ -212,6 +233,9 @@ def measure_environment(wheel_path: str) -> dict[str, object]:
         "host": {
             "kernel": platform.release(),
             "machine": platform.machine(),
+            "sandbox_files": {
+                name: content_sha256(Path(name).resolve()) for name in SYSTEM_FILES
+            },
             "systemd": systemd[1],
         },
     }
@@ -224,8 +248,42 @@ def measure_environment(wheel_path: str) -> dict[str, object]:
 
 @dataclass(frozen=True, slots=True)
 class PlayedHanchan:
+    """終わった1半荘。``digest`` は、終わった時点の中身と、実行ID・specを束ねる。"""
+
+    run_id: str
+    spec_digest: str
     capture: HanchanCapture
     teacher_seats: tuple[dict, ...]
+    digest: str
+
+
+def hanchan_digest(
+    run_id: str,
+    spec_digest: str,
+    hanchan: Mapping,
+    events: Mapping,
+    teacher_seats: Sequence[Mapping],
+) -> str:
+    """局単位record（第1・2層）と教師の記録を、保存する行のまま1つに束ねる。"""
+    return document_identity(
+        {
+            "event_facts": events,
+            "hanchan": hanchan,
+            "run_id": run_id,
+            "spec_digest": spec_digest,
+            "teacher_seats": list(teacher_seats),
+        }
+    )
+
+
+def seal_hanchan(
+    run_id: str, spec_digest: str, capture: HanchanCapture, rows: Sequence[dict]
+) -> PlayedHanchan:
+    hanchans, events, _ = build_records(
+        [capture], event_facts_required=True, layout=LAYOUT
+    )
+    digest = hanchan_digest(run_id, spec_digest, hanchans[0], events[0], rows)
+    return PlayedHanchan(run_id, spec_digest, capture, tuple(rows), digest)
 
 
 @contextlib.contextmanager
@@ -240,7 +298,7 @@ def _at(placement: int, seat: int | None, transcript: Sequence = ()):
         raise
 
 
-def play_hanchan(spec: BlockSpec, placement: int) -> PlayedHanchan:
+def play_hanchan(spec: BlockSpec, placement: int, run_id: str) -> PlayedHanchan:
     """1半荘を実行する。教師の席ごとに、隔離した新しいprocessを1つ使う。"""
     limits = spec.teacher.limits
     roles = placement_roles(placement)
@@ -265,6 +323,8 @@ def play_hanchan(spec: BlockSpec, placement: int) -> PlayedHanchan:
             teacher.on_delivery(items)
 
     with contextlib.ExitStack() as running:
+        # 最後に抜けるので、processの回収に失敗した時にも半荘の番号が付く
+        running.enter_context(_at(placement, None))
         for index, seat in enumerate(SEATS):
             if roles[index] == ROLE_POLICY:
                 policy = factory(**spec.policy.behavior_configuration)
@@ -299,6 +359,7 @@ def play_hanchan(spec: BlockSpec, placement: int) -> PlayedHanchan:
                     "decision_lines": teacher.decision_lines,
                     "placement": placement,
                     "replayed": placement in spec.replay_placements,
+                    "run_id": run_id,
                     "schema": TEACHER_SEAT_SCHEMA,
                     "seat": index,
                     "seed": spec.seed,
@@ -336,7 +397,7 @@ def play_hanchan(spec: BlockSpec, placement: int) -> PlayedHanchan:
         ),
         round_evidence=tuple(evidence),
     )
-    return PlayedHanchan(capture, tuple(rows))
+    return seal_hanchan(run_id, spec.digest, capture, rows)
 
 
 # ---------------------------------------------------------------------------
@@ -346,31 +407,30 @@ def play_hanchan(spec: BlockSpec, placement: int) -> PlayedHanchan:
 
 @dataclass(frozen=True, slots=True)
 class VerifiedBlock:
-    """保存物を読み、実行前のspecと照合した結果。強さの判定ではない。"""
+    """保存物を読み、実行前のspecと実行時の受領記録に照合した結果。強さの判定ではない。"""
 
     spec_digest: str
+    run_id: str
+    receipt_sha256: str
+    """受領記録のSHA-256。保存物とは別の場所（Issueなど）に残し、読む時に渡す。"""
     records: VerifiedKyokuRecords
     teacher_seats: tuple[dict, ...]
-
-
-def stop_path(destination: Path) -> Path:
-    return destination.with_name(f"{destination.name}.stopped.json")
 
 
 def run_block(
     destination: str | Path, spec: BlockSpec, *, wheel_path: str
 ) -> VerifiedBlock:
-    """6半荘を実行し、検査に通った時だけ保存する。
+    """6半荘を実行し、検査に通った時だけ公開する。
 
-    止まった時は ``<保存先>.stopped.json`` に理由だけを残し、結果は公開しない。
+    ``destination`` はまだ無いdirectory。作ることで、この実行だけのものにする。
     """
     destination = Path(destination)
-    stopped = stop_path(destination)
-    if destination.exists() or stopped.exists():
-        raise FileExistsError(f"refusing to overwrite: {destination}")
-    if not destination.parent.is_dir():
-        raise FileNotFoundError(f"parent directory does not exist: {destination}")
+    destination.mkdir()
+    run_id = secrets.token_hex(16)
     try:
+        write_new_artifact_file(
+            destination / STARTED_FILENAME, _started_text(spec, run_id)
+        )
         measured = measure_environment(wheel_path)
         if measured != spec.environment:
             raise TeacherStop("environment_mismatch", "the spec has another one")
@@ -379,36 +439,78 @@ def run_block(
             raise TeacherStop("environment_mismatch", "another Arena revision")
         if provenance["lisjong_revision"] != spec.policy.lisjong_revision:
             raise TeacherStop("environment_mismatch", "another lisjong revision")
-        played = [play_hanchan(spec, placement) for placement in PLACEMENTS]
-        return write_block(destination, spec, played)
+        played = [play_hanchan(spec, placement, run_id) for placement in PLACEMENTS]
+        return _publish(destination, spec, run_id, played)
     except BaseException as error:
         write_new_artifact_file(
-            stopped, canonical_json_text(_stop_document(spec, error))
+            destination / STOPPED_FILENAME,
+            canonical_json_text(_stop_document(spec, run_id, error)),
         )
         raise
 
 
-def _stop_document(spec: BlockSpec, error: BaseException) -> dict[str, object]:
-    stop = error if isinstance(error, TeacherStop) else None
+def _started_text(spec: BlockSpec, run_id: str) -> str:
+    return canonical_json_text(
+        {"run_id": run_id, "schema": START_SCHEMA, "spec_digest": spec.digest}
+    )
+
+
+def _chain(error: BaseException | None) -> Iterator[BaseException]:
+    """異常と、その元になった異常（新しい順）。"""
+    while error is not None:
+        yield error
+        hidden = error.__suppress_context__
+        error = error.__cause__ or (None if hidden else error.__context__)
+
+
+def _stop_document(
+    spec: BlockSpec, run_id: str, error: BaseException
+) -> dict[str, object]:
+    """起きた順に、すべての異常を残す（元の異常と、その後の回収の失敗など）。"""
+    stops = [
+        {"context": dict(item.context), "detail": item.detail, "reason": item.reason}
+        if isinstance(item, TeacherStop)
+        else {
+            "context": {},
+            "detail": f"{type(item).__name__}: {item}",
+            "reason": "internal_error",
+        }
+        for item in _chain(error)
+    ]
     return {
-        "context": dict(stop.context) if stop else {},
-        "detail": stop.detail if stop else f"{type(error).__name__}: {error}",
-        "reason": stop.reason if stop else "internal_error",
+        "run_id": run_id,
         "schema": STOP_SCHEMA,
         "spec_digest": spec.digest,
+        "stops": stops[::-1],
     }
 
 
-def write_block(
-    destination: Path, spec: BlockSpec, played: Sequence[PlayedHanchan]
+def _require_running(
+    destination: Path, spec: BlockSpec, run_id: str, *, allowed: set[str]
+) -> None:
+    """この実行が始めた保存先で、まだ止まっても終わってもいないこと。"""
+    names = {item.name for item in destination.iterdir()}
+    if STOPPED_FILENAME in names:
+        raise TeacherStop("already_stopped", "the run has stopped")
+    if names - allowed != {STARTED_FILENAME}:
+        raise TeacherStop("destination_in_use", "the run is not the only writer")
+    started = (destination / STARTED_FILENAME).read_text(encoding="utf-8")
+    if started != _started_text(spec, run_id):
+        raise TeacherStop("destination_in_use", "another run started here")
+
+
+def _publish(
+    destination: Path, spec: BlockSpec, run_id: str, played: Sequence[PlayedHanchan]
 ) -> VerifiedBlock:
-    """write-onceで保存する。公開の前に、保存したbytesを読み直して検査する。"""
-    destination = Path(destination)
-    if destination.exists():
-        raise FileExistsError(f"refusing to overwrite: {destination}")
+    """``run_block`` だけが使う。保存したbytesを読み直し、検査に通れば公開する。"""
+    _require_running(destination, spec, run_id, allowed=set())
+    for item in played:
+        # 保存の条件ではなく、対局した時の条件・実行IDと照合する
+        if (item.run_id, item.spec_digest) != (run_id, spec.digest):
+            raise TeacherStop("foreign_hanchan", "played by another run or spec")
     rows = [row for item in played for row in item.teacher_seats]
     text = "".join(canonical_line(row) for row in rows)
-    with staged_artifact_directory(destination) as staging:
+    with staged_artifact_directory(destination / RESULT_DIRNAME) as staging:
         records = write_kyoku_records(
             staging / RECORDS_DIRNAME,
             [item.capture for item in played],
@@ -421,17 +523,30 @@ def write_block(
         write_new_artifact_file(
             staging / SPEC_FILENAME, canonical_json_text(spec.to_document())
         )
-        manifest = {
-            "protocol": PROTOCOL_ID,
-            "records_manifest_sha256": records.manifest_sha256,
-            "schema": MANIFEST_SCHEMA,
-            "spec_digest": spec.digest,
-            "teacher_seats": _payload(text.encode("utf-8"), len(rows)),
-        }
-        write_new_artifact_file(
-            staging / MANIFEST_FILENAME, canonical_json_text(manifest)
+        manifest_text = canonical_json_text(
+            {
+                "protocol": PROTOCOL_ID,
+                "records_manifest_sha256": records.manifest_sha256,
+                "run_id": run_id,
+                "schema": MANIFEST_SCHEMA,
+                "spec_digest": spec.digest,
+                "teacher_seats": _payload(text.encode("utf-8"), len(rows)),
+            }
         )
-        verified = read_block(staging, spec)
+        write_new_artifact_file(staging / MANIFEST_FILENAME, manifest_text)
+        receipt = {
+            "hanchans": [item.digest for item in played],
+            "manifest_sha256": sha256_bytes(manifest_text.encode("utf-8")),
+            "run_id": run_id,
+            "schema": RECEIPT_SCHEMA,
+            "spec_digest": spec.digest,
+        }
+        receipt_text = canonical_json_text(receipt)
+        verified = _verify_result(
+            staging, spec, receipt, sha256_bytes(receipt_text.encode("utf-8"))
+        )
+        _require_running(destination, spec, run_id, allowed={staging.name})
+        write_new_artifact_file(destination / RECEIPT_FILENAME, receipt_text)
     return verified
 
 
@@ -440,7 +555,7 @@ def _payload(data: bytes, rows: int) -> dict[str, object]:
         "bytes": len(data),
         "rows": rows,
         "schema": TEACHER_SEAT_SCHEMA,
-        "sha256": hashlib.sha256(data).hexdigest(),
+        "sha256": sha256_bytes(data),
     }
 
 
@@ -454,9 +569,34 @@ def _require(condition: bool, message: str) -> None:
         raise BlockArtifactError(message)
 
 
-def read_block(path: str | Path, spec: BlockSpec) -> VerifiedBlock:
-    """保存物を、callerが持つ実行前のspecと照合する（保存物の中のspecは信用しない）。"""
+def read_block(
+    path: str | Path, spec: BlockSpec, *, receipt_sha256: str
+) -> VerifiedBlock:
+    """公開済みの保存物を、callerが別に持つ値と照合する。
+
+    ``spec`` は実行前に固定した条件、``receipt_sha256`` は ``run_block`` が返した値。どちらも
+    保存物の中からは取らない。止まった実行の保存先は、中身があっても読まない。
+    """
     root = Path(path)
+    names = {item.name for item in root.iterdir()}
+    _require(STOPPED_FILENAME not in names, "the run has stopped")
+    _require(
+        names == {STARTED_FILENAME, RECEIPT_FILENAME, RESULT_DIRNAME},
+        "unexpected files beside the result",
+    )
+    data = (root / RECEIPT_FILENAME).read_bytes()
+    _require(sha256_bytes(data) == receipt_sha256, "the receipt is different")
+    receipt = parse_json_text(data.decode("utf-8"))
+    started = (root / STARTED_FILENAME).read_text(encoding="utf-8")
+    _require(
+        started == _started_text(spec, receipt["run_id"]), "another run started here"
+    )
+    return _verify_result(root / RESULT_DIRNAME, spec, receipt, receipt_sha256)
+
+
+def _verify_result(
+    root: Path, spec: BlockSpec, receipt: Mapping, receipt_sha256: str
+) -> VerifiedBlock:
     names = {MANIFEST_FILENAME, SPEC_FILENAME, TEACHER_SEATS_FILENAME, RECORDS_DIRNAME}
     _require(
         {item.name for item in root.iterdir()} == names, "unexpected artifact files"
@@ -465,15 +605,26 @@ def read_block(path: str | Path, spec: BlockSpec) -> VerifiedBlock:
     _require(
         saved_spec == canonical_json_text(spec.to_document()), "the spec is different"
     )
-    manifest = parse_json_text((root / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    _require(
+        (receipt["schema"], receipt["spec_digest"]) == (RECEIPT_SCHEMA, spec.digest),
+        "the receipt belongs to another schema or spec",
+    )
+    run_id = receipt["run_id"]
+    manifest_bytes = (root / MANIFEST_FILENAME).read_bytes()
+    _require(
+        sha256_bytes(manifest_bytes) == receipt["manifest_sha256"],
+        "the manifest differs from the receipt",
+    )
+    manifest = parse_json_text(manifest_bytes.decode("utf-8"))
     _require(
         type(manifest) is dict and set(manifest) == _MANIFEST_FIELDS,
         "invalid manifest fields",
     )
     _require(
         (manifest["schema"], manifest["protocol"], manifest["spec_digest"])
-        == (MANIFEST_SCHEMA, PROTOCOL_ID, spec.digest),
-        "the manifest belongs to another schema, protocol or spec",
+        == (MANIFEST_SCHEMA, PROTOCOL_ID, spec.digest)
+        and manifest["run_id"] == run_id,
+        "the manifest belongs to another schema, protocol, spec or run",
     )
     records = read_kyoku_records(
         root / RECORDS_DIRNAME, event_facts_required=True, layout=LAYOUT
@@ -509,8 +660,23 @@ def read_block(path: str | Path, spec: BlockSpec) -> VerifiedBlock:
         "missing, extra, repeated or reordered teacher records",
     )
     for row in rows:
+        _require(row["run_id"] == run_id, "a teacher record belongs to another run")
         _verify_teacher_seat(row, records.hanchans[row["placement"]], spec)
-    return VerifiedBlock(spec.digest, records, tuple(rows))
+    digests = [
+        hanchan_digest(
+            run_id,
+            spec.digest,
+            hanchan,
+            events,
+            [row for row in rows if row["placement"] == hanchan["placement"]],
+        )
+        for hanchan, events in zip(records.hanchans, records.event_facts, strict=True)
+    ]
+    _require(
+        digests == receipt["hanchans"],
+        "a hanchan differs from the one recorded when it was played",
+    )
+    return VerifiedBlock(spec.digest, run_id, receipt_sha256, records, tuple(rows))
 
 
 def _verify_teacher_seat(row: Mapping, hanchan: Mapping, spec: BlockSpec) -> None:
@@ -645,7 +811,5 @@ __all__ = [
     "play_hanchan",
     "read_block",
     "run_block",
-    "stop_path",
     "summarize_block",
-    "write_block",
 ]

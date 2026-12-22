@@ -1,6 +1,7 @@
 """教師bot接続のtest用の部品。Miaiのコード・重みは使わない。"""
 
 import json
+import time
 
 from _engine_aabb_protocol_fixtures import ARENA_REVISION, ENVIRONMENT, INCUMBENT
 from _miai_teacher_fake_bot import reply as passive_reply
@@ -47,7 +48,12 @@ BOT = ExternalBot(
 SEED = 472_005
 MEASURED = {
     "arena": ENVIRONMENT,
-    "host": {"kernel": "6.0", "machine": "x86_64", "systemd": "255"},
+    "host": {
+        "kernel": "6.0",
+        "machine": "x86_64",
+        "sandbox_files": {"/usr/bin/sh": "e" * 64},
+        "systemd": "255",
+    },
 }
 SPEC = BlockSpec(
     seed=SEED,
@@ -209,8 +215,8 @@ class InProcessBot:
     def answer(self, event):
         return passive_reply(event, self.seat)
 
-    def exchange(self, line, seconds):
-        assert seconds > 0
+    def exchange(self, line, deadline):
+        assert deadline > time.monotonic()
         self.lines.append(line)
         reply = self.answer(json.loads(line))
         return json.dumps(reply, separators=(",", ":")).encode()

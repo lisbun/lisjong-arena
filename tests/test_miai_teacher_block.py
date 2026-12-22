@@ -9,6 +9,7 @@ import copy
 import dataclasses
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -26,7 +27,11 @@ from _miai_teacher_fixtures import (
     PassivePolicy,
 )
 
-from lisjong_arena.heuristic_candidate_engine_aabb.kyoku_record import KyokuRecordError
+from lisjong_arena._artifact_io import canonical_json_text, sha256_bytes
+from lisjong_arena.heuristic_candidate_engine_aabb.kyoku_record import (
+    KyokuRecordError,
+    canonical_line,
+)
 from lisjong_arena.heuristic_candidate_engine_aabb.protocol import (
     EngineAabbProtocolError,
 )
@@ -39,16 +44,26 @@ from lisjong_arena.miai_teacher.block import (
     play_hanchan,
     read_block,
     run_block,
-    stop_path,
     summarize_block,
-    write_block,
 )
 from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.miai_teacher.mjai_stream import WINDS
 
+RUN = "0" * 32
+OTHER_RUN = "1" * 32
+
 
 def patched(**attributes):
     return mock.patch.multiple(block, **attributes)
+
+
+def again(item: PlayedHanchan, run_id: str, spec=SPEC, rows=None) -> PlayedHanchan:
+    """同じ内容を、別の実行・別の条件で対局し終えたものとして作り直す。"""
+    rows = copy.deepcopy(list(item.teacher_seats if rows is None else rows))
+    for row in rows:
+        if "run_id" in row:
+            row["run_id"] = run_id
+    return block.seal_hanchan(run_id, spec.digest, item.capture, rows)
 
 
 def synthetic(spec: BlockSpec, placement: int, script=SCRIPT_Y) -> PlayedHanchan:
@@ -76,6 +91,7 @@ def synthetic(spec: BlockSpec, placement: int, script=SCRIPT_Y) -> PlayedHanchan
                 {
                     "type": "start_kyoku",
                     "bakaze": WINDS[kyoku["prevailing_wind"]],
+                    "dora_marker": "1m",
                     "kyoku": kyoku["hand_number"],
                     "honba": kyoku["honba"],
                     "kyotaku": kyoku["riichi_sticks_before"],
@@ -89,7 +105,10 @@ def synthetic(spec: BlockSpec, placement: int, script=SCRIPT_Y) -> PlayedHanchan
         lines += [{"type": "end_kyoku"}, {"type": "end_game"}]
         counts[index] = len(decisions)
         transcript = [
-            [json.dumps(line), bot.exchange(json.dumps(line), 1).decode()]
+            [
+                json.dumps(line),
+                bot.exchange(json.dumps(line), time.monotonic() + 9).decode(),
+            ]
             for line in lines
         ]
         rows.append(
@@ -97,6 +116,7 @@ def synthetic(spec: BlockSpec, placement: int, script=SCRIPT_Y) -> PlayedHanchan
                 "decision_lines": decisions,
                 "placement": placement,
                 "replayed": placement in spec.replay_placements,
+                "run_id": RUN,
                 "schema": block.TEACHER_SEAT_SCHEMA,
                 "seat": index,
                 "seed": spec.seed,
@@ -114,7 +134,7 @@ def synthetic(spec: BlockSpec, placement: int, script=SCRIPT_Y) -> PlayedHanchan
         policy_call_counts=tuple(counts),
         selector_call_counts=tuple(counts),
     )
-    return PlayedHanchan(type(base)(**values), tuple(rows))
+    return block.seal_hanchan(RUN, spec.digest, type(base)(**values), rows)
 
 
 class PlayHanchanTest(unittest.TestCase):
@@ -122,7 +142,7 @@ class PlayHanchanTest(unittest.TestCase):
         InProcessBot.created, PassivePolicy.created = [], []
         factory = mock.Mock(return_value=PassivePolicy)
         with patched(SandboxedBot=InProcessBot, resolve_factory=factory):
-            played = play_hanchan(SPEC, 0)
+            played = play_hanchan(SPEC, 0, RUN)
         # 教師2席＋聞き直し2席。Policyは席ごとに新しい
         self.assertEqual([bot.seat for bot in InProcessBot.created], [0, 1, 0, 1])
         self.assertTrue(all(b.finished and b.closed for b in InProcessBot.created))
@@ -136,6 +156,7 @@ class PlayHanchanTest(unittest.TestCase):
         )
         self.assertTrue(status.valid)
         self.assertEqual([row["seat"] for row in played.teacher_seats], [0, 1])
+        self.assertEqual((played.run_id, played.spec_digest), (RUN, SPEC.digest))
         for row in played.teacher_seats:
             block._verify_teacher_seat(row, hanchans[0], SPEC)
             self.assertGreater(len(row["decision_lines"]), 100)
@@ -156,12 +177,38 @@ class PlayHanchanTest(unittest.TestCase):
         factory = mock.Mock(return_value=PassivePolicy)
         with patched(SandboxedBot=Illegal, resolve_factory=factory):
             with self.assertRaises(TeacherStop) as caught:
-                play_hanchan(SPEC, 5)
+                play_hanchan(SPEC, 5, RUN)
         stop = caught.exception
         self.assertEqual(stop.reason, "illegal_action")
         self.assertEqual((stop.context["placement"], stop.context["seat"]), (5, 3))
         self.assertIn('"tsumo"', stop.context["lines"][-1][0])
         self.assertTrue(all(bot.closed for bot in InProcessBot.created))
+
+    def test_a_failed_recovery_names_the_hanchan_and_keeps_the_first_error(self):
+        class Unrecovered(InProcessBot):
+            def exchange(self, line, deadline):
+                if self.seat == 1 and b'"tsumo"' in line:
+                    raise TeacherStop("reply_timeout")
+                return super().exchange(line, deadline)
+
+            def __exit__(self, kind, error, traceback):
+                super().__exit__(kind, error, traceback)
+                if self.seat == 1:
+                    raise TeacherStop("recovery_unconfirmed", seat=1) from error
+
+        factory = mock.Mock(return_value=PassivePolicy)
+        with patched(SandboxedBot=Unrecovered, resolve_factory=factory):
+            with self.assertRaises(TeacherStop) as caught:
+                play_hanchan(SPEC, 0, RUN)
+        stops = block._stop_document(SPEC, RUN, caught.exception)["stops"]
+        self.assertEqual(
+            [item["reason"] for item in stops],
+            ["reply_timeout", "recovery_unconfirmed"],
+        )
+        for item in stops:
+            self.assertEqual(
+                (item["context"]["placement"], item["context"]["seat"]), (0, 1)
+            )
 
 
 class BlockTest(unittest.TestCase):
@@ -176,30 +223,57 @@ class BlockTest(unittest.TestCase):
         self.destination = self.parent / "block"
 
     def _run(self, spec=SPEC, *, play=None, measured=MEASURED):
-        by_placement = lambda _spec, placement: self.played[placement]  # noqa: E731
+        def played(_spec, placement, run_id):
+            return again(self.played[placement], run_id)
+
         with patched(
             measure_environment=mock.Mock(return_value=measured),
-            play_hanchan=mock.Mock(side_effect=play or by_placement),
+            play_hanchan=mock.Mock(side_effect=play or played),
         ):
             return run_block(self.destination, spec, wheel_path=WHEEL_PATH)
+
+    def _start(self, destination, spec=SPEC, run_id=RUN):
+        destination.mkdir()
+        (destination / block.STARTED_FILENAME).write_text(
+            block._started_text(spec, run_id), encoding="utf-8"
+        )
 
     def _changed(self, placement, **changes):
         item = self.played[placement]
         rows = copy.deepcopy(list(item.teacher_seats))
         rows[0].update(changes)
         played = list(self.played)
-        played[placement] = PlayedHanchan(item.capture, tuple(rows))
+        played[placement] = again(item, RUN, rows=rows)
         return played
 
-    def _rejects(self, played, message=""):
-        with self.assertRaisesRegex((BlockArtifactError, TeacherStop), message):
-            write_block(self.destination, SPEC, played)
-        self.assertEqual(list(self.parent.iterdir()), [])
+    def _rejects(self, played, message="", *, spec=SPEC, run_id=RUN):
+        """公開の直前に渡しても、何も公開しないこと。"""
+        destination = Path(tempfile.mkdtemp(dir=self.parent), "block")
+        self._start(destination, spec, run_id)
+        kinds = (BlockArtifactError, KyokuRecordError, TeacherStop)
+        with self.assertRaisesRegex(kinds, message):
+            block._publish(destination, spec, run_id, played)
+        self.assertEqual(self._names(destination), {block.STARTED_FILENAME})
+
+    @staticmethod
+    def _names(directory):
+        return {item.name for item in directory.iterdir()}
+
+    def _stops(self, destination=None):
+        path = (destination or self.destination) / block.STOPPED_FILENAME
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def _read(self, written, spec=SPEC):
+        return read_block(self.destination, spec, receipt_sha256=written.receipt_sha256)
 
     def test_block_is_saved_verified_and_summarized(self):
         written = self._run()
-        self.assertEqual(read_block(self.destination, SPEC), written)
+        self.assertEqual(self._read(written), written)
         self.assertEqual([p.name for p in self.parent.iterdir()], ["block"])
+        self.assertEqual(
+            self._names(self.destination),
+            {block.STARTED_FILENAME, block.RECEIPT_FILENAME, block.RESULT_DIRNAME},
+        )
         self.assertEqual(written.records.bindings.lock_digest, SPEC.digest)
         summary = summarize_block(written)
         # 同じ半荘を6配置に使うので、席の合計は両者で打ち消し合う
@@ -222,29 +296,90 @@ class BlockTest(unittest.TestCase):
             self.assertIn(name, text)
 
     def test_a_stop_publishes_nothing_but_the_reason(self):
-        def play(_spec, placement):
+        def play(_spec, placement, run_id):
             if placement == 4:
                 raise TeacherStop(
-                    "reply_timeout", "slow", placement=4, seat=1, lines=[]
-                )
-            return self.played[placement]
+                    "recovery_unconfirmed", "left", placement=4, seat=1
+                ) from TeacherStop("reply_timeout", "slow", placement=4, seat=1)
+            return again(self.played[placement], run_id)
 
         with self.assertRaises(TeacherStop):
             self._run(play=play)
-        self.assertEqual(list(self.parent.iterdir()), [stop_path(self.destination)])
-        document = json.loads(stop_path(self.destination).read_text(encoding="utf-8"))
-        self.assertEqual(document["reason"], "reply_timeout")
-        self.assertEqual(document["context"]["placement"], 4)
+        self.assertEqual(
+            self._names(self.destination),
+            {block.STARTED_FILENAME, block.STOPPED_FILENAME},
+        )
+        document = self._stops()
+        # 元の異常と、その後の回収の失敗を、起きた順に残す
+        self.assertEqual(
+            [(item["reason"], item["detail"]) for item in document["stops"]],
+            [("reply_timeout", "slow"), ("recovery_unconfirmed", "left")],
+        )
+        self.assertEqual(document["stops"][0]["context"]["placement"], 4)
         self.assertEqual(document["spec_digest"], SPEC.digest)
         # 止まった後に、同じ保存先で黙ってやり直せない
         with self.assertRaises(FileExistsError):
             self._run()
 
+    def test_a_stopped_destination_never_holds_a_result(self):
+        stopped = block.STOPPED_FILENAME
+        # 停止した後の、直接の公開
+        self._start(self.destination)
+        (self.destination / stopped).write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(TeacherStop, "already_stopped"):
+            block._publish(self.destination, SPEC, RUN, self.played)
+        self.assertNotIn(block.RESULT_DIRNAME, self._names(self.destination))
+        for name in ("write_block", "stop_path"):
+            self.assertFalse(hasattr(block, name))
+
+        # 一時directoryで検査している間の停止
+        self.destination = self.parent / "staging"
+        verify = block._verify_result
+
+        def stop_meanwhile(*arguments):
+            verified = verify(*arguments)
+            (self.destination / stopped).write_text("{}", encoding="utf-8")
+            return verified
+
+        self._start(self.destination)
+        with patched(_verify_result=stop_meanwhile):
+            with self.assertRaisesRegex(TeacherStop, "already_stopped"):
+                block._publish(self.destination, SPEC, RUN, self.played)
+        self.assertEqual(
+            self._names(self.destination), {block.STARTED_FILENAME, stopped}
+        )
+
+        # 停止記録と結果が併存する保存物
+        self.destination = self.parent / "both"
+        written = self._run()
+        self._read(written)
+        (self.destination / stopped).write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(BlockArtifactError, "the run has stopped"):
+            self._read(written)
+
+    def test_a_destination_belongs_to_one_run(self):
+        # 強制終了で停止記録が残らなかった保存先も、使い直せない
+        self._start(self.destination)
+        with self.assertRaises(FileExistsError):
+            self._run()
+        for spec, run_id in (
+            (SPEC, OTHER_RUN),
+            (dataclasses.replace(SPEC, seed=472_006), RUN),
+        ):
+            with self.assertRaisesRegex(TeacherStop, "another run started here"):
+                block._publish(self.destination, spec, run_id, self.played)
+        block._publish(self.destination, SPEC, RUN, self.played)
+        with self.assertRaisesRegex(TeacherStop, "destination_in_use"):
+            block._publish(self.destination, SPEC, RUN, self.played)
+
     def test_other_errors_and_other_environments_stop_too(self):
         with self.assertRaises(RuntimeError):
             self._run(play=mock.Mock(side_effect=RuntimeError("engine")))
-        document = json.loads(stop_path(self.destination).read_text(encoding="utf-8"))
-        self.assertEqual(document["reason"], "internal_error")
+        (stop,) = self._stops()["stops"]
+        self.assertEqual(
+            (stop["reason"], stop["detail"]),
+            ("internal_error", "RuntimeError: engine"),
+        )
         for name, measured in {
             "kernel": {**MEASURED, "host": {**MEASURED["host"], "kernel": "7"}},
             "arena": MEASURED,
@@ -261,14 +396,14 @@ class BlockTest(unittest.TestCase):
             with self.assertRaisesRegex(TeacherStop, "environment_mismatch"):
                 self._run(spec, play=play, measured=measured)
             play.assert_not_called()
-            self.assertFalse(self.destination.exists())
+            self.assertEqual(
+                self._stops()["stops"][0]["reason"], "environment_mismatch"
+            )
 
     def test_existing_output_is_not_overwritten(self):
         self.destination.mkdir()
         with self.assertRaises(FileExistsError):
             self._run()
-        with self.assertRaises(FileExistsError):
-            write_block(self.destination, SPEC, self.played)
         self.assertEqual(list(self.destination.iterdir()), [])
 
     def test_missing_extra_repeated_and_reordered_hanchans_are_rejected(self):
@@ -281,17 +416,49 @@ class BlockTest(unittest.TestCase):
             [played[0], *played[:5]],
         ):
             with self.subTest(count=len(case)):
-                with self.assertRaises((BlockArtifactError, KyokuRecordError)):
-                    write_block(self.destination, SPEC, case)
-                self.assertEqual(list(self.parent.iterdir()), [])
+                self._rejects(case)
 
     def test_missing_extra_and_foreign_teacher_records_are_rejected(self):
         first = self.played[0]
         one, two = first.teacher_seats
         for rows in ((one,), (one, two, two), (two, one), (one, one), ()):
             with self.subTest(count=len(rows)):
-                changed = PlayedHanchan(first.capture, rows)
+                changed = again(first, RUN, rows=rows)
                 self._rejects([changed, *self.played[1:]], "teacher records")
+
+    def test_hanchans_of_another_run_or_spec_are_rejected(self):
+        """局の進み方が同じで、値だけでは区別できない別の対局。"""
+        host = {**MEASURED["host"], "kernel": "7"}
+        other_spec = dataclasses.replace(SPEC, environment={**MEASURED, "host": host})
+        # 環境だけが違う条件で対局したものを、このspecで保存する。またはその逆
+        self._rejects(self.played, "foreign_hanchan", spec=other_spec)
+        others = [again(item, RUN, other_spec) for item in self.played]
+        self._rejects([*self.played[:5], others[5]], "foreign_hanchan")
+        # 同じ条件でやり直した別の実行
+        rows = copy.deepcopy(list(self.played[3].teacher_seats))
+        rows[1]["usage"]["cpu_microseconds"] += 1
+        rerun = again(self.played[3], OTHER_RUN, rows=rows)
+        head, tail = self.played[:3], self.played[4:]
+        self._rejects([*head, rerun, *tail], "foreign_hanchan")
+        # その教師の行だけを混ぜる。実行IDを書き換えても、対局した時の記録と合わない
+        for run_id, message in (
+            (OTHER_RUN, "belongs to another run"),
+            (RUN, "recorded when it was played"),
+        ):
+            mixed = copy.deepcopy(list(self.played[3].teacher_seats))
+            mixed[1] = {**rerun.teacher_seats[1], "run_id": run_id}
+            item = dataclasses.replace(self.played[3], teacher_seats=tuple(mixed))
+            with self.subTest(run_id=run_id):
+                self._rejects([*head, item, *tail], message)
+        # 局単位recordだけを、教師の行と違う配置の対局に替える
+        item = dataclasses.replace(
+            self.played[3],
+            capture=dataclasses.replace(
+                self.played[3].capture, match=self.played[4].capture.match
+            ),
+            digest=self.played[4].digest,
+        )
+        self._rejects([*head, item, *tail], "recorded when it was played")
 
     def test_teacher_records_from_another_game_are_rejected(self):
         # 同じseed・配置・席だが、局の進み方が違う別の対局のやり取り
@@ -300,7 +467,7 @@ class BlockTest(unittest.TestCase):
         self._rejects(
             [
                 *self.played[:2],
-                PlayedHanchan(self.played[2].capture, tuple(rows)),
+                again(self.played[2], RUN, rows=rows),
                 *self.played[3:],
             ],
             "decisions differ",
@@ -335,29 +502,69 @@ class BlockTest(unittest.TestCase):
                 self._rejects(self._changed(1, **changes), message)
 
     def test_tampered_files_are_rejected_on_read(self):
-        self._run()
-        for name in (
-            block.MANIFEST_FILENAME,
-            block.SPEC_FILENAME,
-            block.TEACHER_SEATS_FILENAME,
-            f"{block.RECORDS_DIRNAME}/manifest.json",
+        written = self._run()
+        result = self.destination / block.RESULT_DIRNAME
+        for path in (
+            self.destination / block.STARTED_FILENAME,
+            self.destination / block.RECEIPT_FILENAME,
+            result / block.MANIFEST_FILENAME,
+            result / block.SPEC_FILENAME,
+            result / block.TEACHER_SEATS_FILENAME,
+            result / block.RECORDS_DIRNAME / "manifest.json",
         ):
-            with self.subTest(name=name):
-                path = self.destination / name
+            with self.subTest(name=path.name):
                 original = path.read_bytes()
                 path.write_bytes(original.replace(b"4", b"5", 1))
                 with self.assertRaises(ValueError):
-                    read_block(self.destination, SPEC)
+                    self._read(written)
                 path.write_bytes(original)
-        extra = self.destination / "extra.json"
-        extra.write_text("{}", encoding="utf-8")
-        with self.assertRaisesRegex(BlockArtifactError, "unexpected artifact files"):
-            read_block(self.destination, SPEC)
-        extra.unlink()
-        read_block(self.destination, SPEC)
+        for directory in (self.destination, result):
+            extra = directory / "extra.json"
+            extra.write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(BlockArtifactError, "unexpected"):
+                self._read(written)
+            extra.unlink()
+        self._read(written)
+
+    def test_consistently_rewritten_files_are_rejected_on_read(self):
+        """値と、保存物の中のhashを、つじつまが合うように全部書き換えた場合。"""
+        written = self._run()
+        result = self.destination / block.RESULT_DIRNAME
+        rows = copy.deepcopy(list(written.teacher_seats))
+        rows[0]["usage"]["cpu_microseconds"] -= 1
+        text = "".join(canonical_line(row) for row in rows)
+        (result / block.TEACHER_SEATS_FILENAME).write_text(text, encoding="utf-8")
+
+        def rewrite(path, **changes):
+            document = json.loads(path.read_text(encoding="utf-8"))
+            path.write_text(
+                canonical_json_text({**document, **changes}), encoding="utf-8"
+            )
+            return sha256_bytes(path.read_bytes())
+
+        manifest_sha256 = rewrite(
+            result / block.MANIFEST_FILENAME,
+            teacher_seats=block._payload(text.encode("utf-8"), len(rows)),
+        )
+        with self.assertRaisesRegex(BlockArtifactError, "differs from the receipt"):
+            self._read(written)
+        receipt = self.destination / block.RECEIPT_FILENAME
+        document = json.loads(receipt.read_text(encoding="utf-8"))
+        first = written.records.hanchans[0], written.records.event_facts[0]
+        digest = block.hanchan_digest(written.run_id, SPEC.digest, *first, rows[:2])
+        forged = rewrite(
+            receipt,
+            manifest_sha256=manifest_sha256,
+            hanchans=[digest, *document["hanchans"][1:]],
+        )
+        # 受領記録まで書き換えると、中だけでは見分けられない
+        read_block(self.destination, SPEC, receipt_sha256=forged)
+        # 保存物の外に控えた値が、それを見つける
+        with self.assertRaisesRegex(BlockArtifactError, "the receipt is different"):
+            self._read(written)
 
     def test_a_block_of_another_spec_is_rejected(self):
-        self._run()
+        written = self._run()
         other_bot = dataclasses.replace(
             BOT, files=(dataclasses.replace(BOT.files[0], sha256="c" * 64),)
         )
@@ -373,8 +580,8 @@ class BlockTest(unittest.TestCase):
             with self.subTest(changes=list(changes)):
                 spec = dataclasses.replace(SPEC, **changes)
                 self.assertNotEqual(spec.digest, SPEC.digest)
-                with self.assertRaisesRegex(BlockArtifactError, "spec is different"):
-                    read_block(self.destination, spec)
+                with self.assertRaisesRegex(BlockArtifactError, "another run started"):
+                    self._read(written, spec)
 
 
 class SpecTest(unittest.TestCase):

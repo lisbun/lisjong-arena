@@ -73,9 +73,7 @@ class TeacherSeat:
     def _send(self, event: dict, deadline: float) -> dict:
         line = event_line(event)
         self.transcript.append((line, ""))
-        raw = self._bot.exchange(
-            line.encode("ascii"), max(0.0, deadline - time.monotonic())
-        )
+        raw = self._bot.exchange(line.encode("ascii"), deadline)
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
@@ -90,7 +88,7 @@ def require_same_replies(
     """同じ行を新しいprocessへ渡し、全行の返答が同じであること。"""
     for index, (line, expected) in enumerate(transcript):
         seconds = reply_seconds if index else start_seconds
-        reply = bot.exchange(line.encode("ascii"), seconds)
+        reply = bot.exchange(line.encode("ascii"), time.monotonic() + seconds)
         if reply != expected.encode("utf-8"):
             raise TeacherStop(
                 "nondeterministic_reply", f"line {index} has another reply"

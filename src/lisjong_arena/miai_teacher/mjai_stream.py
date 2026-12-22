@@ -384,11 +384,45 @@ class SeatEventStream:
         return (*closing, {"type": "end_game"})
 
 
+_FIELDS = {
+    "start_game": (),
+    "start_kyoku": (
+        "bakaze",
+        "dora_marker",
+        "honba",
+        "kyoku",
+        "kyotaku",
+        "oya",
+        "scores",
+        "tehais",
+    ),
+    "tsumo": ("actor", "pai"),
+    "dahai": ("actor", "pai", "tsumogiri"),
+    "reach": ("actor",),
+    "reach_accepted": ("actor",),
+    "dora": ("dora_marker",),
+    "chi": ("actor", "consumed", "pai", "target"),
+    "pon": ("actor", "consumed", "pai", "target"),
+    "daiminkan": ("actor", "consumed", "pai", "target"),
+    "ankan": ("actor", "consumed"),
+    "kakan": ("actor", "consumed", "pai"),
+    "end_kyoku": (),
+    "end_game": (),
+}
+"""渡してよい行の種類と項目。これ以外が混ざれば送らずに止める。"""
+
+
 def require_visible(event: Mapping, seat: int) -> None:
-    """他家の配牌とツモが ``?`` だけであること（送る直前と、保存物の読込時に使う）。"""
-    if event["type"] == "start_kyoku":
+    """決めた項目だけを持ち、他家の配牌とツモが ``?`` だけであること。
+
+    送る直前と、保存物の読込時に使う。
+    """
+    kind = event.get("type")
+    if set(event) != {"type", *_FIELDS.get(kind, ("unknown type",))}:
+        raise TeacherStop("hidden_information", f"unexpected fields in {kind!r}")
+    if kind == "start_kyoku":
         hidden = [hand for index, hand in enumerate(event["tehais"]) if index != seat]
-    elif event["type"] == "tsumo" and event["actor"] != seat:
+    elif kind == "tsumo" and event["actor"] != seat:
         hidden = [[event["pai"]]]
     else:
         return

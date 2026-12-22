@@ -59,12 +59,21 @@ def reply(event, seat):
     return NONE
 
 
+STARTED = "the fake bot started"
+"""起動した証拠。許可の前に動いていれば、標準エラー出力に残る。"""
+
+
 def main():
+    print(STARTED, file=sys.stderr, flush=True)
     seat, mode, *extra = int(sys.argv[1]), *sys.argv[2:]
-    if mode == "child":
+    if mode == "deaf":
+        time.sleep(3_600)
+    if mode in ("child", "holder"):
         if os.fork() == 0:
-            os.close(1)
-            time.sleep(3_600)
+            if mode == "child":
+                os.close(1)
+            time.sleep(float(extra[0]) if extra else 3_600)
+            os._exit(0)
     turns = 0
     for line in sys.stdin:
         event = json.loads(line)
@@ -75,6 +84,8 @@ def main():
             answer = {**answer, "pai": "1m" if event["pai"] != "1m" else "9m"}
         elif own_turn and mode == "changing" and turns == 2:
             answer = {**answer, "tsumogiri": time.time_ns() % 2 == 0}
+        elif own_turn and mode == "slow":
+            time.sleep(0.5)
         elif own_turn and mode == "silent":
             time.sleep(3_600)
         elif own_turn and mode == "crash":
@@ -92,6 +103,8 @@ def main():
         print(json.dumps(answer, separators=(",", ":")), flush=True)
     if mode == "late":
         print(json.dumps(NONE), flush=True)
+    if mode == "partial":
+        print("no newline", end="", flush=True)
     if mode == "exit-code":
         sys.exit(3)
 
