@@ -22,8 +22,8 @@ from lisjong_engine.action_descriptor import (
     RonActionDescriptor,
     TsumoActionDescriptor,
 )
-from lisjong_engine.observation import ObservationDecisionKind, SeatObservation
-from lisjong_engine.public_state import PublicMeldType, PublicRiichiStatus, PublicTile
+from lisjong_engine.observation import SeatObservation
+from lisjong_engine.public_state import PublicMeldType, PublicTile
 
 from lisjong_arena._artifact_io import parse_json_text
 
@@ -132,7 +132,7 @@ def select_action(
     observation: SeatObservation,
     options: Sequence[ActionDescriptor],
 ) -> ActionDescriptor:
-    """返答に対応する合法手を返す。無ければ ``illegal_action`` か ``rule_difference``。"""
+    """返答に対応する合法手を返す。無ければ止める。"""
     if reply["type"] == "none":
         matches = [item for item in options if isinstance(item, PassActionDescriptor)]
     else:
@@ -140,43 +140,16 @@ def select_action(
         matches = [item for item in options if item == wanted]
     if len(matches) == 1:
         return matches[0]
-    if _is_riichi_ankan(reply, observation):
-        raise TeacherStop(
-            "rule_difference",
-            "ankan after riichi: Miai keeps only the waits, the engine rule also "
-            "keeps the hand decomposition",
-        )
     raise TeacherStop(
         "illegal_action",
         f"{reply['type']} is not among the {len(options)} legal actions",
     )
 
 
-def _is_riichi_ankan(reply: Mapping, observation: SeatObservation) -> bool:
-    if (
-        reply["type"] != "ankan"
-        or observation.decision_kind is not ObservationDecisionKind.TURN
-        or observation.drawn_tile is None
-    ):
-        return False
-    kind = observation.drawn_tile.tile_type
-    held = [tile for tile in observation.hand_tiles if tile.tile_type == kind]
-    return any(
-        item.seat is observation.viewer_seat
-        and item.status is PublicRiichiStatus.ESTABLISHED
-        for item in observation.riichi_states
-    ) and _same_tiles(held, _tiles(reply["consumed"], 4))
-
-
 def require_no_action(reply: Mapping, event: Mapping) -> None:
     """自席の判断ではない行への返答は ``none`` だけ。"""
     if reply == NONE_REPLY:
         return
-    if event["type"] == "ankan" and reply["type"] == "hora":
-        raise TeacherStop(
-            "rule_difference",
-            "ron on a closed kan (kokushi): Miai allows it, the engine rule does not",
-        )
     raise TeacherStop(
         "unexpected_action",
         f"{reply['type']} in reply to {event['type']} without an own decision",

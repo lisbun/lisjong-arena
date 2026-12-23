@@ -20,7 +20,7 @@ CompletedMatch（同じ実行の戻り値）
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from lisjong_engine.match_state import CompletedMatch
 from lisjong_engine.round_allocation import derive_round_seed
@@ -206,6 +206,8 @@ class RecordLayout:
     key_fields: tuple[str, ...]
     validate_keys: Callable[[dict], None]
     validate_seats: Callable[[dict], None]
+    rules: Mapping[str, object] = field(default_factory=lambda: RULES_IDENTITY)
+    """manifestに残し、読込時に照合するルールのidentity。"""
 
     def hanchan_fields(self) -> frozenset[str]:
         return _HANCHAN_CORE_FIELDS | frozenset(self.key_fields)

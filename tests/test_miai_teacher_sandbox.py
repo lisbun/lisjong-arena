@@ -22,7 +22,12 @@ from unittest import mock
 
 from _miai_teacher_block_fixtures import synthetic
 from _miai_teacher_fake_bot import STARTED
-from _miai_teacher_fixtures import MEASURED, SPEC, PassivePolicy
+from _miai_teacher_fixtures import (
+    MEASURED,
+    SPEC,
+    PassivePolicy,
+    needs_stage_a_engine,
+)
 from _miai_teacher_stage_fixtures import MEASURED_PLAN, outside
 
 from lisjong_arena.miai_teacher import block, sandbox
@@ -813,6 +818,7 @@ class RealSandboxTest(unittest.TestCase):
         for pid in pids:
             self.assertFalse(Path("/proc", pid).exists())
 
+    @needs_stage_a_engine
     def test_one_hanchan_with_two_isolated_bots(self):
         """実engineの1半荘を、隔離した偽bot 2席とtest用Policy 2席で最後まで進める。"""
         spec = dataclasses.replace(
@@ -860,6 +866,7 @@ class RealSandboxTest(unittest.TestCase):
         plan = dataclasses.replace(MEASURED_PLAN, teacher=bot)
         return process, scope, destination, plan
 
+    @needs_stage_a_engine
     def test_a_whole_measurement_with_isolated_bots(self):
         process, _, destination, plan = self._start_stage(isolated_block)
         answer = json.loads(process.communicate()[0])

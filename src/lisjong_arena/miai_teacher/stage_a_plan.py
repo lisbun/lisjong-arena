@@ -32,10 +32,11 @@ from lisjong_arena.heuristic_candidate_engine_aabb.protocol import (
 from lisjong_arena.overall_champion_aabb.lock import document_identity
 
 from .block import PLACEMENTS, BlockSpec
+from .rules import ENGINE_REVISION, RULES
 from .sandbox import ExternalBot
 from .stage_a_verdict import BLOCKS, MINIMUM_EFFECT, T_QUANTILE
 
-PLAN_SCHEMA = "arena-miai-teacher-stage-a-plan-v1"
+PLAN_SCHEMA = "arena-miai-teacher-stage-a-plan-v2"
 STAGE_PROTOCOL = "arena-miai-teacher-stage-a-v1"
 """Seed Registryのprotocol。"""
 POPULATION = "miai-teacher-stage-a"
@@ -158,7 +159,7 @@ class StagePlan:
     def __post_init__(self) -> None:
         if not _OWNER.fullmatch(self.owner_issue):
             raise ValueError("owner_issue must be an Issue of lisbun/lisjong-arena")
-        _require_environment(self.environment["arena"], (self.policy,))
+        _require_environment(self.environment["arena"], (self.policy,), ENGINE_REVISION)
         numbers = (self.process_bytes, self.spent_seconds, self.spent_bytes)
         if any(type(value) is not int or value < 0 for value in numbers):
             raise ValueError("limits and spent amounts must be integers from 0")
@@ -287,6 +288,7 @@ class StagePlan:
             "owner_issue": self.owner_issue,
             "policy": self.policy.to_document(),
             "protocol": STAGE_PROTOCOL,
+            "rules": RULES,
             "run_kind": self.run_kind,
             "schema": PLAN_SCHEMA,
             "teacher": self.teacher.to_document(),

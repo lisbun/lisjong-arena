@@ -2,6 +2,7 @@
 
 import json
 import time
+import unittest
 
 from _engine_aabb_protocol_fixtures import ARENA_REVISION, ENVIRONMENT, INCUMBENT
 from _miai_teacher_fake_bot import reply as passive_reply
@@ -16,11 +17,13 @@ from lisjong_engine.public_state import (
     SeatRiichiState,
     SeatScore,
 )
+from lisjong_engine.rules import RiichiAnkanPolicy
 from lisjong_engine.seat import Seat
 from lisjong_engine.wind import Wind
 
 from lisjong_arena.miai_teacher.block import BlockSpec
 from lisjong_arena.miai_teacher.mjai_stream import SEAT_INDEX, SEATS
+from lisjong_arena.miai_teacher.rules import ENGINE_REVISION
 from lisjong_arena.miai_teacher.sandbox import (
     BoundFile,
     ExternalBot,
@@ -51,9 +54,21 @@ BOT = ExternalBot(
     limits=LIMITS,
 )
 
+needs_stage_a_engine = unittest.skipUnless(
+    hasattr(RiichiAnkanPolicy, "PRESERVE_CONCEALED_WAIT_ONLY"),
+    "the installed lisjong-engine does not have the rules of stage A",
+)
+"""段階Aのルールで局を進める試験に付ける。skipは成功ではない（CIの専用jobがskipを失敗にする）。"""
+
 SEED = 472_005
 MEASURED = {
-    "arena": ENVIRONMENT,
+    "arena": {
+        **ENVIRONMENT,
+        "provenance": {
+            **ENVIRONMENT["provenance"],
+            "lisjong_engine_revision": ENGINE_REVISION,
+        },
+    },
     "host": {
         "kernel": "6.0",
         "machine": "x86_64",

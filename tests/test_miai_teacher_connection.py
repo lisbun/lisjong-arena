@@ -17,6 +17,7 @@ from _miai_teacher_fixtures import (
     S,
     W,
     encode,
+    needs_stage_a_engine,
     observe,
     tiles,
 )
@@ -34,7 +35,6 @@ from lisjong_engine.round_progress import (
     RiichiEstablishedProgress,
     RiichiFailedProgress,
 )
-from lisjong_engine.rules import RuleSet
 
 from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.miai_teacher.mjai_replies import (
@@ -48,6 +48,7 @@ from lisjong_arena.miai_teacher.mjai_stream import (
     SeatEventStream,
     require_visible,
 )
+from lisjong_arena.miai_teacher.rules import stage_a_rules
 from lisjong_arena.miai_teacher.seat import TeacherSeat, require_same_replies
 from lisjong_arena.miai_teacher.tiles import tile_from_name, tile_name
 
@@ -576,25 +577,23 @@ class ReplyTest(unittest.TestCase):
         with self.assertRaisesRegex(TeacherStop, "malformed_reply"):
             select_action({**reply, "consumed": ["5m"] * 3}, observation, options)
 
-    def test_known_rule_differences_have_their_own_reason(self):
-        observation = observe(
-            E,
-            KIND.TURN,
-            "2m 2m 2m 3m 4m 5p 6p 7p 7s 8s 9s E E",
-            drawn="2m",
-            wall=60,
-            sticks=1,
-            established=(E,),
-        )
-        options = (actions.DiscardActionDescriptor(tile("2m"), True),)
-        reply = {"type": "ankan", "actor": 0, "consumed": ["2m"] * 4}
-        with self.assertRaisesRegex(TeacherStop, "rule_difference"):
-            select_action(reply, observation, options)
-        with self.assertRaisesRegex(TeacherStop, "illegal_action"):
-            select_action({**reply, "consumed": ["E"] * 4}, observation, options)
-        ron = {"type": "hora", "actor": 0, "target": 1, "pai": "E"}
-        with self.assertRaisesRegex(TeacherStop, "rule_difference"):
-            require_no_action(ron, {"type": "ankan", "actor": 1})
+    def test_a_closed_kan_is_a_decision_only_when_it_can_be_ronned(self):
+        """段階Aのルールでは、国士無双で暗槓をロンできる。"""
+        hand = "1m 1p 9p 1s 9s E S W N P F C C"
+        ankan = meld("ANKAN", "9m 9m 9m 9m")
+        stream = SeatEventStream(W)
+        stream.on_delivery((KanDeclaredProgress(E, ankan),))
+        observation = observe(W, KIND.ANKAN_REACTION, hand, wall=69)
+        events = stream.events_for(observation)
+        self.assertEqual(kinds(events), ["start_kyoku", "tsumo", "ankan"])
+        ron = actions.RonActionDescriptor(tile("9m"), E)
+        options = (actions.PassActionDescriptor(tile("9m"), E), ron)
+        reply = encode(ron, observation)
+        self.assertEqual(reply, {"type": "hora", "actor": 2, "target": 0, "pai": "9m"})
+        self.assertIs(select_action(reply, observation, options), ron)
+        # 判断を求めていない席が、同じ手を返せば止める
+        with self.assertRaisesRegex(TeacherStop, "unexpected_action"):
+            require_no_action(reply, events[-1])
 
     def test_only_none_is_accepted_without_a_decision(self):
         require_no_action({"type": "none"}, {"type": "dahai"})
@@ -618,6 +617,7 @@ class _EnoughRounds(Exception):
     pass
 
 
+@needs_stage_a_engine
 class RealEngineTest(unittest.TestCase):
     WEIGHTS = {
         "RiichiActionDescriptor": 100,
@@ -677,7 +677,7 @@ class RealEngineTest(unittest.TestCase):
 
         with self.assertRaises(_EnoughRounds):
             run_hanchan(
-                MatchState(seed=472_005, rules=RuleSet.default()),
+                MatchState(seed=472_005, rules=stage_a_rules()),
                 {seat: selector(seat) for seat in SEATS},
                 on_delivery=deliver,
                 on_round_evidence_complete=completed,
