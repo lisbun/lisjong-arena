@@ -20,7 +20,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import test_miai_teacher_connection_check as connection
 from _miai_teacher_block_fixtures import synthetic
+from _miai_teacher_fake_analysis import recorded
 from _miai_teacher_fake_bot import STARTED
 from _miai_teacher_fixtures import (
     MEASURED,
@@ -832,6 +834,36 @@ class RealSandboxTest(unittest.TestCase):
         for row in played.teacher_seats:
             self.assertGreater(row["usage"]["cpu_microseconds"], 0)
             self.assertGreater(len(row["decision_lines"]), 100)
+        self.assertEqual(self._units(), "")
+
+    def _recorded_bot(self, table: dict) -> ExternalBot:
+        """行の列ごとに、決めておいた答えを返す隔離したbot。"""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        source = Path(os.path.realpath(temporary.name), "answers.json")
+        source.write_text(json.dumps(table), encoding="utf-8")
+        shown = "/bot/answers.json"
+        bot = fake_bot(self.directory, "recorded", shown)
+        return dataclasses.replace(
+            bot, files=(*bot.files, BoundFile.measure(source, shown))
+        )
+
+    @needs_stage_a_engine
+    def test_the_connection_check_with_isolated_bots(self):
+        """手を並べるbotも、対局と同じbotも、隔離したまま最後まで比べる。"""
+        scripts = [script for script in connection.fixed() if len(script.choices) > 3]
+        table = {}
+        for script in scripts[:4]:
+            table |= recorded(script)
+        used = connection.tool.Check(self._recorded_bot(table), None).run(scripts[:4])
+        self.assertEqual(len(used), 4)
+        self.assertEqual(self._units(), "")
+
+        listing, _ = next(answers for answers in table.values() if answers[0]["top_k"])
+        listing["top_k"].pop()
+        wrong = connection.tool.Check(self._recorded_bot(table), None)
+        with self.assertRaisesRegex(TeacherStop, "action_mismatch"):
+            wrong.run(scripts[:4])
         self.assertEqual(self._units(), "")
 
     def _start_stage(self, player: str, mode="normal", *, stop_seconds=180):

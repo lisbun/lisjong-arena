@@ -407,6 +407,9 @@ class ComparedRound:
         options.setdefault("round_start_points", dict.fromkeys(SEATS, 25_000))
         options.setdefault("dealer_seat", SEATS[0])
         options.setdefault("prevailing_wind", Wind.EAST)
+        self.wall = wall
+        self.steps: list[tuple[Seat, str]] = []
+        """``follow`` で選んだ手。山と合わせると、同じ局面をもう一度作れる。"""
         self.state = RoundState(wall, rules=rules, **options)
         self.state.deal()
         self.memory = MiaiMemory()
@@ -507,6 +510,7 @@ class ComparedRound:
 
     def follow(self, *steps: tuple[Seat, str]) -> None:
         """決めた手を順に選ぶ。間の選択は、ツモ切りと見送り。"""
+        self.steps += steps
         left = list(steps)
         while left:
             found = self.options()
@@ -521,8 +525,13 @@ class ComparedRound:
         return not self.options()
 
 
-def scripted_wall(hands: dict, draws: str, *, live: int = 122, dead: str = "") -> Wall:
-    """東家が親の山。``draws`` は配牌の後のツモ順、``dead`` の先頭4枚が嶺上牌。"""
+def scripted_wall(
+    hands: dict, draws: str, *, live: int = 122, dead: str = "", before: int = 0
+) -> Wall:
+    """東家が親の山。``draws`` は配牌の後のツモ順、``dead`` の先頭4枚が嶺上牌。
+
+    ``before`` は、``draws`` より前に、残りの牌から並べるツモの数。
+    """
     pool = list(STANDARD_TILES)
 
     def take(names: str) -> list:
@@ -533,9 +542,9 @@ def scripted_wall(hands: dict, draws: str, *, live: int = 122, dead: str = "") -
         return taken
 
     dead_wall, drawn = take(dead), take(draws)
-    return build_wall(
-        [take(hands[seat]) for seat in SEATS], drawn, dead_wall, pool, live
-    )
+    dealt = [take(hands[seat]) for seat in SEATS]
+    drawn = pool[:before] + drawn
+    return build_wall(dealt, drawn, dead_wall, pool[before:], live)
 
 
 def build_wall(hands: list, draws: list, dead_wall: list, pool: list, live: int):
