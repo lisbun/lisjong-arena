@@ -10,6 +10,7 @@ job（miai-teacher-stage-a）が、skipなしで通ることを確かめる。
 
 import json
 import random
+import shutil
 import tempfile
 import unittest
 from collections import Counter
@@ -632,6 +633,33 @@ class MixedUpArtifactTest(unittest.TestCase):
                 self.assertRaisesRegex(KyokuRecordError, "manifest.rules mismatch"),
             ):
                 read_kyoku_records(records, event_facts_required=True, layout=layout)
+
+    def test_a_value_of_another_type_is_refused(self):
+        """``true`` を ``1`` に変えただけの保存物。Pythonの比較では同じになる。"""
+        values = {**RULES["values"], "houtei_after_rinshan_enabled": 1}
+        rules = {**RULES, "values": values}
+        self.assertEqual(rules, RULES)
+        document = json.loads(canonical_json_text(MEASURED_PLAN.to_document()))
+        with self.assertRaisesRegex(ValueError, "differs from this bot"):
+            plan_from_document({**document, "rules": rules}, BOT)
+
+        saved = self.parent / "right" / block.OUTCOME_DIRNAME / block.RECORDS_DIRNAME
+        records = self.parent / "another type"
+        shutil.copytree(saved, records)
+        path = records / "manifest.json"
+        manifest = json.loads(path.read_text("utf-8"))
+        for changed, refused in ((RULES, False), (rules, True)):
+            text = canonical_json_text({**manifest, "rules": changed})
+            path.write_text(text, encoding="utf-8", newline="\n")
+            with self.subTest(refused=refused):
+                if refused:
+                    with self.assertRaisesRegex(KyokuRecordError, "manifest.rules"):
+                        self._records(records)
+                else:
+                    self._records(records)
+
+    def _records(self, path: Path):
+        return read_kyoku_records(path, event_facts_required=True, layout=block.LAYOUT)
 
     def test_a_plan_with_other_rules_or_engine_is_refused(self):
         document = json.loads(canonical_json_text(MEASURED_PLAN.to_document()))
