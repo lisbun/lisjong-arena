@@ -10,6 +10,7 @@ import io
 import json
 import tempfile
 import threading
+import time
 import unittest
 from collections import Counter
 from dataclasses import replace
@@ -361,8 +362,30 @@ class WholeRunTest(unittest.TestCase):
         with self.assertRaises(TeacherStop) as caught:
             tool.Check(BOT, None, bots).run(scripts)
         self.assertEqual(caught.exception.reason, "malformed_analysis")
-        self.assertLess(len(bots.created), 3 * len(scripts))
+        # 最初の数行で止まる。止めなければ、ほかの席の分をすべて（3回ずつ）起動する
+        self.assertLess(len(bots.created), len(scripts))
         self.assertTrue(all(bot.closed for bot in bots.created))
+
+    def test_the_reason_is_the_failure_and_not_the_cancelled_seat(self):
+        """先に頼んだ席が、後の席の失敗で取り消された時も、元の理由を報告する。"""
+        scripts, broken = fixed()[:2], threading.Event()
+
+        def change(run, index, answer):
+            if index != 3:
+                return answer
+            if bots.created[run].lines[1].decode() == scripts[0].steps[1].line:
+                broken.wait(10)
+                time.sleep(0.2)
+                return answer
+            broken.set()
+            return b"broken"
+
+        bots = Bots(scripts, change=change)
+        with self.assertRaises(TeacherStop) as caught:
+            tool.Check(BOT, None, bots).run(scripts)
+        self.assertEqual(caught.exception.reason, "malformed_analysis")
+        self.assertEqual(caught.exception.context["seat"], scripts[1].seat)
+        self.assertEqual(len(bots.created), 2)
 
     def test_a_failure_is_reported_with_its_place(self):
         """隔離の側が付けた情報も、場所と一緒に残す。"""
