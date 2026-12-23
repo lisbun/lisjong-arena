@@ -47,6 +47,10 @@ repository READMEは入口に留め、本ページで「いま正本として読
 - [RiichiLab HB0 adapter（#647、Pilot176の手牌fact・構造待ちcoverage）](riichilab-hb0-feasibility.md)
 - [HB0.2 launcher（#647、1つのsystemd serviceによる実行と受理）](hb0-647-launcher.md)
 - [RiichiLab source pilot](riichilab-source-pilot.md)
+### 外部の教師bot
+
+- [教師候補 Miai B との対局：接続・隔離・局単位記録](miai-teacher-connection.md) — Issue #654（親lisjong-project#155 T1 段階A）。仕組みと偽botの試験まで。本物の取得・実行・対局は未承認
+
 ### 評価契約と実施記録
 
 以下の実行票・計画の「次の手順」は当時の契約。完了・中止・新規実行の可否は各Issueの現行判断に従う。
