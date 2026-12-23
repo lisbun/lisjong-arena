@@ -7,6 +7,8 @@ lisjong Policy, and no strength result is involved. For each seat of each positi
 1. ``--analyze`` makes the bot list every legal action. The list must be the same
    as the legal actions of the engine, in both directions, and the bot must be
    silent on every other line. One chosen action would only show its own mapping.
+   A riichi is listed once per discard; these are compared at every turn that
+   allows a riichi, whether or not the synthetic player then declares it.
    The engine also asks a seat that can only pass; the bot lists nothing there.
 2. The bot runs twice exactly as in a game. Both runs must give the same bytes,
    and the first action of the list.
@@ -18,21 +20,24 @@ inside a scope, so that systemd stops the bots if this process dies::
       -p RuntimeMaxSec=1980 \
       python scripts/check_miai_teacher_connection.py --bot bot.json --output new.json
 
-Exit code 0 means that everything agreed. A failure stops the whole check; it is
-never retried, skipped or replaced.
+Exit code 0 means that everything agreed, within the time limit. The limit covers
+the whole command, from building the positions to looking for bots that are left.
+A failure stops the whole check; it is never retried, skipped or replaced.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
-from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -71,13 +76,13 @@ from lisjong_arena.miai_teacher.sandbox import (  # noqa: E402
     own_scope,
     teacher_units,
 )
-from lisjong_arena.miai_teacher.seat import require_same_replies  # noqa: E402
 from lisjong_arena.miai_teacher.stage_a_plan import MAXIMUM_WORKERS  # noqa: E402
 from lisjong_arena.overall_champion_aabb.lock import document_identity  # noqa: E402
 from lisjong_arena.single_round_artifact import _vcs_revision  # noqa: E402
 
 SCHEMA = "arena-miai-teacher-connection-check-v1"
 LIMIT_SECONDS = 1_800
+"""For the whole command. The scope allows 180 seconds more, only to clean up."""
 ANALYZE = ("--analyze", "--top-k", "256")
 """256 is more than the actions that one seat can have, so nothing is cut off."""
 SHOWN_LINES = 12
@@ -163,8 +168,10 @@ class Analysis:
         if riichi:
             others.append({"type": "reach", "actor": self._seat})
         require_same_actions(step, self._seat, others)
-        first = actions[0]  # an own choice has at least one legal action
         self._riichi = [_discard(action) for action in riichi]
+        declaration = replace(step, options=step.declarations)
+        require_same_actions(declaration, self._seat, self._riichi)
+        first = actions[0]  # an own choice has at least one legal action
         self._declared = _discard(first) if _is_riichi(first) else None
         if _is_riichi(first):
             first = {"type": "reach", "actor": self._seat}
@@ -187,31 +194,45 @@ class Analysis:
 
 
 class Check:
-    """One run. Any failure, or the time limit, stops every seat."""
+    """One run. Any failure, or the time limit, stops every seat.
 
-    def __init__(self, bot: ExternalBot, scope: str | None, launch=SandboxedBot):
+    ``started`` is the start of the whole command, on the monotonic clock.
+    """
+
+    def __init__(
+        self,
+        bot: ExternalBot,
+        scope: str | None,
+        started: float,
+        launch: Callable = SandboxedBot,
+    ) -> None:
         self._bot = bot
         self._analyzer = replace(bot, argv=(*bot.argv, *ANALYZE))
         self._scope = scope
         self._launch = launch
-        self._limit = time.monotonic() + LIMIT_SECONDS
+        self._started = started
         self._stopped = threading.Event()
 
     def check(self) -> None:
         if self._stopped.is_set():
             raise TeacherStop("cancelled", "another seat stopped")
-        if time.monotonic() >= self._limit:
-            raise TeacherStop("time_limit", f"more than {LIMIT_SECONDS} seconds")
+        require_time(self._started)
 
     def _start(self, bot: ExternalBot, seat: int):
         self.check()
         return self._launch(bot, seat, self._scope)
 
     def _exchange(self, running, index: int, line: str) -> bytes:
+        """One line and its answer. The wait ends at the time limit at the latest."""
         self.check()
         limits = self._bot.limits
         seconds = limits.reply_seconds if index else limits.start_seconds
-        return running.exchange(line.encode("ascii"), time.monotonic() + seconds)
+        limit = self._started + LIMIT_SECONDS
+        deadline = min(time.monotonic() + seconds, limit)
+        try:
+            return running.exchange(line.encode("ascii"), deadline)
+        finally:
+            require_time(self._started)
 
     def seat(self, script: SeatScript) -> dict[str, int]:
         """Three runs of one seat: the list of actions, then a game twice."""
@@ -219,6 +240,7 @@ class Check:
         try:
             return self._seat(script, lines)
         except TeacherStop as error:
+            self._stopped.set()
             place = {
                 "lines": lines[-SHOWN_LINES:],
                 "position": script.name,
@@ -226,42 +248,40 @@ class Check:
             }
             context = {**error.context, **place}
             raise TeacherStop(error.reason, error.detail, **context) from error
+        except BaseException:
+            self._stopped.set()
+            raise
+
+    def _replies(self, running, script: SeatScript, lines: list[str]):
+        """Give every line to the bot, and yield the index and the answer."""
+        lines.clear()
+        for index, step in enumerate(script.steps):
+            lines.append(step.line)
+            answer = self._exchange(running, index, step.line)
+            lines.append(answer.decode("utf-8", "replace"))
+            yield index, answer
+        running.finish()
 
     def _seat(self, script: SeatScript, lines: list[str]) -> dict[str, int]:
-        limits = self._bot.limits
-        expected = []
+        expected, replies = [], []
+        analysis = Analysis(script.seat)
         with self._start(self._analyzer, script.seat) as running:
-            analysis = Analysis(script.seat)
-            for index, step in enumerate(script.steps):
-                lines.append(step.line)
-                answer = self._exchange(running, index, step.line)
-                lines.append(answer.decode("utf-8", "replace"))
+            for index, answer in self._replies(running, script, lines):
+                step = script.steps[index]
                 expected.append(analysis.expected_reply(step, answer))
-            running.finish()
-        lines.clear()
-        transcript = []
         with self._start(self._bot, script.seat) as running:
-            for index, step in enumerate(script.steps):
-                lines.append(step.line)
-                answer = self._exchange(running, index, step.line)
-                shown = answer.decode("utf-8", "replace")
-                lines.append(shown)
-                if parse_reply(shown, script.seat) != expected[index]:
+            for index, answer in self._replies(running, script, lines):
+                if parse_reply(lines[-1], script.seat) != expected[index]:
                     raise TeacherStop("reply_mismatch", "another reply without a list")
-                transcript.append((step.line, shown))
+                replies.append(answer)
+                usage = running.usage()
                 if index == 0:
-                    startup = running.usage()["cpu_microseconds"]
-            usage = running.usage()
-            running.finish()
+                    startup = usage["cpu_microseconds"]
         with self._start(self._bot, script.seat) as running:
-            require_same_replies(
-                running,
-                transcript,
-                start_seconds=limits.start_seconds,
-                reply_seconds=limits.reply_seconds,
-                check=self.check,
-            )
-            running.finish()
+            for index, answer in self._replies(running, script, lines):
+                if answer != replies[index]:
+                    before = replies[index].decode("utf-8", "replace")
+                    raise TeacherStop("nondeterministic_reply", f"before: {before}")
         return {
             "cpu_microseconds": usage["cpu_microseconds"] - startup,
             "memory_peak_bytes": usage["memory_peak_bytes"],
@@ -271,17 +291,20 @@ class Check:
         with ThreadPoolExecutor(MAXIMUM_WORKERS) as pool:
             jobs = [pool.submit(self.seat, script) for script in scripts]
             try:
-                wait(jobs, return_when=FIRST_EXCEPTION)
-            finally:
-                if not all(job.done() and job.exception() is None for job in jobs):
-                    self._stopped.set()
-        failures = [error for job in jobs if (error := job.exception()) is not None]
-        for error in failures:
-            if not (isinstance(error, TeacherStop) and error.reason == "cancelled"):
+                errors = [job.exception() for job in jobs]
+            except BaseException:
+                self._stopped.set()
+                raise
+        for error in errors:
+            cancelled = isinstance(error, TeacherStop) and error.reason == "cancelled"
+            if error is not None and not cancelled:
                 raise error
-        if failures:
-            raise failures[0]
         return [job.result() for job in jobs]
+
+
+def require_time(started: float) -> None:
+    if time.monotonic() - started >= LIMIT_SECONDS:
+        raise TeacherStop("time_limit", f"more than {LIMIT_SECONDS} seconds")
 
 
 def coverage(scripts: Sequence[SeatScript]) -> Counter[str]:
@@ -300,10 +323,10 @@ def examine(
     scope: str | None,
     *,
     arena_revision: str,
+    started: float,
     launch: Callable = SandboxedBot,
 ) -> dict[str, object]:
     """The whole check, as one report. ``passed`` is true only if nothing stopped."""
-    started = time.monotonic()
     lines = [[item.name, item.seat, [x.line for x in item.steps]] for item in scripts]
     report = {
         "arena_revision": arena_revision,
@@ -315,25 +338,32 @@ def examine(
         "positions_sha256": document_identity(lines),
         "rules_digest": RULES["digest"],
         "schema": SCHEMA,
+        "stopped": [],
     }
-    try:
+
+    def compare() -> None:
         report["covered"] = dict(sorted(coverage(scripts).items()))
-        usage = Check(bot, scope, launch).run(scripts)
-    except TeacherStop as error:
-        report["stopped"] = {
-            "detail": error.detail,
-            "reason": error.reason,
-            **error.context,
-        }
-    else:
-        report["passed"] = True
+        usage = Check(bot, scope, started, launch).run(scripts)
         report["cpu_microseconds"] = sum(item["cpu_microseconds"] for item in usage)
         report["memory_peak_bytes"] = max(item["memory_peak_bytes"] for item in usage)
-    report["seconds"] = round(time.monotonic() - started)
+
+    def look_for_leftovers() -> None:
+        if units := teacher_units():
+            raise TeacherStop("leftover_units", ", ".join(units))
+
+    for part in (compare, look_for_leftovers, partial(require_time, started)):
+        try:
+            part()
+        except TeacherStop as error:
+            stopped = {"detail": error.detail, "reason": error.reason, **error.context}
+            report["stopped"].append(stopped)
+    report["passed"] = not report["stopped"]
+    report["seconds"] = math.ceil(time.monotonic() - started)
     return report
 
 
 def main(argv: list[str] | None = None) -> int:
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--bot", required=True)
     parser.add_argument("--output", required=True)
@@ -349,10 +379,9 @@ def main(argv: list[str] | None = None) -> int:
     if units := teacher_units():
         raise SystemExit(f"bots of another run are still there: {units}")
     scripts = [*fixed_scripts(), *random_scripts()]
-    report = examine(bot, scripts, scope, arena_revision=arena_revision)
-    if units := teacher_units():
-        report["passed"] = False
-        report["leftover_units"] = units
+    report = examine(
+        bot, scripts, scope, arena_revision=arena_revision, started=started
+    )
     write_new_artifact_file(output, canonical_json_text(report))
     shown = {name: value for name, value in report.items() if name != "bot"}
     print(json.dumps(shown, ensure_ascii=False, indent=2, sort_keys=True))

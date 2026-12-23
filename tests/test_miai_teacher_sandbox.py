@@ -848,6 +848,10 @@ class RealSandboxTest(unittest.TestCase):
             bot, files=(*bot.files, BoundFile.measure(source, shown))
         )
 
+    def _check(self, table: dict):
+        bot = self._recorded_bot(table)
+        return connection.tool.Check(bot, None, time.monotonic())
+
     @needs_stage_a_engine
     def test_the_connection_check_with_isolated_bots(self):
         """手を並べるbotも、対局と同じbotも、隔離したまま最後まで比べる。"""
@@ -855,13 +859,13 @@ class RealSandboxTest(unittest.TestCase):
         table = {}
         for script in scripts[:4]:
             table |= recorded(script)
-        used = connection.tool.Check(self._recorded_bot(table), None).run(scripts[:4])
+        used = self._check(table).run(scripts[:4])
         self.assertEqual(len(used), 4)
         self.assertEqual(self._units(), "")
 
         listing, _ = next(answers for answers in table.values() if answers[0]["top_k"])
         listing["top_k"].pop()
-        wrong = connection.tool.Check(self._recorded_bot(table), None)
+        wrong = self._check(table)
         with self.assertRaisesRegex(TeacherStop, "action_mismatch"):
             wrong.run(scripts[:4])
         self.assertEqual(self._units(), "")

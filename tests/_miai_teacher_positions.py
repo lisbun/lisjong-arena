@@ -4,6 +4,7 @@
 使う。台帳のseed、Policy、botの答えは使わない。
 """
 
+import copy
 import itertools
 import random
 from collections import Counter
@@ -21,9 +22,12 @@ from _miai_teacher_legal import (
     waits,
 )
 from lisjong_engine import action_descriptor as actions
+from lisjong_engine.action_projection import project_legal_actions
 from lisjong_engine.driver import run_hanchan
+from lisjong_engine.legal_action import RiichiLegalAction
 from lisjong_engine.match_state import MatchState
 from lisjong_engine.observation import ObservationDecisionKind, SeatObservation
+from lisjong_engine.public_state import PublicMeldType
 from lisjong_engine.round_state import RoundState
 from lisjong_engine.seat import Seat
 from lisjong_engine.tile import STANDARD_TILES
@@ -203,6 +207,24 @@ def ron_on_an_added_kan(rule_set):
     return compared, W
 
 
+def added_kan_with_another_pon(rule_set):
+    """東家が5m（赤を含む）と白をポンし、どちらの4枚目も持つ。加槓が2つ並ぶ。"""
+    other = "7m 9m 1p 5p 8p 2s 4s 9s E S W N F"
+    hands = {
+        E: "P P P 5m 5mr 1p 9p 2s 4s 9s E S W",
+        S: other,
+        W: other,
+        N: other.replace("W", "C"),
+    }
+    wall = scripted_wall(hands, "3p 5m P C 3p 3p 5m")
+    compared = ComparedRound(wall, rule_set)
+    compared.follow((S, "discard 5m drawn"), (E, "pon red"), (E, "discard 1p"))
+    compared.follow((S, "discard P drawn"), (E, "pon"), (E, "discard 9p"))
+    while E not in compared.options():
+        compared.play({})
+    return compared, E
+
+
 def win_on_the_last_draw(rule_set):
     """南家が、最後のツモで東単騎を引く。"""
     other = "4m 8m 1p 5p 9p 2s 4s 9s S W N P C"
@@ -234,6 +256,7 @@ def calls_with_red_fives(rule_set):
 
 
 OTHERS = {
+    "added kan with another pon": added_kan_with_another_pon,
     "ron on an added kan": ron_on_an_added_kan,
     "win on the last draw": win_on_the_last_draw,
     "calls with red fives": calls_with_red_fives,
@@ -323,6 +346,8 @@ class Step:
     line: str
     observation: SeatObservation | None = None
     options: tuple[actions.ActionDescriptor, ...] = ()
+    declarations: tuple[actions.ActionDescriptor, ...] = ()
+    """立直できる時の、宣言牌の合法手。この後で立直を選ぶかどうかによらない。"""
 
     @property
     def has_choice(self) -> bool:
@@ -362,6 +387,15 @@ class SyntheticMatch(MatchState):
         return self._active_round
 
 
+def _declarations(match: MatchState, seat: Seat, options: tuple) -> tuple:
+    """同じ状態のコピーで立直を選び、engineが次に聞く打牌の合法手を得る。"""
+    if not any(type(x) is actions.RiichiActionDescriptor for x in options):
+        return ()
+    branch = copy.deepcopy(match.active_round)
+    branch.apply(seat, RiichiLegalAction(), expected_revision=branch.revision)
+    return project_legal_actions(branch.legal_actions(seat), branch).options
+
+
 class _Enough(Exception):
     """必要な所まで進んだ。"""
 
@@ -381,7 +415,9 @@ def seat_scripts(
         def select(observation, options):
             *before, last = streams[seat].events_for(observation)
             steps[seat] += [Step(event_line(event)) for event in before]
-            steps[seat].append(Step(event_line(last), observation, options))
+            declarations = _declarations(match, seat, options)
+            asked = Step(event_line(last), observation, options, declarations)
+            steps[seat].append(asked)
             return choose(seat, observation, options)
 
         return select
@@ -544,70 +580,87 @@ REQUIRED = frozenset(
     {
         *("discard", "riichi", "tsumo", "ron", "ankan", "kakan", "daiminkan"),
         *("pon", "chi", "pass", "nineterminals"),
-        *("riichi discard", "riichi discard: choice", "riichi discard: red"),
+        *("riichi: choice", "riichi: red", "riichi: drawn or held"),
+        *("riichi: not enough points", "riichi discard"),
         *("discard: red or plain", "discard: drawn or held", "discard: after a call"),
         *("chi: red or plain", "pon: red or plain", "ankan: red", "kakan: red"),
-        *("daiminkan: red", "ron: added kan", "ron: closed kan"),
-        *("ron: last tile", "tsumo: last tile", "riichi: not enough points"),
+        *("daiminkan: red", "kakan: another pon", "ron: added kan"),
+        *("ron: closed kan", "ron: last tile", "tsumo: last tile"),
     }
 )
 """1度も出なければ、確かめたことにしない場面。"""
 
 
 def covered(step: Step) -> set[str]:
-    """1つの判断が、合法手として含む場面。"""
+    """1つの選択が、合法手として含む場面。"""
     observation = step.observation
     where, wall = observation.decision_kind, observation.remaining_live_wall_count
-    found = set()
-    seen = {"discard": set(), "chi": set(), "pon": set()}
+    kinds = (type(option).__name__ for option in step.options)
+    found = {kind.removesuffix("ActionDescriptor").lower() for kind in kinds}
+    if wall == 0:
+        found |= {f"{kind}: last tile" for kind in ("ron", "tsumo") if kind in found}
     for option in step.options:
-        kind = type(option).__name__.removesuffix("ActionDescriptor").lower()
-        found.add(kind)
-        if kind == "discard":
-            seen[kind].add((option.tile, option.is_tsumogiri))
-        elif kind in seen:
-            used = option.consumed_tiles
-            names = tuple(tile.tile_type.id for tile in used)
-            seen[kind].add((names, any(tile.is_red for tile in used)))
-        elif kind in ("ankan", "daiminkan"):
-            used = option.tiles if kind == "ankan" else option.consumed_tiles
-            if any(tile.is_red for tile in used):
-                found.add(f"{kind}: red")
-        elif kind == "kakan":
-            own = next(
-                item.melds
-                for item in observation.melds
-                if item.seat is observation.viewer_seat
-            )
-            used = [x for meld in own for x in meld.tiles] + [option.tile]
-            same = [x for x in used if x.tile_type == option.tile.tile_type]
-            if any(tile.is_red for tile in same):
-                found.add("kakan: red")
-        elif kind in ("ron", "tsumo") and wall == 0:
-            found.add(f"{kind}: last tile")
-    for kind in ("chi", "pon"):
-        if any((names, not red) in seen[kind] for names, red in seen[kind]):
-            found.add(f"{kind}: red or plain")
-    tiles = {tile for tile, _ in seen["discard"]}
-    if where is _KIND.RIICHI_DISCARD:
-        found.add("riichi discard")
-        found |= {"riichi discard: choice"} if len(tiles) > 1 else set()
-        if any(tile.is_red for tile in tiles):
-            found.add("riichi discard: red")
+        match option:
+            case actions.AnkanActionDescriptor():
+                found |= _with_red("ankan", option.tiles)
+            case actions.DaiminkanActionDescriptor():
+                found |= _with_red("daiminkan", option.consumed_tiles)
+            case actions.KakanActionDescriptor():
+                pons = _own_pons(observation)
+                kind = option.tile.tile_type
+                same = [tile for pon in pons for tile in pon if tile.tile_type == kind]
+                found |= _with_red("kakan", [*same, option.tile])
+                if len(pons) > 1:
+                    found.add("kakan: another pon")
+    for kind, name in _CALLS.items():
+        used = [x.consumed_tiles for x in step.options if type(x) is kind]
+        plain = [tuple(tile.tile_type for tile in tiles) for tiles in used]
+        if len(set(plain)) < len(plain):
+            found.add(f"{name}: red or plain")
     if where is _KIND.TURN:
-        reds = {tile.tile_type for tile in tiles if tile.is_red}
-        if any(tile.tile_type in reds and not tile.is_red for tile in tiles):
-            found.add("discard: red or plain")
-        if any((tile, not drawn) in seen["discard"] for tile, drawn in seen["discard"]):
-            found.add("discard: drawn or held")
+        found |= _discards("discard", step.options)
         if observation.drawn_tile is None:
             found.add("discard: after a call")
+        if step.declarations:
+            found |= _discards("riichi", step.declarations)
         if _poor_but_ready(observation):
             found.add("riichi: not enough points")
+    if where is _KIND.RIICHI_DISCARD:
+        found.add("riichi discard")
     if "ron" in found and where is _KIND.KAKAN_REACTION:
         found.add("ron: added kan")
     if "ron" in found and where is _KIND.ANKAN_REACTION:
         found.add("ron: closed kan")
+    return found
+
+
+_CALLS = {actions.ChiActionDescriptor: "chi", actions.PonActionDescriptor: "pon"}
+
+
+def _with_red(name: str, tiles) -> set[str]:
+    return {f"{name}: red"} if any(tile.is_red for tile in tiles) else set()
+
+
+def _own_pons(observation: SeatObservation) -> list[tuple]:
+    seat = observation.viewer_seat
+    own = next(item.melds for item in observation.melds if item.seat is seat)
+    return [meld.tiles for meld in own if meld.meld_type is PublicMeldType.PON]
+
+
+def _discards(name: str, options) -> set[str]:
+    """打牌（または立直の宣言牌）の候補の、赤・手出しの使い分け。"""
+    chosen = {
+        (option.tile, option.is_tsumogiri)
+        for option in options
+        if type(option) is actions.DiscardActionDescriptor
+    }
+    tiles = {tile for tile, _ in chosen}
+    found = {f"{name}: choice"} if len(tiles) > 1 else set()
+    found |= _with_red(name, tiles)
+    if len({tile.tile_type for tile in tiles}) < len(tiles):
+        found.add(f"{name}: red or plain")
+    if len(tiles) < len(chosen):
+        found.add(f"{name}: drawn or held")
     return found
 
 
