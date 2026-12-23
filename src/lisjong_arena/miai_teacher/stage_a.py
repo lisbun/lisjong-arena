@@ -32,6 +32,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from multiprocessing.connection import wait
 from pathlib import Path
 
@@ -149,12 +150,15 @@ class _Control:
     """停止の依頼と時間切れ。どちらも、親が ``check`` を呼んだ所でだけ止まる。
 
     signalは受け取った名前を記録するだけなので、processの登録や片付けの途中では止まらない。
+    結果を確定する間（``decide`` の後）だけは、届いた時にその場で停止を確定する。停止と結果は
+    同じ場所へのrenameで決まるので、先に確定したほうだけが残る。
     """
 
     def __init__(self, seconds: int) -> None:
         self.started = _clocks()
         self.seconds = seconds
         self.signals: list[str] = []
+        self.settle: Callable[[TeacherStop], None] | None = None
         self._previous: dict[int, object] = {}
 
     def __enter__(self) -> "_Control":
@@ -168,11 +172,21 @@ class _Control:
 
     def _note(self, number: int, _frame) -> None:
         self.signals.append(signal.Signals(number).name)
+        if self.settle is not None:
+            self.settle(self.interrupted())
+
+    def interrupted(self) -> TeacherStop:
+        return TeacherStop("interrupted", f"received {self.signals[0]}")
 
     def check(self) -> None:
         if self.signals:
-            raise TeacherStop("interrupted", f"received {self.signals[0]}")
+            raise self.interrupted()
         _require_time(self.started, self.seconds)
+
+    def decide(self, settle: Callable[[TeacherStop], None]) -> None:
+        """最後の確認。前に届いた依頼は ``check`` が、後に届く依頼は ``settle`` が止める。"""
+        self.settle = settle
+        self.check()
 
 
 # ---------------------------------------------------------------------------
@@ -389,10 +403,15 @@ def stored_bytes(root: Path, *, changing: bool = False) -> int:
 
 def _require_storage(
     destination: Path, plan: StagePlan, *, changing: bool = False
-) -> None:
-    """これまでに使った分と、この保存先の全部を合わせて、上限以内であること。"""
-    if plan.spent_bytes + stored_bytes(destination, changing=changing) > STORAGE_BYTES:
+) -> int:
+    """これまでに使った分と、この保存先の全部を合わせて、上限以内であること。
+
+    この保存先の大きさを返す。
+    """
+    total = stored_bytes(destination, changing=changing)
+    if plan.spent_bytes + total > STORAGE_BYTES:
         raise TeacherStop("storage_limit", "the storage limit is exceeded")
+    return total
 
 
 def run_stage(
@@ -437,20 +456,34 @@ def _run(
         require_live(plan, ledger, wheel_path)
         return _publish(destination, plan, run_id, answers, control)
     except BaseException as error:
-        document = {
-            "plan_digest": plan.digest,
-            "run_id": run_id,
-            "schema": STOP_SCHEMA,
-            "signals": control.signals,
-            "stops": stop_reasons(error),
-        }
-        try:
-            settle_stop(destination, document)
-        except OSError:
-            # 先に決まった結果や停止は上書きしない。どちらでも、成功は返さない
-            if not (destination / OUTCOME_DIRNAME).exists():
-                raise
+        control.settle = None
+        _settle_stop(destination, plan, run_id, control, error)
         raise
+
+
+def _settle_stop(
+    destination: Path,
+    plan: StagePlan,
+    run_id: str,
+    control: _Control,
+    error: BaseException,
+) -> None:
+    """停止を確定する。先に決まった結果や停止は上書きしない。"""
+    outcome = destination / OUTCOME_DIRNAME
+    if outcome.exists():
+        return
+    document = {
+        "plan_digest": plan.digest,
+        "run_id": run_id,
+        "schema": STOP_SCHEMA,
+        "signals": control.signals,
+        "stops": stop_reasons(error),
+    }
+    try:
+        settle_stop(destination, document)
+    except OSError:
+        if not outcome.exists():
+            raise
 
 
 def _started_text(plan: StagePlan, run_id: str) -> str:
@@ -466,7 +499,10 @@ def _publish(
     answers: Sequence[tuple],
     control: _Control,
 ) -> VerifiedStage:
-    """ブロックを保存先から読み直して集計し、結果を1回だけ確定する。"""
+    """ブロックを保存先から読み直して集計し、結果を1回だけ確定する。
+
+    失敗し得る処理は、すべて確定の前に終える。確定した後は、結果を返すだけにする。
+    """
     root = destination / BLOCKS_DIRNAME
     receipts = [receipt for receipt, _, _ in answers]
     begun = time.monotonic_ns()
@@ -496,20 +532,24 @@ def _publish(
             "timing_sha256": _sha256(texts[TIMING_FILENAME]),
         }
     )
-    with staged_artifact_directory(destination / OUTCOME_DIRNAME) as staging:
-        for name, text in {**texts, RECEIPT_FILENAME: receipt_text}.items():
-            write_new_artifact_file(staging / name, text)
-        # 結果のfileもすべて書いた後の、確定する直前の確認
-        _require_storage(destination, plan)
-        control.check()
-    return VerifiedStage(
-        plan.digest,
-        run_id,
-        _sha256(receipt_text),
-        summary,
-        timing,
-        stored_bytes(destination),
-    )
+    try:
+        with staged_artifact_directory(destination / OUTCOME_DIRNAME) as staging:
+            for name, text in {**texts, RECEIPT_FILENAME: receipt_text}.items():
+                write_new_artifact_file(staging / name, text)
+            # 結果のfileもすべて書いた後の、確定する直前の確認。確定しても大きさは変わらない
+            total = _require_storage(destination, plan)
+            verified = VerifiedStage(
+                plan.digest, run_id, _sha256(receipt_text), summary, timing, total
+            )
+            control.decide(
+                partial(_settle_stop, destination, plan, run_id, control),
+            )
+    except OSError as error:
+        if not control.signals:
+            raise
+        # 停止が先に確定したので、結果は確定できなかった
+        raise control.interrupted() from error
+    return verified
 
 
 def _sha256(text: str) -> str:

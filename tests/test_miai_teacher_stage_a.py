@@ -606,6 +606,86 @@ class MatchTest(StageCase):
             self._stops()
             shutil.rmtree(self.destination)
 
+    def _around_the_decision(self, *, before=lambda: None, after=lambda: None):
+        """最後の確認が終わった後の、結果を確定するrenameの直前と直後に割り込む。"""
+        rename = Path.rename
+        outcome = self.destination / "outcome"
+
+        def renamed(source, target):
+            if target != outcome or not (source / "receipt.json").exists():
+                return rename(source, target)
+            before()
+            result = rename(source, target)
+            after()
+            return result
+
+        return mock.patch.object(Path, "rename", renamed)
+
+    def test_a_signal_just_before_the_decision_wins(self):
+        def signalled(*numbers):
+            for number in numbers:
+                os.kill(os.getpid(), number)
+
+        settle = stage_a.settle_stop
+        failed_once = mock.Mock(side_effect=[OSError(28, "full"), None])
+
+        def full(destination, document):
+            failed_once()
+            settle(destination, document)
+
+        both = (signal.SIGTERM, signal.SIGINT)
+        for name, numbers, changes in (
+            ("one", both[:1], {}),
+            ("two", both, {}),
+            # その場で停止を書けなくても、成功にはならない
+            ("full", both[:1], {"settle_stop": full}),
+        ):
+            with (
+                self.subTest(name=name),
+                self._around_the_decision(before=lambda: signalled(*numbers)),
+                self.assertRaisesRegex(TeacherStop, "interrupted: received SIGTERM"),
+            ):
+                self._run(**changes)
+            self.assertEqual(self._stops()[-1]["reason"], "interrupted")
+            shutil.rmtree(self.destination)
+
+    def test_a_signal_just_after_the_decision_changes_nothing(self):
+        seen = []
+
+        def signalled():
+            os.kill(os.getpid(), signal.SIGTERM)
+            seen.append(self._names(self.destination / "outcome"))
+
+        with self._around_the_decision(after=signalled):
+            stage = self._run()
+        self.assertEqual(seen, [{"receipt.json", "summary.json", "timing.json"}])
+        self.assertEqual(self._names(self.destination / "outcome"), seen[0])
+        self.assertEqual(self._names(), self._names(self.saved))
+        self.assertEqual(
+            self._read(self.destination, receipt=stage.receipt_sha256), stage
+        )
+
+    def test_the_storage_is_read_only_before_the_decision(self):
+        original = stage_a.stored_bytes
+
+        def unreadable(root, *, changing=False):
+            raise TeacherStop("storage_unreadable", "denied")
+
+        def before_only(root, *, changing=False):
+            if (Path(root) / "outcome").exists():
+                unreadable(root)
+            return original(root, changing=changing)
+
+        with self.assertRaisesRegex(TeacherStop, "storage_unreadable"):
+            self._run(stored_bytes=unreadable)
+        self._stops()
+        shutil.rmtree(self.destination)
+        stage = self._run(stored_bytes=before_only)
+        self.assertEqual(stage.stored_bytes, file_bytes(self.destination))
+        self.assertEqual(
+            self._read(self.destination, receipt=stage.receipt_sha256), stage
+        )
+
     def test_forty_blocks_are_judged_and_can_be_checked_again(self):
         self.assertEqual(self._read(self.saved), self.stage)
         summary = self.stage.summary
@@ -757,15 +837,23 @@ class MatchTest(StageCase):
         original = stage_a._require_storage
 
         def late(destination, plan):
-            original(destination, plan)
+            total = original(destination, plan)
             now = stage_a._clocks()
             later = tuple(value + plan.play_seconds * 10**9 for value in now)
             mock.patch.object(stage_a, "_clocks", return_value=later).start()
+            return total
+
+        settle = stage_a.settle_stop
+
+        def signalled(destination, document):
+            # 停止を確定する途中で届いた依頼が、元の理由を置き換えないこと
+            os.kill(os.getpid(), signal.SIGTERM)
+            settle(destination, document)
 
         self.addCleanup(mock.patch.stopall)
         with self.assertRaisesRegex(TeacherStop, "time_limit"):
-            self._run(_require_storage=late)
-        self._stops()
+            self._run(_require_storage=late, settle_stop=signalled)
+        self.assertEqual(self._stops()[-1]["reason"], "time_limit")
 
 
 class BudgetTest(StageCase):
