@@ -35,7 +35,13 @@ def _stop_pool(pool) -> None:
     processes = list((pool._processes or {}).values())
     sentinels = [process.sentinel for process in processes]
     manager = getattr(pool, "_executor_manager_thread", None)
+    results = getattr(pool, "_result_queue", None)
     pool.kill_workers()
+    if results is not None:
+        # A worker killed in the middle of writing a result leaves the manager
+        # thread reading the rest of it. The parent never writes to this pipe, but
+        # its own open write end would keep EOF from ever arriving (#656).
+        results._writer.close()
     deadline = time.monotonic() + 3.0
     while sentinels:
         ready = wait_processes(sentinels, timeout=max(0.0, deadline - time.monotonic()))
