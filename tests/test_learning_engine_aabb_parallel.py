@@ -5,8 +5,12 @@ No real game, model, formal allocation or AWS dependency is used in these tests.
 
 import multiprocessing
 import os
+import struct
+import sys
 import time
 import unittest
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from types import SimpleNamespace
 from unittest import mock
 
@@ -98,6 +102,28 @@ class ParallelTasksTest(unittest.TestCase):
         with self.assertRaisesRegex(RunStopped, "manager did not exit"):
             _stop_pool(pool)
         manager.join.assert_called_once()
+
+    @unittest.skipIf(sys.platform == "win32", "writes to the POSIX pipe directly")
+    def test_shutdown_ends_when_a_result_was_only_partly_written(self):
+        pool = ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn"))
+        writer = pool._result_queue._writer
+        try:
+            # A worker is up and the manager thread is running.
+            for future in [pool.submit(abs, -1) for _ in range(2)]:
+                self.assertEqual(future.result(timeout=30), 1)
+            manager = pool._executor_manager_thread
+            running = pool.submit(time.sleep, 60)
+            # What a worker killed in the middle of a result leaves behind:
+            # the length of the message, then fewer bytes than announced.
+            os.write(writer.fileno(), struct.pack("!i", 1000) + b"partial")
+            _stop_pool(pool)
+            self.assertFalse(manager.is_alive())
+            with self.assertRaises(BrokenProcessPool):
+                running.result(timeout=0)
+        finally:
+            # Without the fix the manager would keep this test process alive.
+            pool.kill_workers()
+            writer.close()
 
     def setUp(self):
         # Existing synthetic fixture identity, never a formal seed allocation.
