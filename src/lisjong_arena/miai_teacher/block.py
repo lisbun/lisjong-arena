@@ -53,9 +53,7 @@ from lisjong_arena.heuristic_candidate_engine_aabb.kyoku_record import (
     verify_schedule,
 )
 from lisjong_arena.heuristic_candidate_engine_aabb.protocol import (
-    RULES_DIGEST,
     Participant,
-    locked_rules,
     parse_participant,
     require_hex,
     resolve_factory,
@@ -82,6 +80,7 @@ from lisjong_arena.overall_champion_aabb.lock import document_identity
 from .errors import TeacherStop
 from .mjai_replies import NONE_REPLY, parse_reply
 from .mjai_stream import OPENING_EVENT, SEATS, WINDS, require_visible
+from .rules import ENGINE_REVISION, RULES, stage_a_rules
 from .sandbox import (
     SYSTEM_FILES,
     ExternalBot,
@@ -92,7 +91,7 @@ from .sandbox import (
 from .seat import TeacherSeat, require_same_replies
 
 PROTOCOL_ID = "arena-miai-teacher-hanchan-v1"
-SPEC_SCHEMA = "arena-miai-teacher-block-spec-v2"
+SPEC_SCHEMA = "arena-miai-teacher-block-spec-v3"
 MANIFEST_SCHEMA = "arena-miai-teacher-block-manifest-v1"
 TEACHER_SEAT_SCHEMA = "arena-miai-teacher-seat-v1"
 START_SCHEMA = "arena-miai-teacher-start-v1"
@@ -108,7 +107,8 @@ LAYOUT = replace(
     protocol_id=PROTOCOL_ID,
     kyoku_record_schema="arena-miai-teacher-kyoku-record-v1",
     event_fact_schema="arena-miai-teacher-event-fact-v1",
-    manifest_schema="arena-miai-teacher-record-manifest-v1",
+    manifest_schema="arena-miai-teacher-record-manifest-v2",
+    rules=RULES,
 )
 
 STARTED_FILENAME = "started.json"
@@ -186,6 +186,9 @@ class BlockSpec:
             raise ValueError("only the known development seeds are accepted")
         parse_participant(self.policy.to_document(), "policy")
         require_hex(self.arena_revision, 40, "arena_revision")
+        provenance = self.environment["arena"]["provenance"]
+        if provenance["lisjong_engine_revision"] != ENGINE_REVISION:
+            raise ValueError("the environment has another lisjong-engine revision")
         if self.policy.policy_identity == self.teacher.identity:
             raise ValueError("the teacher and the policy need different identities")
         replays = self.replay_placements
@@ -203,7 +206,7 @@ class BlockSpec:
             "plan_digest": self.plan_digest,
             "protocol": PROTOCOL_ID,
             "replay_placements": list(self.replay_placements),
-            "rules_digest": RULES_DIGEST,
+            "rules": RULES,
             "schema": SPEC_SCHEMA,
             "seed": self.seed,
         }
@@ -370,7 +373,7 @@ def play_hanchan(
             teachers[index], processes[index] = teacher, process
             selectors[seat] = counted(index, teacher, teacher.transcript)
         match = run_hanchan(
-            MatchState(seed=spec.seed, rules=locked_rules()),
+            MatchState(seed=spec.seed, rules=stage_a_rules()),
             selectors,
             on_delivery=deliver,
             on_round_evidence_complete=evidence.append,

@@ -179,7 +179,11 @@ def _require_k_rationale(value: object) -> dict:
     return value
 
 
-def _require_environment(environment: object, participants: tuple[Participant, ...]):
+def _require_environment(
+    environment: object,
+    participants: tuple[Participant, ...],
+    engine_revision: str = ENGINE_REVISION,
+):
     if type(environment) is not dict:
         raise EngineAabbLockError("environment must be an object")
     try:
@@ -190,7 +194,7 @@ def _require_environment(environment: object, participants: tuple[Participant, .
         raise EngineAabbLockError(f"environment is missing {error}") from error
     if set(environment) != {"native", "provenance", "python", "shanten_backend"}:
         raise EngineAabbLockError("environment fields do not match the schema")
-    if provenance.get("lisjong_engine_revision") != ENGINE_REVISION:
+    if provenance.get("lisjong_engine_revision") != engine_revision:
         raise EngineAabbLockError(
             "installed lisjong-engine is not the protocol revision"
         )

@@ -40,7 +40,6 @@ from .errors import EventFactError, KyokuRecordError
 from .event_facts import project_event_facts, validate_event_fact_row
 from .kyoku_record import (
     AABB_LAYOUT,
-    RULES_IDENTITY,
     RecordLayout,
     SeatAssignment,
     canonical_line,
@@ -195,7 +194,7 @@ def _build_manifest(
         "kyoku_records": kyoku_payload,
         "producer": {"arena_revision": producer_revision},
         "protocol": layout.protocol_id,
-        "rules": dict(RULES_IDENTITY),
+        "rules": dict(layout.rules),
         "schema": layout.manifest_schema,
     }
 
@@ -640,7 +639,7 @@ def read_kyoku_records(
     _fields(manifest, _MANIFEST_FIELDS, "manifest")
     if manifest["protocol"] != layout.protocol_id:
         raise KyokuRecordError("manifest.protocol mismatch")
-    if manifest["rules"] != RULES_IDENTITY:
+    if manifest["rules"] != layout.rules:
         raise KyokuRecordError("manifest.rules mismatch")
     producer = _fields(manifest["producer"], _PRODUCER_FIELDS, "manifest.producer")
     revision = _require_revision(producer["arena_revision"])

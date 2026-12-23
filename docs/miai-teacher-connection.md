@@ -56,14 +56,32 @@ Miai専用で、ほかのbotや環境への一般化はしていない。Miaiの
 - 依頼していない行、改行のない端数、半荘が終わっても閉じない出力があれば止める。標準出力・標準エラー
   出力の両方を終端まで読めた時だけ、読み終えたとみなす。読取りの失敗は、終端と区別して止める。
 
-Miaiとengineには、分かっているルールの差が2つある。どちらも止めるが、理由を `rule_difference` に分ける。
+### 段階A専用のルール
 
-| 場面 | Miai | engine（`project-standard-v1`） |
-|---|---|---|
-| 国士無双で、他家の暗槓をロン | できる | できない |
-| 立直後の暗槓 | 待ちが変わらなければできる | 面子の分け方も変わらない時だけできる |
+標準ルール（`project-standard-v1`）には、Miaiが選べる手と、engineの合法手が違う場面がある。対局では、手の
+合法・違法がMiaiと一致する専用のルール `miai-teacher-stage-a-v1`（`miai_teacher/rules.py`）を使う。標準との
+違いは、名前と次の4項目だけで、配点、順位点、ウマ、赤牌、終局の条件は同じ。
 
-対局でこの2つをどう扱うかは未決で、本物を動かす前に決める（#654）。
+| 項目 | 標準 | 段階A | 一致する場面 |
+|---|---|---|---|
+| `kokushi_ankan_chankan_enabled` | `False` | `True` | 国士無双で、他家の暗槓をロン |
+| `riichi_ankan_policy` | 待ちと面子の分け方を変えない | 手の内の枚数だけで数えた待ちを変えない（`preserve_concealed_wait_only`） | 立直後の暗槓。分け方だけが変わる形、当たり牌の4枚目、暗槓済みの牌を待ちに数える形 |
+| `houtei_after_rinshan_enabled` | `False` | `True` | 嶺上牌の後の、最後の打牌へのロン |
+| `yakuless_wait_furiten_enabled` | `False` | `True` | 役がなくてロンできない当たり牌が通った後の、同巡フリテン |
+
+- ほかに2つ、ルールの設定ではなくengineの修正で一致した差がある。鳴いた後の打牌での同巡フリテンの解除と、
+  切れる牌がなくなるチーを出さないこと。どちらもArena全体のengine（`91af75e`）には入っていない。
+- **段階Aだけ、新しいengineを使う。** 固定のrevision（`rules.ENGINE_REVISION`）を専用の環境に入れ、違えば計画も
+  ブロックも作れない。Arena全体のpinと、正式評価の版・ルール・digestは変えていない。正式評価は、この環境では
+  項目の違いを見つけて止まる。
+- 全項目の値とdigestを、計画・各ブロックの条件・局単位の記録に残し、読む時に照合する。
+- 結果は「この専用ルールでの差」で、標準ルールで測った過去の数字と並べて比べない。
+- **一致の確かめ方**：公開ソースを読んで自分で書き直したMiaiの条件と、engineの合法手を、試験で両方向に比べる
+  （§7）。珍しい組み合わせの漏れが無いことの証明ではない。未知の差で違法な手が返れば、上のとおり止まる。
+
+**残る既知の差**：2人以上で4つ目の槓が成立した時、Miaiはその後の打牌まで進む前提だが、engineはその場で流局に
+する。手の合法・違法は変わらない。同じ規則が両チームに掛かるが、槓をする頻度が違えば影響も違い得るので、結果の
+隣に書く。
 
 ## 4. 隔離
 
@@ -253,12 +271,23 @@ $M plan-match --bot bot.json --measurement-plan measurement.json --measurement <
   前に止まる。
 - どのcommandも、botの取得、seedの予約、台帳の変更はしない。
 
-## 7. 試験
+## 7. 専用の環境と試験
+
+段階Aの環境は、Arenaの普通の環境のengineだけを、`rules.ENGINE_REVISION` に入れ替えて作る。ほかの評価とは
+環境を分ける。
 
 ```bash
-python -m unittest discover -s tests -p "test_miai_teacher_*.py" -v
+python -m pip install -e ".[dev]"            # と、lisjong_nativeのwheel
+python -m pip install --no-deps --force-reinstall \
+  "lisjong-engine @ git+https://github.com/lisbun/lisjong-engine.git@<rules.ENGINE_REVISION>"
+python scripts/run_miai_teacher_tests.py     # 段階Aの試験を、1つも飛ばさずに全部動かす
 ```
 
+- `run_miai_teacher_tests.py` は、engineの版が違う時、試験が無い時、1つでもskipした時に失敗する。CIの
+  `miai-teacher-stage-a` は同じものを `--without-systemd` で動かし、`RealSandboxTest` のskipだけを認める。
+  普通の試験（Arena全体のengine）では、専用のルールで局を進める試験はskipする。
+- ルールの比較（`tests/test_miai_teacher_rules.py`）は、分かっている差を固定した局面で1つずつ確かめ、設定を
+  外すと差が戻ることも確かめる。ほかに、乱数で作った局で、すべての選択の場面を両方向に比べる。
 - botは自作の偽bot（`tests/_miai_teacher_fake_bot.py`）だけを使う。段階Aの試験の対局は、ほとんどが合成した
   半荘である。
 - 本物のsystemdで隔離を試す `RealSandboxTest` は、user managerのない環境（GitHub Actionsなど）と
@@ -270,5 +299,4 @@ python -m unittest discover -s tests -p "test_miai_teacher_*.py" -v
 
 - Miaiの取得と、重みの利用条件の全文確認。
 - 本物のMiaiに合成した局面を渡して、対応の正しさを確かめる道具（T1の計画 §4の「接続の確認」）。
-- §3のルールの差2つの扱い。
 - 実際のメモリの割当と上限の値、並列数の決め方（§6の注意）の合意。

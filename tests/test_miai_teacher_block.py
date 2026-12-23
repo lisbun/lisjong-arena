@@ -29,6 +29,7 @@ from _miai_teacher_fixtures import (
     BrokenAtTheEnd,
     InProcessBot,
     PassivePolicy,
+    needs_stage_a_engine,
 )
 
 from lisjong_arena._artifact_io import canonical_json_text, sha256_bytes
@@ -70,6 +71,7 @@ def again(item: PlayedHanchan, run_id: str, spec=SPEC, rows=None) -> PlayedHanch
     return block.seal_hanchan(run_id, spec.digest, item.capture, rows)
 
 
+@needs_stage_a_engine
 class PlayHanchanTest(unittest.TestCase):
     def test_one_real_hanchan_with_two_teachers_and_two_policies(self):
         InProcessBot.created, PassivePolicy.created = [], []
@@ -391,6 +393,7 @@ class BlockTest(unittest.TestCase):
                 self._publish()
             self.assertEqual(self._stops(), external)
 
+    @needs_stage_a_engine
     def test_output_that_cannot_be_read_to_its_end_publishes_nothing(self):
         """最後の返答まで正しく終了コードも0だが、出力の終端だけを読めない席がある場合。
 

@@ -165,6 +165,53 @@ jobs:
       - name: Test the evaluation bridge without starting games
         run: python -m unittest discover -s tests -p test_rr_402_development.py -v
 
+  # lisbun/lisjong-arena#654: stage A runs on a newer lisjong-engine than the
+  # project pin, so its tests need their own environment. The runner checks the
+  # installed engine and refuses every skip except the tests that need a systemd
+  # user manager.
+  miai-teacher-stage-a:
+    name: miai-teacher-stage-a
+    needs: native-wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install package and development tools
+        run: python -m pip install --disable-pip-version-check -e ".[dev]"
+
+      - name: Replace lisjong-engine with the revision of stage A
+        shell: bash
+        run: |
+          revision="$(sed -n 's/^ENGINE_REVISION = "\([0-9a-f]\{40\}\)"$/\1/p' src/lisjong_arena/miai_teacher/rules.py)"
+          test -n "$revision"
+          python -m pip install --disable-pip-version-check --no-deps --force-reinstall \
+            "lisjong-engine @ git+https://github.com/lisbun/lisjong-engine.git@${revision}"
+
+      - name: Download the same-revision native wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: lisjong-native-ci-wheel
+          path: wheelhouse
+
+      - name: Install the same-revision native wheel (binary only, no index)
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check \
+            --only-binary=:all: --no-index --no-deps wheelhouse/*.whl
+          test "$(python -c 'import _lisjong_native; print(_lisjong_native.SOURCE_REVISION)')" = "$LISJONG_NATIVE_SOURCE_REVISION"
+
+      - name: Run every stage A test
+        run: python scripts/run_miai_teacher_tests.py --without-systemd
+
   # The full suite without the ML dependency, split so that a slow runner stays
   # inside the job limit (#467, #602). Every test module is in exactly one shard.
   test-shards:
