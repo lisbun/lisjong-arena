@@ -83,10 +83,14 @@ class TeacherSeat:
 
 
 def require_same_replies(
-    bot, transcript, *, start_seconds: float, reply_seconds: float
+    bot, transcript, *, start_seconds: float, reply_seconds: float, check=lambda: None
 ) -> None:
-    """同じ行を新しいprocessへ渡し、全行の返答が同じであること。"""
+    """同じ行を新しいprocessへ渡し、全行の返答が同じであること。
+
+    ``check`` は1行ごとに呼び、止めるべき時に例外を上げる。
+    """
     for index, (line, expected) in enumerate(transcript):
+        check()
         seconds = reply_seconds if index else start_seconds
         reply = bot.exchange(line.encode("ascii"), time.monotonic() + seconds)
         if reply != expected.encode("utf-8"):

@@ -6,6 +6,7 @@ Miaiのコード・重みは使わない。手の選び方に意味はなく、�
 
 import json
 import os
+import signal
 import socket
 import sys
 import time
@@ -67,6 +68,7 @@ def main():
     print(STARTED, file=sys.stderr, flush=True)
     seat, mode, *extra = int(sys.argv[1]), *sys.argv[2:]
     if mode == "deaf":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         time.sleep(3_600)
     if mode in ("child", "holder"):
         if os.fork() == 0:

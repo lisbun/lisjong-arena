@@ -65,6 +65,7 @@ GATE_SCRIPT = (
 SERVICE_ENVIRONMENT = b"LC_ALL=C\0"
 SCRATCH = "/tmp"
 DEVICES = ("/dev/null", "/dev/urandom")
+UNIT_PREFIX = "lisjong-teacher-"
 BOT_AREA = "/bot"
 """botのファイルを見せる唯一の場所。門番と、OSのloaderは、ここを参照しない。"""
 SYSTEM_LIBRARY_AREAS = ("/lib/", "/lib64/", "/usr/lib/")
@@ -177,6 +178,8 @@ class ExternalBot:
         targets = [item.target for item in self.files]
         system = [item.path for item in self.system_files]
         paths = [*targets, *system, *(item.source for item in self.files)]
+        # 実行ファイルも同じ検査をする。``=`` を含む名前は、門番のenvが変数の指定と読む
+        paths += self.argv[:1]
         if any(not _PATH.fullmatch(p) or os.path.normpath(p) != p for p in paths):
             raise ValueError("sandbox paths must be plain, absolute and normalized")
         if not all(_inside(target, BOT_AREA) for target in targets):
@@ -214,8 +217,22 @@ def _inside(path: str, area: str) -> bool:
     return path == area or path.startswith(f"{area}/")
 
 
+def _stays_inside(link: str, depth: int) -> bool:
+    """深さ ``depth`` のdirectoryに置いたリンクが、必ず同じ木の中を指すこと。
+
+    ``..`` は先頭だけに、木の一番上までの数だけ認める。名前の後の ``..`` は、その名前が別の
+    リンクだと木の外へ出られるので認めない。
+    """
+    parts = link.split("/")
+    ups = next((i for i, part in enumerate(parts) if part != ".."), len(parts))
+    return ups <= depth and not {"", ".."} & set(parts[ups:])
+
+
 def content_sha256(path: str | Path) -> str:
-    """ファイルはbytes、directoryは相対path・種類・中身を並べたもののSHA-256。"""
+    """ファイルはbytes、directoryは相対path・種類・中身を並べたもののSHA-256。
+
+    directoryの外へ出られるリンクがあれば止める。中身を確かめたものだけが動くようにするため。
+    """
     path = Path(path)
     if stat.S_ISREG(path.lstat().st_mode):
         with path.open("rb") as stream:
@@ -225,14 +242,16 @@ def content_sha256(path: str | Path) -> str:
     digest = hashlib.sha256()
     for item in sorted(path.rglob("*"), key=lambda p: p.relative_to(path).as_posix()):
         mode = item.lstat().st_mode
+        parts = item.relative_to(path).parts
         if stat.S_ISLNK(mode):
             kind, content = "link", os.readlink(item)
+            if not _stays_inside(content, len(parts) - 1):
+                raise TeacherStop("bundle_mismatch", f"{parts} links outside")
         elif stat.S_ISDIR(mode):
             kind, content = "dir", ""
         else:
             kind, content = "file", content_sha256(item)
-        name = item.relative_to(path).as_posix()
-        digest.update(f"{kind}\0{name}\0{content}\0".encode())
+        digest.update(f"{kind}\0{'/'.join(parts)}\0{content}\0".encode())
     return digest.hexdigest()
 
 
@@ -261,7 +280,9 @@ def require_system_files(bot: ExternalBot) -> None:
             raise TeacherStop("sandbox_unavailable", f"{name} is not system-owned")
 
 
-def service_argv(bot: ExternalBot, seat: int, unit: str, empty: str) -> list[str]:
+def service_argv(
+    bot: ExternalBot, seat: int, unit: str, empty: str, owner: str | None = None
+) -> list[str]:
     """``systemd-run`` のcommand line。``empty`` は空のdirectory（/sysを隠すため）。"""
     limits = bot.limits
     system = (*SYSTEM_FILES, *(item.path for item in bot.system_files))
@@ -301,7 +322,11 @@ def service_argv(bot: ExternalBot, seat: int, unit: str, empty: str) -> list[str
         "SystemCallArchitectures=native",
         f"SystemCallFilter=~{' '.join(DENIED_SYSCALLS)}",
         "SystemCallErrorNumber=EPERM",
+        # 止まったserviceは、失敗でもsystemdの一覧に残さない
+        "CollectMode=inactive-or-failed",
     ]
+    if owner is not None:
+        properties += [f"BindsTo={owner}", f"After={owner}"]
     command = ["systemd-run", "--user", "--pipe", "--wait", "--quiet"]
     command += ["--expand-environment=no", f"--unit={unit}"]
     command += [f"--property={item}" for item in properties]
@@ -332,6 +357,22 @@ def _properties(unit: str, *names: str) -> dict[str, str] | None:
     lines = (text or "").splitlines()
     values = dict(line.split("=", 1) for line in lines if "=" in line)
     return values if set(values) == set(names) else None
+
+
+def own_scope() -> str:
+    """このprocessが入っている、user managerのscope。無ければ止める。
+
+    botのserviceをこれに連動させると、Arenaのprocessがまとめて強制終了しても、systemdがbotを
+    止める。
+    """
+    lines = (_read(PROC_ROOT / "self" / "cgroup") or "").splitlines()
+    groups = [line.removeprefix("0::") for line in lines if line.startswith("0::")]
+    name = groups[0].rpartition("/")[2] if len(groups) == 1 else ""
+    if name.endswith(".scope"):
+        state = _properties(name, "ActiveState", "ControlGroup")
+        if state == {"ActiveState": "active", "ControlGroup": groups[0]}:
+            return name
+    raise TeacherStop("sandbox_unavailable", "not in an active scope of the user")
 
 
 def _read(path: Path) -> str | None:
@@ -429,15 +470,43 @@ def group_doubt(group: Path) -> str | None:
     return "the cgroup state is unknown"
 
 
+def teacher_units(owner: int | None = None) -> list[str]:
+    """systemdに残っているservice。``owner`` は、作ったprocessの番号で絞る時に渡す。"""
+    pattern = f"{UNIT_PREFIX}*" if owner is None else f"{UNIT_PREFIX}{owner}-*"
+    options = ("--all", "--full", "--plain", "--no-legend")
+    listing = _systemctl("list-units", *options, pattern)
+    if listing is None:
+        raise TeacherStop("recovery_unconfirmed", "systemd does not list the units")
+    return [line.split()[0] for line in listing.splitlines() if line.strip()]
+
+
+def remove_units(owner: int, seconds: float) -> None:
+    """``owner`` が作ったserviceをすべて止め、残っていないことを確かめる。
+
+    普段は ``SandboxedBot`` が止める。作ったprocessごと強制終了した時のためのもの。
+    """
+    deadline = time.monotonic() + seconds
+    while units := teacher_units(owner):
+        if time.monotonic() >= deadline:
+            raise TeacherStop("recovery_unconfirmed", f"still there: {units}")
+        for unit in units:
+            _systemctl("kill", "--kill-whom=all", "--signal=SIGKILL", unit)
+            _systemctl("stop", unit)
+            _systemctl("reset-failed", unit)
+        time.sleep(_POLL_SECONDS)
+
+
 class SandboxedBot:
     """1席・1半荘分の、隔離したbot。``with`` で使い、出る時に必ずprocessを残さない。"""
 
-    def __init__(self, bot: ExternalBot, seat: int) -> None:
+    def __init__(self, bot: ExternalBot, seat: int, owner: str | None = None) -> None:
+        """``owner`` は、止まったらbotも止めるscope（``own_scope``）。"""
         if os.geteuid() == 0:
             raise TeacherStop("sandbox_unavailable", "refusing to run a bot as root")
         self._bot = bot
         self._seat = seat
-        self._unit = f"lisjong-teacher-{os.getpid()}-{secrets.token_hex(6)}.service"
+        self._owner = owner
+        self._unit = f"{UNIT_PREFIX}{os.getpid()}-{secrets.token_hex(6)}.service"
         self._group: Path | None = None
         self._client: subprocess.Popen | None = None
         self._channel: LineChannel | None = None
@@ -462,7 +531,7 @@ class SandboxedBot:
         require_system_files(self._bot)
         with tempfile.TemporaryDirectory(prefix="lisjong-teacher-") as empty:
             self._client = subprocess.Popen(
-                service_argv(self._bot, self._seat, self._unit, empty),
+                service_argv(self._bot, self._seat, self._unit, empty, self._owner),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -478,6 +547,8 @@ class SandboxedBot:
             raise TeacherStop("isolation_not_effective", "syscall_filter")
         problems = isolation_problems(gate, self._bot)
         problems += limit_problems(self._group, limits)
+        if self._owner is not None and not self._follows_owner():
+            problems.append("lifetime")
         if problems:
             raise TeacherStop("isolation_not_effective", "; ".join(problems))
         verify_files(self._bot, gate / "root")
@@ -510,6 +581,11 @@ class SandboxedBot:
         raise TeacherStop(
             "sandbox_unavailable", f"no waiting gate: {self._channel.stderr_tail()}"
         )
+
+    def _follows_owner(self) -> bool:
+        state = _properties(self._unit, "BindsTo", "After") or {}
+        names = [state.get(name, "").split() for name in ("BindsTo", "After")]
+        return all(self._owner in item for item in names)
 
     def _contains(self, process: Path) -> bool:
         lines = (_read(process / "cgroup") or "").splitlines()
@@ -612,11 +688,15 @@ __all__ = [
     "SandboxedBot",
     "SystemFile",
     "SYSTEM_FILES",
+    "UNIT_PREFIX",
     "content_sha256",
     "group_doubt",
     "isolation_problems",
     "limit_problems",
+    "own_scope",
+    "remove_units",
     "require_system_files",
     "service_argv",
+    "teacher_units",
     "verify_files",
 ]

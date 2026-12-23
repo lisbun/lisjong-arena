@@ -205,8 +205,9 @@ class InProcessBot:
 
     created: list = []
 
-    def __init__(self, bot, seat):
+    def __init__(self, bot, seat, owner=None):
         self.seat = seat
+        self.owner = owner
         self.lines = []
         self.finished = False
         self.closed = False
