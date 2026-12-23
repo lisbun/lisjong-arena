@@ -619,23 +619,19 @@ class BudgetTest(StageCase):
             self._play(plan, budget)
 
     def test_every_reason_to_stop_reaches_the_block(self):
-        cancelled = mock.Mock(is_set=mock.Mock(return_value=False))
+        signalled, stop = stage_a.multiprocessing.Pipe(duplex=False)
+        self.addCleanup(signalled.close)
         budget = mock.Mock(remaining=mock.Mock(return_value=1))
-        parent = mock.Mock(is_alive=mock.Mock(return_value=True))
-        with mock.patch.object(
-            stage_a.multiprocessing, "parent_process", return_value=parent
-        ):
-            check = stage_a._stop_check(cancelled, budget)
+        check = stage_a._stop_check(signalled, budget)
         check()
         budget.remaining.return_value = 0
         with self.assertRaisesRegex(TeacherStop, "time_limit"):
             check()
-        parent.is_alive.return_value = False
-        with self.assertRaisesRegex(TeacherStop, "parent process is gone"):
-            check()
-        cancelled.is_set.return_value = True
-        with self.assertRaisesRegex(TeacherStop, "another block"):
-            check()
+        # 合図も、親の終了も、書込み側が閉じることで伝わる。何度でも読める
+        stop.close()
+        for _ in range(2):
+            with self.assertRaisesRegex(TeacherStop, "another block or the parent"):
+                check()
 
 
 class CommandTest(StageCase):
@@ -687,7 +683,14 @@ class CommandTest(StageCase):
             done = self._main(
                 *("run", *common, "--wheel", WHEEL_PATH, "--output", self.destination)
             )
+        # 停止の依頼は、片付けのための終了に変わり、2度目からは無視する
         handler.assert_called_once()
+        with (
+            mock.patch.object(command.signal, "signal") as again,
+            self.assertRaises(SystemExit),
+        ):
+            handler.call_args.args[1]()
+        again.assert_called_once_with(command.signal.SIGTERM, command.signal.SIG_IGN)
         self.assertTrue(done["fast_enough"])
         receipt = done["receipt_sha256"]
         self.assertEqual(

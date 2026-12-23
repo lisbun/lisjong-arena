@@ -126,7 +126,7 @@ class VerifiedStage:
 
 
 def require_live(plan: StagePlan, ledger: object, wheel_path: str) -> None:
-    """コード・実行環境・seedの予約が、計画と同じこと。実行の前と後に確かめる。"""
+    """コードと実行環境（実行の前後に測り直す）、seedの予約が、計画と同じこと。"""
     if _live_head() != plan.arena_revision:
         raise TeacherStop("environment_mismatch", "another Arena revision")
     if measure_environment(wheel_path) != plan.environment:
@@ -170,15 +170,16 @@ def require_ready(plan: StagePlan, destination: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _stop_check(cancelled, budget: EventBudget) -> Callable[[], None]:
-    """1判断ごとに呼ぶ。ほかのブロックの停止、親の終了、時間切れで止める。"""
-    parent = multiprocessing.parent_process()
+def _stop_check(signalled, budget: EventBudget) -> Callable[[], None]:
+    """1判断ごとに呼ぶ。ほかのブロックの停止、親の終了、時間切れで止める。
+
+    ``signalled`` は、親だけが書込み側を持つpipe。何も書かず、閉じたことが合図になる。親が
+    強制終了しても閉じる。鍵を使わないので、どのprocessが途中で死んでも合図は止まらない。
+    """
 
     def check() -> None:
-        if cancelled.is_set():
+        if signalled.poll():
             raise TeacherStop("cancelled", "another block or the parent stopped")
-        if parent is not None and not parent.is_alive():
-            raise TeacherStop("cancelled", "the parent process is gone")
         if budget.remaining() <= 0:
             raise TeacherStop("time_limit", "the time of the plan is over")
 
@@ -186,7 +187,7 @@ def _stop_check(cancelled, budget: EventBudget) -> Callable[[], None]:
 
 
 def _block_process(
-    answer, cancelled, started, plan, index, destination, wheel_path, play
+    answer, signalled, started, plan, index, destination, wheel_path, play
 ):
     """1ブロックを実行し、受領記録か、止まった理由だけを親へ返す。
 
@@ -194,7 +195,7 @@ def _block_process(
     """
     os.setpgid(0, 0)
     begun = time.monotonic()
-    check = _stop_check(cancelled, EventBudget(plan.play_seconds, started=started))
+    check = _stop_check(signalled, EventBudget(plan.play_seconds, started=started))
     try:
         block = play(
             destination, plan.block_spec(index), wheel_path=wheel_path, check=check
@@ -244,7 +245,7 @@ def _play_blocks(
 ) -> list[tuple]:
     """すべてのブロックを、計画の並列数まで同時に実行する。1つでも止まれば全体を止める。"""
     context = multiprocessing.get_context("spawn")
-    cancelled = context.Event()
+    signalled, stop = context.Pipe(duplex=False)
     waiting = deque(range(len(plan.seeds)))
     running: dict[int, _Running] = {}
     owners: list[int] = []
@@ -258,7 +259,7 @@ def _play_blocks(
                 receive, send = context.Pipe(duplex=False)
                 process = context.Process(
                     target=_block_process,
-                    args=(send, cancelled, started, plan, index)
+                    args=(send, signalled, started, plan, index)
                     + (root / block_name(index), wheel_path, run_planned_block),
                 )
                 process.start()
@@ -271,7 +272,7 @@ def _play_blocks(
             if plan.spent_bytes + stored_bytes(root) > STORAGE_BYTES:
                 raise TeacherStop("storage_limit", "the storage limit is exceeded")
     finally:
-        cancelled.set()
+        stop.close()
         _recover(list(running.values()), owners)
     return [finished[index] for index in range(len(plan.seeds))]
 

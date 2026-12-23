@@ -122,13 +122,18 @@ def _result(stage) -> dict[str, object]:
     }
 
 
+def _terminate(*_arguments) -> None:
+    """OSの時間切れや停止の依頼でも、botを片付けてから終わる。片付けは2度目の依頼で中断しない。"""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit("terminated")
+
+
 def _run(arguments) -> dict[str, object]:
     plan = plan_from_document(
         read_json_document(Path(arguments.plan)), read_bot(arguments.bot)
     )
     ledger = seed_registry.load_ledger(arguments.ledger) if arguments.ledger else None
-    # OSの時間切れや停止の依頼でも、botを片付けてから終わる
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit("terminated"))
+    signal.signal(signal.SIGTERM, _terminate)
     return _result(
         run_stage(arguments.output, plan, wheel_path=arguments.wheel, ledger=ledger)
     )
