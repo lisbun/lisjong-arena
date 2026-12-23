@@ -280,7 +280,9 @@ def require_system_files(bot: ExternalBot) -> None:
             raise TeacherStop("sandbox_unavailable", f"{name} is not system-owned")
 
 
-def service_argv(bot: ExternalBot, seat: int, unit: str, empty: str) -> list[str]:
+def service_argv(
+    bot: ExternalBot, seat: int, unit: str, empty: str, owner: str | None = None
+) -> list[str]:
     """``systemd-run`` のcommand line。``empty`` は空のdirectory（/sysを隠すため）。"""
     limits = bot.limits
     system = (*SYSTEM_FILES, *(item.path for item in bot.system_files))
@@ -320,7 +322,11 @@ def service_argv(bot: ExternalBot, seat: int, unit: str, empty: str) -> list[str
         "SystemCallArchitectures=native",
         f"SystemCallFilter=~{' '.join(DENIED_SYSCALLS)}",
         "SystemCallErrorNumber=EPERM",
+        # 止まったserviceは、失敗でもsystemdの一覧に残さない
+        "CollectMode=inactive-or-failed",
     ]
+    if owner is not None:
+        properties += [f"BindsTo={owner}", f"After={owner}"]
     command = ["systemd-run", "--user", "--pipe", "--wait", "--quiet"]
     command += ["--expand-environment=no", f"--unit={unit}"]
     command += [f"--property={item}" for item in properties]
@@ -351,6 +357,22 @@ def _properties(unit: str, *names: str) -> dict[str, str] | None:
     lines = (text or "").splitlines()
     values = dict(line.split("=", 1) for line in lines if "=" in line)
     return values if set(values) == set(names) else None
+
+
+def own_scope() -> str:
+    """このprocessが入っている、user managerのscope。無ければ止める。
+
+    botのserviceをこれに連動させると、Arenaのprocessがまとめて強制終了しても、systemdがbotを
+    止める。
+    """
+    lines = (_read(PROC_ROOT / "self" / "cgroup") or "").splitlines()
+    groups = [line.removeprefix("0::") for line in lines if line.startswith("0::")]
+    name = groups[0].rpartition("/")[2] if len(groups) == 1 else ""
+    if name.endswith(".scope"):
+        state = _properties(name, "ActiveState", "ControlGroup")
+        if state == {"ActiveState": "active", "ControlGroup": groups[0]}:
+            return name
+    raise TeacherStop("sandbox_unavailable", "not in an active scope of the user")
 
 
 def _read(path: Path) -> str | None:
@@ -477,11 +499,13 @@ def remove_units(owner: int, seconds: float) -> None:
 class SandboxedBot:
     """1席・1半荘分の、隔離したbot。``with`` で使い、出る時に必ずprocessを残さない。"""
 
-    def __init__(self, bot: ExternalBot, seat: int) -> None:
+    def __init__(self, bot: ExternalBot, seat: int, owner: str | None = None) -> None:
+        """``owner`` は、止まったらbotも止めるscope（``own_scope``）。"""
         if os.geteuid() == 0:
             raise TeacherStop("sandbox_unavailable", "refusing to run a bot as root")
         self._bot = bot
         self._seat = seat
+        self._owner = owner
         self._unit = f"{UNIT_PREFIX}{os.getpid()}-{secrets.token_hex(6)}.service"
         self._group: Path | None = None
         self._client: subprocess.Popen | None = None
@@ -507,7 +531,7 @@ class SandboxedBot:
         require_system_files(self._bot)
         with tempfile.TemporaryDirectory(prefix="lisjong-teacher-") as empty:
             self._client = subprocess.Popen(
-                service_argv(self._bot, self._seat, self._unit, empty),
+                service_argv(self._bot, self._seat, self._unit, empty, self._owner),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -523,6 +547,8 @@ class SandboxedBot:
             raise TeacherStop("isolation_not_effective", "syscall_filter")
         problems = isolation_problems(gate, self._bot)
         problems += limit_problems(self._group, limits)
+        if self._owner is not None and not self._follows_owner():
+            problems.append("lifetime")
         if problems:
             raise TeacherStop("isolation_not_effective", "; ".join(problems))
         verify_files(self._bot, gate / "root")
@@ -555,6 +581,11 @@ class SandboxedBot:
         raise TeacherStop(
             "sandbox_unavailable", f"no waiting gate: {self._channel.stderr_tail()}"
         )
+
+    def _follows_owner(self) -> bool:
+        state = _properties(self._unit, "BindsTo", "After") or {}
+        names = [state.get(name, "").split() for name in ("BindsTo", "After")]
+        return all(self._owner in item for item in names)
 
     def _contains(self, process: Path) -> bool:
         lines = (_read(process / "cgroup") or "").splitlines()
@@ -662,6 +693,7 @@ __all__ = [
     "group_doubt",
     "isolation_problems",
     "limit_problems",
+    "own_scope",
     "remove_units",
     "require_system_files",
     "service_argv",

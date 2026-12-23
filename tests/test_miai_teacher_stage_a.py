@@ -10,9 +10,12 @@ import dataclasses
 import io
 import json
 import math
+import os
 import shutil
+import signal
 import statistics
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -61,6 +64,10 @@ from lisjong_arena.miai_teacher.stage_a_verdict import judge
 MIB = 1024**2
 GIB = 1024**3
 STOPPED = {"plan.json", "started.json", "blocks", "outcome"}
+
+
+def file_bytes(directory: Path) -> int:
+    return sum(x.stat().st_size for x in directory.rglob("*") if x.is_file())
 
 
 def points(*values: float) -> list[int]:
@@ -186,7 +193,7 @@ class PlanTest(unittest.TestCase):
         # 速さ：4並列で1判断0.3秒ちょうどまで。3並列なら0.225秒まで
         for workers, limit in ((4, 300_000_000), (3, 225_000_000), (1, 75_000_000)):
             with self.subTest(workers=workers):
-                quick = {"longest_block_milliseconds": 1, "workers": workers}
+                quick = {"longest_block_nanoseconds": 1, "workers": workers}
                 self.assertEqual(problems(cpu_microseconds=limit, **quick), [])
                 self.assertEqual(
                     problems(cpu_microseconds=limit + 1, **quick),
@@ -194,22 +201,22 @@ class PlanTest(unittest.TestCase):
                 )
         # 時間：使った時間 + 見込み × 1.2 が、8時間ちょうどまで
         # 見込みは 10回 × 最も遅いブロック + 20 × 読み直し
-        time_only = {"collect_milliseconds": 0, "spent_seconds": 4_800}
-        self.assertEqual(
-            problems(longest_block_milliseconds=2_000_000, **time_only), []
-        )
-        self.assertEqual(
-            problems(longest_block_milliseconds=2_000_001, **time_only),
-            ["the estimate does not fit in the time limit"],
-        )
-        self.assertEqual(
-            problems(
-                longest_block_milliseconds=2_000_000,
-                collect_milliseconds=1,
-                spent_seconds=4_800,
-            ),
-            ["the estimate does not fit in the time limit"],
-        )
+        longest = 2_000 * 10**9
+        for block, collect, fits in (
+            (longest, 0, True),
+            # ミリ秒に丸めると見えなくなる超過
+            (longest + 400_000, 0, False),
+            (longest + 1, 0, False),
+            (longest, 1, False),
+        ):
+            with self.subTest(block=block, collect=collect):
+                found = problems(
+                    longest_block_nanoseconds=block,
+                    collect_nanoseconds=collect,
+                    spent_seconds=4_800,
+                )
+                late = ["the estimate does not fit in the time limit"]
+                self.assertEqual(found, [] if fits else late)
         # 保存量：使った分 + 見込み × 1.2 が、20 GBちょうどまで
         self.assertEqual(problems(bytes=10**9, spent_bytes=8 * 10**9), [])
         self.assertEqual(
@@ -220,7 +227,7 @@ class PlanTest(unittest.TestCase):
     def test_fewer_parallel_blocks_need_more_rounds(self):
         for workers, rounds in ((4, 10), (3, 14), (2, 20), (1, 40)):
             expected = stage_a_plan.estimate(EVIDENCE, workers)
-            self.assertEqual(expected["milliseconds"], rounds * 600_000 + 20 * 1_000)
+            self.assertEqual(expected["nanoseconds"], (rounds * 600 + 20) * 10**9)
 
     def test_a_match_is_bound_to_its_measurement_and_its_seeds(self):
         plan = match_plan()
@@ -230,6 +237,8 @@ class PlanTest(unittest.TestCase):
         for changes, message in (
             ({"evidence": None}, "evidence"),
             ({"evidence": {**EVIDENCE, "more": 1}}, "evidence"),
+            ({"evidence": {**EVIDENCE, "bytes": 1.5}}, "integers"),
+            ({"evidence": {**EVIDENCE, "decisions": -1}}, "integers"),
             ({"teacher": dataclasses.replace(BOT, limits=other)}, "other conditions"),
             ({"process_bytes": GIB // 4}, "other conditions"),
             ({"spent_seconds": 699}, "do not include"),
@@ -244,6 +253,41 @@ class PlanTest(unittest.TestCase):
         ):
             with self.subTest(changes=list(changes), message=message):
                 self._rejects(message, lambda: match_plan(**changes))
+
+    def test_what_was_spent_before_the_measurement_is_carried_over(self):
+        """計測の前に3,600秒、計測に600秒、見込みが21,000秒なら、合わせて上限を超える。"""
+        evidence = {
+            **EVIDENCE,
+            "collect_nanoseconds": 0,
+            "longest_block_nanoseconds": 2_100 * 10**9,
+            "spent_seconds": 3_600,
+            "wall_nanoseconds": 600 * 10**9,
+        }
+
+        def plan(seconds, **changes):
+            return match_plan(evidence={**evidence, **changes}, spent_seconds=seconds)
+
+        self._rejects("do not include", lambda: plan(600))
+        self._rejects("does not fit in the time", lambda: plan(4_200))
+        shorter = {"longest_block_nanoseconds": 2_000 * 10**9}
+        plan(4_200, **shorter)
+        # 1ナノ秒でも超えたら、切り上げた秒数が要る
+        shorter["wall_nanoseconds"] = 600 * 10**9 + 1
+        self._rejects("do not include", lambda: plan(4_200, **shorter))
+        plan(4_201, **shorter)
+
+        def stored(before, measured, spent):
+            changes = {"spent_bytes": before, "bytes": measured}
+            return match_plan(evidence={**EVIDENCE, **changes}, spent_bytes=spent)
+
+        before = 19 * 10**9
+        self._rejects("do not include", lambda: stored(before, 10**6, before))
+        self._rejects("do not include", lambda: stored(before, 10**6, 10**6))
+        stored(before, 10**6, before + 10**6)
+        self._rejects(
+            "does not fit in the storage",
+            lambda: stored(before, 10**8, before + 10**8),
+        )
 
     def test_every_block_is_bound_to_the_plan(self):
         plan = match_plan()
@@ -303,7 +347,10 @@ class StageProcessTest(StageCase):
 
     def _run(self, player, plan=MEASURED_PLAN, **changes):
         with outside(plan, player, **changes) as owners:
-            return run_stage(self.destination, plan, wheel_path=WHEEL_PATH), owners
+            stage = run_stage(
+                self.destination, plan, plan_digest=plan.digest, wheel_path=WHEEL_PATH
+            )
+            return stage, owners
 
     def _fails(self, player, reason, **changes):
         with self.assertRaises(TeacherStop) as caught:
@@ -330,11 +377,12 @@ class StageProcessTest(StageCase):
         )
         evidence = measurement_evidence(MEASURED_PLAN, stage)
         self.assertEqual(
-            evidence["longest_block_milliseconds"],
-            max(stage.timing["blocks_milliseconds"]),
+            evidence["longest_block_nanoseconds"],
+            max(stage.timing["blocks_nanoseconds"]),
         )
-        self.assertGreater(evidence["bytes"], 10_000)
-        seconds = -(-evidence["wall_milliseconds"] // 1_000)
+        # 結果のfileまで含めた、完成した保存物の全部
+        self.assertEqual(evidence["bytes"], file_bytes(self.destination))
+        seconds = -(-evidence["wall_nanoseconds"] // 10**9)
         plan = match_plan(
             evidence=evidence, spent_seconds=seconds, spent_bytes=evidence["bytes"]
         )
@@ -348,7 +396,13 @@ class StageProcessTest(StageCase):
             outside(plan, fakes.one_stops) as owners,
             self.assertRaises(TeacherStop) as caught,
         ):
-            run_stage(self.destination, plan, wheel_path=WHEEL_PATH, ledger=LEDGER)
+            run_stage(
+                self.destination,
+                plan,
+                plan_digest=plan.digest,
+                wheel_path=WHEEL_PATH,
+                ledger=LEDGER,
+            )
         self.assertEqual(caught.exception.reason, "illegal_action")
         self.assertEqual(len(owners), 4)
         # 動いていたほかの3つは合図を受け取り、残りの36ブロックは始まらない
@@ -365,6 +419,71 @@ class StageProcessTest(StageCase):
         begun = time.monotonic()
         self._fails(fakes.one_never_listens, "illegal_action", STOP_SECONDS=1)
         self.assertLess(time.monotonic() - begun, 30)
+
+    def _signalled(self, player, *numbers, **changes):
+        """片付けの途中で初めて停止の依頼が届く実行。片付けは最後まで終わり、成功は返らない。"""
+        recover = stage_a._recover
+        seen, removed = [], []
+
+        def interrupted(running, owners):
+            seen.append((running, owners))
+            for index, number in enumerate(numbers):
+                delay = 0.2 * (index + 1)
+                timer = threading.Timer(delay, os.kill, (os.getpid(), number))
+                timer.start()
+                self.addCleanup(timer.join)
+            if not running:
+                # 待つ相手がいない時も、片付けの中で届くようにする
+                time.sleep(1)
+            recover(running, owners)
+
+        with self.assertRaises(TeacherStop) as caught:
+            self._run(
+                player,
+                _recover=interrupted,
+                remove_units=lambda owner, _: removed.append(owner),
+                **changes,
+            )
+        ((running, owners),) = seen
+        self.assertEqual((len(owners), removed), (4, owners))
+        self.assertFalse(any(item.process.is_alive() for item in running))
+        path = self.destination / "outcome" / "stopped.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        names = [signal.Signals(number).name for number in numbers]
+        self.assertEqual(document["signals"], names)
+        self._stops()
+        return caught.exception.reason
+
+    def test_a_first_signal_does_not_interrupt_the_recovery(self):
+        before = [signal.getsignal(number) for number in stage_a._SIGNALS]
+        both = (signal.SIGTERM, signal.SIGINT)
+        for name, player, numbers, changes, reason in (
+            # 応じるのを待つ間。元の理由が残る
+            ("waiting", fakes.one_is_slow, both, {}, "illegal_action"),
+            # 応じないprocessを強制終了する前
+            (
+                "before the kill",
+                fakes.one_never_listens,
+                (signal.SIGTERM,),
+                {"STOP_SECONDS": 1},
+                "illegal_action",
+            ),
+            # 全部のブロックが成功した後の片付け
+            ("done", fakes.synthetic_block, (signal.SIGINT,), {}, "interrupted"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self._signalled(player, *numbers, **changes), reason)
+            shutil.rmtree(self.destination)
+        self.assertEqual(
+            [signal.getsignal(number) for number in stage_a._SIGNALS], before
+        )
+
+    def test_a_signal_during_the_play_stops_every_block(self):
+        timer = threading.Timer(2, os.kill, (os.getpid(), signal.SIGTERM))
+        timer.start()
+        self.addCleanup(timer.join)
+        stops = self._fails(fakes.all_wait, "interrupted")
+        self.assertEqual(stops[0]["detail"], "received SIGTERM")
 
     def test_bots_that_cannot_be_removed_are_reported_with_the_first_error(self):
         def remains(_owner, _seconds):
@@ -383,8 +502,10 @@ class StageProcessTest(StageCase):
         self.assertIn("seed 472005", stops[0]["detail"])
 
 
-def in_process(root, plan, budget, _started, wheel_path):
+def in_process(destination, plan, _control, wheel_path):
     """``_play_blocks`` の代わり。processを作らずに、合成したブロックを順に保存する。"""
+    root = destination / "blocks"
+    root.mkdir()
     answers = []
     for index in range(len(plan.seeds)):
         block = fakes.synthetic_block(
@@ -406,7 +527,11 @@ class MatchTest(StageCase):
         cls.saved = Path(temporary.name, "saved")
         with outside(cls.plan, None, _play_blocks=in_process):
             cls.stage = run_stage(
-                cls.saved, cls.plan, wheel_path=WHEEL_PATH, ledger=LEDGER
+                cls.saved,
+                cls.plan,
+                plan_digest=cls.plan.digest,
+                wheel_path=WHEEL_PATH,
+                ledger=LEDGER,
             )
 
     def _copy(self) -> Path:
@@ -424,12 +549,62 @@ class MatchTest(StageCase):
         with self.assertRaisesRegex(BlockArtifactError, message):
             self._read(path, **options)
 
-    def _run(self, plan=None, *, ledger=LEDGER, player=in_process, **changes):
+    def _run(
+        self, plan=None, *, ledger=LEDGER, player=in_process, digest=None, **changes
+    ):
         plan = plan or self.plan
         with outside(plan, None, **{"_play_blocks": player, **changes}):
             return run_stage(
-                self.destination, plan, wheel_path=WHEEL_PATH, ledger=ledger
+                self.destination,
+                plan,
+                plan_digest=digest or plan.digest,
+                wheel_path=WHEEL_PATH,
+                ledger=ledger,
             )
+
+    def test_a_plan_with_other_measured_values_is_not_started(self):
+        """計測の値や受領記録だけを書き換えた計画は、作れても、控えたdigestと合わない。"""
+        for name, change in (
+            ("cpu", {"cpu_microseconds": 1}),
+            ("time", {"longest_block_nanoseconds": 1}),
+            ("receipt", {"receipt_sha256": "3" * 64}),
+            ("measurement plan", {"plan_digest": "3" * 64}),
+        ):
+            changed = match_plan(evidence={**EVIDENCE, **change})
+            player = mock.Mock(side_effect=AssertionError("played"))
+            with (
+                self.subTest(name=name),
+                self.assertRaisesRegex(ValueError, "fixed for this run"),
+            ):
+                self._run(changed, digest=self.plan.digest, player=player)
+            player.assert_not_called()
+            self.assertFalse(self.destination.exists())
+
+    def test_the_storage_limit_covers_the_files_of_the_outcome(self):
+        """ブロックまでは収まり、結果のfileを足すと超える時は、公開しない。"""
+        outcome = file_bytes(self.saved / "outcome")
+        limit = self.plan.spent_bytes + file_bytes(self.saved) - outcome // 2
+        with self.assertRaisesRegex(TeacherStop, "storage_limit"):
+            self._run(STORAGE_BYTES=limit)
+        self._stops()
+        played = file_bytes(self.destination / "blocks")
+        self.assertLess(self.plan.spent_bytes + played, limit)
+
+    def test_a_signal_before_the_publication_leaves_no_result(self):
+        for name in ("require_live", "_collect", "_require_storage"):
+            original = getattr(stage_a, name)
+
+            def signalled(*arguments, original=original):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return original(*arguments)
+
+            with (
+                self.subTest(name=name),
+                self.assertRaisesRegex(TeacherStop, "interrupted"),
+            ):
+                self._run(**{name: signalled})
+            self._stops()
+            shutil.rmtree(self.destination)
 
     def test_forty_blocks_are_judged_and_can_be_checked_again(self):
         self.assertEqual(self._read(self.saved), self.stage)
@@ -579,26 +754,63 @@ class MatchTest(StageCase):
         self._stops()
 
     def test_a_result_that_is_late_is_not_published(self):
-        def late(root, plan, budget, started, wheel_path):
-            answers = in_process(root, plan, budget, started, wheel_path)
-            budget._wall = 0
-            return answers
+        original = stage_a._require_storage
 
+        def late(destination, plan):
+            original(destination, plan)
+            now = stage_a._clocks()
+            later = tuple(value + plan.play_seconds * 10**9 for value in now)
+            mock.patch.object(stage_a, "_clocks", return_value=later).start()
+
+        self.addCleanup(mock.patch.stopall)
         with self.assertRaisesRegex(TeacherStop, "time_limit"):
-            self._run(player=late)
+            self._run(_require_storage=late)
         self._stops()
 
 
 class BudgetTest(StageCase):
-    def _play(self, plan, budget):
-        root = self.destination / "blocks"
-        root.mkdir(parents=True)
-        started = (time.monotonic(), time.time())
+    def _play(self, plan, control):
+        self.destination.mkdir()
         with outside(plan, fakes.one_stops):
-            return stage_a._play_blocks(root, plan, budget, started, WHEEL_PATH)
+            return stage_a._play_blocks(self.destination, plan, control, WHEEL_PATH)
+
+    def test_the_clock_that_went_further_counts(self):
+        now = 10**18
+        for clocks in ((now + 5, now), (now, now + 5)):
+            with mock.patch.object(stage_a, "_clocks", return_value=clocks):
+                self.assertEqual(stage_a._elapsed_nanoseconds((now, now)), 5)
+
+    def test_a_place_that_cannot_be_read_is_not_counted_as_empty(self):
+        self.destination.mkdir()
+        (self.destination / "file").write_bytes(b"12345")
+        self.assertEqual(stage_a.stored_bytes(self.destination), 5)
+        gone, denied = FileNotFoundError(2, "gone"), PermissionError(13, "denied")
+
+        def walk(_root, onerror):
+            onerror(error)
+            return iter(())
+
+        for error, changing, reads in (
+            (gone, True, True),
+            (gone, False, False),
+            (denied, True, False),
+            (denied, False, False),
+        ):
+            for name, broken in (
+                ("walk", walk),
+                ("lstat", mock.Mock(side_effect=error)),
+            ):
+                with (
+                    self.subTest(error=error, changing=changing, name=name),
+                    mock.patch.object(stage_a.os, name, broken),
+                ):
+                    if reads:
+                        stage_a.stored_bytes(self.destination, changing=changing)
+                        continue
+                    with self.assertRaisesRegex(TeacherStop, "storage_unreadable"):
+                        stage_a.stored_bytes(self.destination, changing=changing)
 
     def test_no_block_starts_after_the_time_limit(self):
-        budget = mock.Mock(remaining=mock.Mock(return_value=0))
         context = mock.Mock(side_effect=AssertionError("started"))
         with (
             mock.patch.object(
@@ -606,27 +818,24 @@ class BudgetTest(StageCase):
             ),
             self.assertRaisesRegex(TeacherStop, "time_limit"),
         ):
-            self._play(MEASURED_PLAN, budget)
+            self._play(MEASURED_PLAN, stage_a._Control(0))
 
     def test_the_storage_limit_covers_what_was_used_before(self):
         plan = match_plan(spent_bytes=stage_a_plan.STORAGE_BYTES - 20_000_000)
-        budget = mock.Mock(remaining=mock.Mock(return_value=100))
         with (
             mock.patch.object(stage_a, "stored_bytes", return_value=20_000_001),
             mock.patch.object(stage_a, "wait", return_value=[]),
             self.assertRaisesRegex(TeacherStop, "storage_limit"),
         ):
-            self._play(plan, budget)
+            self._play(plan, stage_a._Control(100))
 
     def test_every_reason_to_stop_reaches_the_block(self):
         signalled, stop = stage_a.multiprocessing.Pipe(duplex=False)
         self.addCleanup(signalled.close)
-        budget = mock.Mock(remaining=mock.Mock(return_value=1))
-        check = stage_a._stop_check(signalled, budget)
+        check = stage_a._stop_check(signalled, stage_a._clocks(), 100)
         check()
-        budget.remaining.return_value = 0
         with self.assertRaisesRegex(TeacherStop, "time_limit"):
-            check()
+            stage_a._stop_check(signalled, stage_a._clocks(), 0)()
         # 合図も、親の終了も、書込み側が閉じることで伝わる。何度でも読める
         stop.close()
         for _ in range(2):
@@ -676,21 +885,17 @@ class CommandTest(StageCase):
             "-p OOMPolicy=kill -p RuntimeMaxSec=7200",
         )
         common = ("--bot", paths["bot"], "--plan", paths["measurement"])
-        with (
-            outside(MEASURED_PLAN, None, _play_blocks=in_process),
-            mock.patch.object(command.signal, "signal") as handler,
-        ):
-            done = self._main(
-                *("run", *common, "--wheel", WHEEL_PATH, "--output", self.destination)
-            )
-        # 停止の依頼は、片付けのための終了に変わり、2度目からは無視する
-        handler.assert_called_once()
-        with (
-            mock.patch.object(command.signal, "signal") as again,
-            self.assertRaises(SystemExit),
-        ):
-            handler.call_args.args[1]()
-        again.assert_called_once_with(command.signal.SIGTERM, command.signal.SIG_IGN)
+        start = ("run", *common, "--wheel", WHEEL_PATH, "--output", self.destination)
+        with outside(MEASURED_PLAN, None, _play_blocks=in_process):
+            with self.assertRaisesRegex(ValueError, "fixed for this run"):
+                self._main(*start, "--plan-digest", "0" * 64)
+            with (
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                self._main(*start)
+            self.assertFalse(self.destination.exists())
+            done = self._main(*start, "--plan-digest", made["plan_digest"])
         self.assertTrue(done["fast_enough"])
         receipt = done["receipt_sha256"]
         self.assertEqual(

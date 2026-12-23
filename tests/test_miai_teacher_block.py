@@ -98,6 +98,24 @@ class PlayHanchanTest(unittest.TestCase):
                 row["usage"]["startup_cpu_microseconds"],
             )
 
+    def test_the_bots_of_a_planned_block_end_with_the_arena(self):
+        planned = dataclasses.replace(SPEC, plan_digest="1" * 64)
+        for spec, scope in ((SPEC, None), (planned, "run-1.scope")):
+            InProcessBot.created = []
+            factory = mock.Mock(return_value=PassivePolicy)
+            check = mock.Mock(side_effect=TeacherStop("time_limit"))
+            with (
+                self.subTest(scope=scope),
+                patched(
+                    SandboxedBot=InProcessBot,
+                    resolve_factory=factory,
+                    own_scope=lambda: "run-1.scope",
+                ),
+                self.assertRaisesRegex(TeacherStop, "time_limit"),
+            ):
+                play_hanchan(spec, 0, RUN, check)
+            self.assertEqual([x.owner for x in InProcessBot.created], [scope] * 2)
+
     def test_a_stop_names_the_seat_and_keeps_only_its_own_lines(self):
         class Illegal(InProcessBot):
             def answer(self, event):

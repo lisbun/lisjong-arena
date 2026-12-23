@@ -39,14 +39,16 @@ MEASURED_PLAN = StagePlan(
 )
 EVIDENCE = {
     "bytes": 1_000_000,
-    "collect_milliseconds": 1_000,
+    "collect_nanoseconds": 10**9,
     "condition_digest": MEASURED_PLAN.condition_digest,
     "cpu_microseconds": 100_000_000,
     "decisions": 1_000,
-    "longest_block_milliseconds": 600_000,
+    "longest_block_nanoseconds": 600 * 10**9,
     "plan_digest": "1" * 64,
     "receipt_sha256": "2" * 64,
-    "wall_milliseconds": 700_000,
+    "spent_bytes": 0,
+    "spent_seconds": 0,
+    "wall_nanoseconds": 700 * 10**9,
 }
 
 
@@ -163,9 +165,21 @@ def one_stops(destination, spec, *, wheel_path, check):
     _wait_for_the_stop(destination, check)
 
 
+def all_wait(destination, spec, *, wheel_path, check):
+    _wait_for_the_stop(destination, check)
+
+
 def one_dies(destination, spec, *, wheel_path, check):
     if destination.name == "01":
         os._exit(7)
+    _wait_for_the_stop(destination, check)
+
+
+def one_is_slow(destination, spec, *, wheel_path, check):
+    """1つが止まった後も、ほかは2秒だけ合図を見ない。"""
+    if destination.name == "01":
+        raise TeacherStop("illegal_action")
+    time.sleep(2)
     _wait_for_the_stop(destination, check)
 
 

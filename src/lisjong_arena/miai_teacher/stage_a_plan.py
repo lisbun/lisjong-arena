@@ -60,21 +60,25 @@ REPLY_SECONDS = 30
 CPU_MICROSECONDS_PER_DECISION = 300_000
 """4並列の時の、1判断あたりの平均CPU時間の上限。並列を減らす時は比例して短くする。"""
 _MEBIBYTE = 1024**2
+_NANOSECONDS = 10**9
 _MARGIN = (6, 5)
 """見込みにかける1.2倍。丸めずに整数で比べる。"""
 
 _OWNER = re.compile(r"lisbun/lisjong-arena#[1-9][0-9]*")
+_EVIDENCE_IDENTITIES = frozenset({"condition_digest", "plan_digest", "receipt_sha256"})
 _EVIDENCE_FIELDS = frozenset(
     {
         "bytes",
-        "collect_milliseconds",
+        "collect_nanoseconds",
         "condition_digest",
         "cpu_microseconds",
         "decisions",
-        "longest_block_milliseconds",
+        "longest_block_nanoseconds",
         "plan_digest",
         "receipt_sha256",
-        "wall_milliseconds",
+        "spent_bytes",
+        "spent_seconds",
+        "wall_nanoseconds",
     }
 )
 
@@ -100,14 +104,15 @@ def fast_enough(cpu_microseconds: int, decisions: int, workers: int) -> bool:
 def estimate(evidence: Mapping, workers: int) -> dict[str, int]:
     """計測から出す、40ブロックの見込み。最も遅いブロックが続くとして数える。
 
-    読み直しと集計は、実行の中と、後の ``verify`` の2回分を足す。
+    読み直しと集計は、実行の中と、後の ``verify`` の2回分を足す。時間は測ったままの
+    ナノ秒の整数で、丸めない。
     """
     scale = BLOCKS // len(MEASUREMENT_SEEDS)
     rounds = -(-BLOCKS // workers)
     return {
         "bytes": scale * evidence["bytes"],
-        "milliseconds": rounds * evidence["longest_block_milliseconds"]
-        + 2 * scale * evidence["collect_milliseconds"],
+        "nanoseconds": rounds * evidence["longest_block_nanoseconds"]
+        + 2 * scale * evidence["collect_nanoseconds"],
     }
 
 
@@ -121,8 +126,8 @@ def start_problems(
     if not fast_enough(evidence["cpu_microseconds"], evidence["decisions"], workers):
         problems.append("the teacher is too slow")
     if (
-        over * 1_000 * spent_seconds + times * expected["milliseconds"]
-        > over * 1_000 * STAGE_SECONDS
+        over * _NANOSECONDS * spent_seconds + times * expected["nanoseconds"]
+        > over * _NANOSECONDS * STAGE_SECONDS
     ):
         problems.append("the estimate does not fit in the time limit")
     if over * spent_bytes + times * expected["bytes"] > over * STORAGE_BYTES:
@@ -188,11 +193,16 @@ class StagePlan:
         evidence = self.evidence
         if type(evidence) is not dict or set(evidence) != _EVIDENCE_FIELDS:
             raise ValueError("a match needs the evidence of its measurement")
+        amounts = [evidence[name] for name in _EVIDENCE_FIELDS - _EVIDENCE_IDENTITIES]
+        if any(type(value) is not int or value < 0 for value in amounts):
+            raise ValueError("the evidence must hold integers from 0")
         if evidence["condition_digest"] != self.condition_digest:
             raise ValueError("the measurement was made under other conditions")
+        # 計測を始める前に使っていた分と、計測そのものの分
+        before = evidence["spent_seconds"] * _NANOSECONDS
         if (
-            1_000 * self.spent_seconds < evidence["wall_milliseconds"]
-            or self.spent_bytes < evidence["bytes"]
+            _NANOSECONDS * self.spent_seconds < before + evidence["wall_nanoseconds"]
+            or self.spent_bytes < evidence["spent_bytes"] + evidence["bytes"]
         ):
             raise ValueError("the spent amounts do not include the measurement")
         problems = start_problems(

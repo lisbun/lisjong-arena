@@ -82,7 +82,13 @@ from lisjong_arena.overall_champion_aabb.lock import document_identity
 from .errors import TeacherStop
 from .mjai_replies import NONE_REPLY, parse_reply
 from .mjai_stream import OPENING_EVENT, SEATS, WINDS, require_visible
-from .sandbox import SYSTEM_FILES, ExternalBot, SandboxedBot, content_sha256
+from .sandbox import (
+    SYSTEM_FILES,
+    ExternalBot,
+    SandboxedBot,
+    content_sha256,
+    own_scope,
+)
 from .seat import TeacherSeat, require_same_replies
 
 PROTOCOL_ID = "arena-miai-teacher-hanchan-v1"
@@ -317,6 +323,8 @@ def play_hanchan(
     ``check`` は1判断ごとに呼び、時間切れなど、外の理由で止めるべき時に例外を上げる。
     """
     limits = spec.teacher.limits
+    # 段階Aでは、Arena全体が強制終了しても、systemdがbotを止めるようにする
+    owner = None if spec.plan_digest is None else own_scope()
     roles = placement_roles(placement)
     calls = [0, 0, 0, 0]
     selectors = {}
@@ -348,7 +356,9 @@ def play_hanchan(
                 selectors[seat] = counted(index, PolicySeatSelector(seat, policy), ())
                 continue
             with _at(placement, index):
-                process = running.enter_context(SandboxedBot(spec.teacher, index))
+                process = running.enter_context(
+                    SandboxedBot(spec.teacher, index, owner)
+                )
                 teacher = TeacherSeat(
                     seat,
                     process,
@@ -393,7 +403,7 @@ def play_hanchan(
     for row in rows:
         if row["replayed"]:
             with _at(placement, row["seat"], row["transcript"]):
-                with SandboxedBot(spec.teacher, row["seat"]) as again:
+                with SandboxedBot(spec.teacher, row["seat"], owner) as again:
                     require_same_replies(
                         again,
                         row["transcript"],

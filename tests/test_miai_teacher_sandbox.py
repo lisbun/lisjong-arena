@@ -9,6 +9,7 @@ import dataclasses
 import functools
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,7 @@ from _miai_teacher_fixtures import MEASURED, SPEC, PassivePolicy
 from _miai_teacher_stage_fixtures import MEASURED_PLAN, outside
 
 from lisjong_arena.miai_teacher import block, sandbox
+from lisjong_arena.miai_teacher.__main__ import read_bot
 from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.miai_teacher.sandbox import (
     UNIT_PREFIX,
@@ -34,6 +36,7 @@ from lisjong_arena.miai_teacher.sandbox import (
     SandboxLimits,
     SystemFile,
     content_sha256,
+    own_scope,
     remove_units,
     service_argv,
     teacher_units,
@@ -134,11 +137,41 @@ def deaf_block(destination, spec, *, wheel_path, check):
         while not ready.exists():
             time.sleep(0.05)
         raise TeacherStop("illegal_action")
-    with without_controllers(), SandboxedBot(spec.teacher, 0) as running:
+    owner = own_scope()
+    with without_controllers(), SandboxedBot(spec.teacher, 0, owner) as running:
         running.exchange(START, time.monotonic() + 60)
         if destination.name == "01":
             ready.touch()
         time.sleep(120)
+
+
+def deaf_forever_block(destination, spec, *, wheel_path, check):
+    """``waiting_block`` と同じbotを動かし、止める合図も見ない。"""
+    waiting_block(destination, spec, wheel_path=wheel_path, check=lambda: None)
+
+
+def waiting_block(destination, spec, *, wheel_path, check):
+    """入力の終わりにも停止の依頼にも応じないbotを動かしたまま、止める合図を待つ。"""
+    with without_controllers(), SandboxedBot(spec.teacher, 0, own_scope()):
+        destination.with_name(f"{destination.name}.ready").touch()
+        while True:
+            check()
+            time.sleep(0.05)
+
+
+def scope_main(description: str, destination: str, player: str, stop: str) -> None:
+    """scopeの中で動くprogram。隔離した偽botで計測を実行し、結果か理由を1行で返す。"""
+    plan = dataclasses.replace(MEASURED_PLAN, teacher=read_bot(description))
+    real = {"remove_units": remove_units, "teacher_units": teacher_units}
+    with outside(plan, globals()[player], STOP_SECONDS=float(stop), **real):
+        try:
+            stage = run_stage(
+                destination, plan, plan_digest=plan.digest, wheel_path="unused"
+            )
+        except TeacherStop as error:
+            print(json.dumps({"reason": error.reason}))
+        else:
+            print(json.dumps({"receipt": stage.receipt_sha256}))
 
 
 @functools.cache
@@ -245,6 +278,38 @@ class DescriptionTest(unittest.TestCase):
             + [sandbox.GATE_SCRIPT, "sh", "/bot/program", "--seat", "2"],
         )
         self.assertIn("--expand-environment=no", command)
+        self.assertFalse(any("BindsTo" in item for item in command))
+        bound = service_argv(bot, 2, "unit.service", "/empty", "run-1.scope")
+        added = {"--property=BindsTo=run-1.scope", "--property=After=run-1.scope"}
+        self.assertEqual(set(bound) - set(command), added)
+
+    def test_only_an_active_scope_of_the_user_is_the_owner(self):
+        process = self.directory / "self"
+        process.mkdir()
+        group = "/user.slice/app.slice/run-1.scope"
+        active = {"ActiveState": "active", "ControlGroup": group}
+        for text, state, accepted in (
+            (f"0::{group}\n", active, True),
+            (f"1:cpu:/\n0::{group}\n", active, True),
+            # 同じ名前の、別のmanagerのscope
+            (f"0::{group}\n", {**active, "ControlGroup": "/run-1.scope"}, False),
+            (f"0::{group}\n", {**active, "ActiveState": "inactive"}, False),
+            (f"0::{group}\n", None, False),
+            ("0::/user.slice/run-1.service\n", active, False),
+            ("0::/\n", active, False),
+            ("", active, False),
+        ):
+            (process / "cgroup").write_text(text, encoding="utf-8")
+            with (
+                self.subTest(text=text, state=state),
+                mock.patch.object(sandbox, "PROC_ROOT", self.directory),
+                mock.patch.object(sandbox, "_properties", return_value=state),
+            ):
+                if accepted:
+                    self.assertEqual(sandbox.own_scope(), "run-1.scope")
+                    continue
+                with self.assertRaisesRegex(TeacherStop, "not in an active scope"):
+                    sandbox.own_scope()
 
     def test_the_gate_starts_the_program_only_after_the_permission(self):
         """門番のscriptだけを、隔離なしで試す。"""
@@ -652,9 +717,11 @@ class RealSandboxTest(unittest.TestCase):
         self.assertIsNone(running.doubt())
         self.assertEqual(self._units(), "")
 
-    def _assert_never_started(self, bot: ExternalBot, message: str) -> SandboxedBot:
+    def _assert_never_started(
+        self, bot: ExternalBot, message: str, owner: str | None = None
+    ) -> SandboxedBot:
         """起動を許可する前に止まり、botのコードが1行も動いていないこと。"""
-        running = SandboxedBot(bot, 0)
+        running = SandboxedBot(bot, 0, owner)
         with self.assertRaisesRegex(TeacherStop, message):
             running.__enter__()
         self.assertNotIn(STARTED, running._channel.stderr_tail())
@@ -761,35 +828,108 @@ class RealSandboxTest(unittest.TestCase):
             self.assertGreater(len(row["decision_lines"]), 100)
         self.assertEqual(self._units(), "")
 
-    def _stage(self, player, *, stop_seconds=180):
-        """隔離した偽botで、計測を最初から最後まで実行する。保存先と計画を返す。"""
+    def _start_stage(self, player: str, mode="normal", *, stop_seconds=180):
+        """本物のscopeの中で、段階Aの計測を始める。上限はscopeに付けない。"""
         bot = fake_bot(
             self.directory,
-            "normal",
+            mode,
             runtime_seconds=600,
             reply_seconds=30.0,
             output_bytes=1 << 24,
         )
-        plan = dataclasses.replace(MEASURED_PLAN, teacher=bot)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
+        description = Path(temporary.name, "bot.json")
+        description.write_text(json.dumps(dataclasses.asdict(bot)), encoding="utf-8")
         destination = Path(temporary.name, "stage")
-        real = {"remove_units": remove_units, "teacher_units": teacher_units}
-        with outside(plan, player, STOP_SECONDS=stop_seconds, **real):
-            return destination, plan, run_stage(destination, plan, wheel_path="unused")
+        scope = f"lisjong-arena-test-{secrets.token_hex(6)}.scope"
+        program = (
+            "import sys, test_miai_teacher_sandbox as t; t.scope_main(*sys.argv[1:])"
+        )
+        process = subprocess.Popen(
+            ["systemd-run", "--user", "--scope", "--quiet", f"--unit={scope}"]
+            + [sys.executable, "-c", program, str(description), str(destination)]
+            + [player.__name__, str(stop_seconds)],
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))},
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        plan = dataclasses.replace(MEASURED_PLAN, teacher=bot)
+        return process, scope, destination, plan
 
     def test_a_whole_measurement_with_isolated_bots(self):
-        destination, plan, stage = self._stage(isolated_block)
-        receipt = stage.receipt_sha256
-        self.assertEqual(read_stage(destination, plan, receipt_sha256=receipt), stage)
+        process, _, destination, plan = self._start_stage(isolated_block)
+        answer = json.loads(process.communicate()[0])
+        stage = read_stage(destination, plan, receipt_sha256=answer["receipt"])
         self.assertGreater(stage.summary["teacher"]["decisions"], 1_000)
         self.assertEqual(self._units(), "")
 
     def test_bots_of_a_killed_block_process_are_removed(self):
-        with self.assertRaises(TeacherStop) as caught:
-            self._stage(deaf_block, stop_seconds=1)
-        self.assertEqual(caught.exception.reason, "illegal_action")
+        process, *_ = self._start_stage(deaf_block, stop_seconds=1)
+        answer = json.loads(process.communicate()[0])
+        self.assertEqual(answer, {"reason": "illegal_action"})
         self.assertEqual(self._units(), "")
+
+    def _wait_until(self, condition, seconds=60):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.1)
+
+    def test_no_bot_outlives_the_arena(self):
+        """Arenaのprocessがまとめて、または親だけが強制終了しても、botは残らない。"""
+
+        def kill_all(_process, scope):
+            kill = ["systemctl", "--user", "kill", "--kill-whom=all"]
+            subprocess.run([*kill, "--signal=SIGKILL", scope], check=True)
+
+        def kill_parent(process, _scope):
+            process.kill()
+
+        for name, player, kill in (
+            # ブロックは合図を見ないので、止められるのはsystemdだけ
+            ("all", deaf_forever_block, kill_all),
+            ("parent", waiting_block, kill_parent),
+        ):
+            with self.subTest(name=name):
+                process, scope, destination, _ = self._start_stage(player, "deaf")
+                blocks = destination / "blocks"
+                self._wait_until(lambda: len(list(blocks.glob("*.ready"))) == 4)
+                units = teacher_units()
+                states = [sandbox._properties(unit, "MainPID") for unit in units]
+                pids = [state["MainPID"] for state in states]
+                self.assertEqual(len(pids), 4)
+                self.assertTrue(all(Path("/proc", pid).exists() for pid in pids))
+                kill(process, scope)
+                process.wait()
+                self._wait_until(lambda: not teacher_units())
+                self.assertFalse(any(Path("/proc", pid).exists() for pid in pids))
+                show = ["systemctl", "--user", "is-active", "--quiet", scope]
+                self._wait_until(lambda: subprocess.run(show, check=False).returncode)
+                self.assertFalse((destination / "outcome").exists())
+
+    def test_no_bot_code_runs_when_its_lifetime_is_not_bound(self):
+        """``init.scope`` は、user managerに必ずある、動いているscope。"""
+        bot, owner = fake_bot(self.directory, "normal"), "init.scope"
+        with SandboxedBot(bot, 0, owner) as running:
+            self.assertEqual(self._exchange(running, START), NONE)
+        self._assert_nothing_left(running)
+        original = service_argv
+        for name in ("BindsTo=", "After="):
+
+            def weaker(*arguments, name=name):
+                return [x for x in original(*arguments) if name not in x]
+
+            with (
+                self.subTest(name=name),
+                mock.patch.object(sandbox, "service_argv", weaker),
+            ):
+                self._assert_never_started(
+                    bot, "isolation_not_effective: lifetime", owner
+                )
 
     def test_memory_limit_covers_the_service(self):
         if not controllers_available():

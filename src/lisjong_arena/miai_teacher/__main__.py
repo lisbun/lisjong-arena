@@ -3,7 +3,8 @@
 ```text
 plan-measurement  計測の計画を作る（対局しない）
 plan-match        検査済みの計測と、予約済みのseedから、対局の計画を作る（対局しない）
-run               計画どおりに実行する。計画が示すsystemd scopeの中だけで動く
+run               計画どおりに実行する。計画が示すsystemd scopeの中だけで動く。計画を作った時に
+                  表示されたdigestを、別に控えておいて渡す
 verify            保存物を、計画と受領記録に照合し、集計をやり直す（対局しない）
 ```
 
@@ -12,8 +13,6 @@ verify            保存物を、計画と受領記録に照合し、集計を�
 
 import argparse
 import json
-import signal
-import sys
 from pathlib import Path
 
 from lisjong_arena import seed_registry
@@ -116,16 +115,11 @@ def _result(stage) -> dict[str, object]:
         "fast_enough": summary["fast_enough"],
         "receipt_sha256": stage.receipt_sha256,
         "run_id": stage.run_id,
+        "stored_bytes": stage.stored_bytes,
         "teacher": summary["teacher"],
         "timing": stage.timing,
         "verdict": summary.get("verdict"),
     }
-
-
-def _terminate(*_arguments) -> None:
-    """OSの時間切れや停止の依頼でも、botを片付けてから終わる。片付けは2度目の依頼で中断しない。"""
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    sys.exit("terminated")
 
 
 def _run(arguments) -> dict[str, object]:
@@ -133,10 +127,14 @@ def _run(arguments) -> dict[str, object]:
         read_json_document(Path(arguments.plan)), read_bot(arguments.bot)
     )
     ledger = seed_registry.load_ledger(arguments.ledger) if arguments.ledger else None
-    signal.signal(signal.SIGTERM, _terminate)
-    return _result(
-        run_stage(arguments.output, plan, wheel_path=arguments.wheel, ledger=ledger)
+    stage = run_stage(
+        arguments.output,
+        plan,
+        plan_digest=arguments.plan_digest,
+        wheel_path=arguments.wheel,
+        ledger=ledger,
     )
+    return _result(stage)
 
 
 def _verify(arguments) -> dict[str, object]:
@@ -175,7 +173,7 @@ def build_parser() -> argparse.ArgumentParser:
     command(
         "run",
         _run,
-        *("bot", "plan", "wheel", "ledger", "output"),
+        *("bot", "plan", "plan-digest", "wheel", "ledger", "output"),
         optional=("ledger",),
     )
     command("verify", _verify, "bot", "plan", "receipt", "stage")
