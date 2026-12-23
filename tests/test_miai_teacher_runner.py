@@ -28,6 +28,22 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(runner.refused_skips(skipped, without_systemd=False), skipped)
         self.assertEqual(runner.refused_skips(skipped, without_systemd=True), [OTHER])
 
+    def test_the_exception_does_not_cover_similar_names(self):
+        name = runner.NEEDS_SYSTEMD
+        for test, allowed in (
+            (f"setUpClass ({name})", True),
+            (f"{name}.test_x", True),
+            (f"{name}.test_x (case='1')", True),
+            (f"setUpClass ({name}Extra)", False),
+            (f"{name}Extra.test_x", False),
+            (f"other_{name}.test_x", False),
+            (f"setUpClass (other_{name})", False),
+            (f"{OTHER} (case='{name}.test_x')", False),
+        ):
+            with self.subTest(test=test):
+                refused = runner.refused_skips([test], without_systemd=True)
+                self.assertEqual(refused, [] if allowed else [test])
+
     def test_the_exception_names_an_existing_test(self):
         """名前を変えると、CIの例外が効かなくなる。"""
         module, name = runner.NEEDS_SYSTEMD.split(".")

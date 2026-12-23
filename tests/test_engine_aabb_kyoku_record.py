@@ -650,6 +650,7 @@ class StoreTest(unittest.TestCase):
                 "protocol",
             ),
             (lambda m: m["rules"].update(version=2), "rules"),
+            (lambda m: m["rules"].update(version=True), "rules"),
             (lambda m: m["producer"].update(arena_revision="x"), "revision"),
             (lambda m: m["bindings"].update(lock_digest="short"), "digest"),
             (lambda m: m["kyoku_records"].update(rows="2"), "rows"),

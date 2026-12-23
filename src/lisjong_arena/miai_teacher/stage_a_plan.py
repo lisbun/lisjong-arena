@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from lisjong_arena import seed_registry
+from lisjong_arena._artifact_io import canonical_json_text
 from lisjong_arena.heuristic_candidate_engine_aabb.development import (
     DEVELOPMENT_SEEDS,
     catalog_participant,
@@ -333,7 +334,8 @@ def plan_from_document(document: Mapping, teacher: ExternalBot) -> StagePlan:
         )
     except (KeyError, TypeError) as error:
         raise ValueError(f"the saved plan is broken: {error}") from error
-    if plan.to_document() != document:
+    # 辞書の比較では true と 1 が同じになるので、保存する形で比べる
+    if canonical_json_text(plan.to_document()) != canonical_json_text(dict(document)):
         raise ValueError("the saved plan differs from this bot or these rules")
     return plan
 

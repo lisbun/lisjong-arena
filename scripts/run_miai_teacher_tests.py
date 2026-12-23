@@ -12,6 +12,7 @@ systemd user manager. On the machine that will run the real bot, leave it out.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -19,11 +20,16 @@ from pathlib import Path
 REPOSITORY = Path(__file__).resolve().parent.parent
 PATTERN = "test_miai_teacher_*.py"
 NEEDS_SYSTEMD = "test_miai_teacher_sandbox.RealSandboxTest"
+_CLASS = re.escape(NEEDS_SYSTEMD)
+_ALLOWED = re.compile(rf"setUpClass \({_CLASS}\)|{_CLASS}\..+")
+"""The whole class, or a test in it. A similar name does not match."""
 
 
 def refused_skips(skipped: list[str], *, without_systemd: bool) -> list[str]:
     """The skipped test ids that make the run fail."""
-    return [name for name in skipped if not (without_systemd and NEEDS_SYSTEMD in name)]
+    return [
+        name for name in skipped if not (without_systemd and _ALLOWED.fullmatch(name))
+    ]
 
 
 def load(tests: Path) -> unittest.TestSuite:

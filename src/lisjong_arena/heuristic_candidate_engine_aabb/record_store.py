@@ -639,7 +639,8 @@ def read_kyoku_records(
     _fields(manifest, _MANIFEST_FIELDS, "manifest")
     if manifest["protocol"] != layout.protocol_id:
         raise KyokuRecordError("manifest.protocol mismatch")
-    if manifest["rules"] != layout.rules:
+    # 辞書の比較では true と 1 が同じになるので、保存する形で比べる
+    if canonical_line(manifest["rules"]) != canonical_line(dict(layout.rules)):
         raise KyokuRecordError("manifest.rules mismatch")
     producer = _fields(manifest["producer"], _PRODUCER_FIELDS, "manifest.producer")
     revision = _require_revision(producer["arena_revision"])
