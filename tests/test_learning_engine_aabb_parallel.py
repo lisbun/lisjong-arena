@@ -113,6 +113,12 @@ class ParallelTasksTest(unittest.TestCase):
                 self.assertEqual(future.result(timeout=30), 1)
             manager = pool._executor_manager_thread
             running = pool.submit(time.sleep, 60)
+            # A task that is still pending would only be cancelled, and the manager
+            # could then end without ever reading the partial result.
+            deadline = time.monotonic() + 30
+            while not running.running() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(running.running())
             # What a worker killed in the middle of a result leaves behind:
             # the length of the message, then fewer bytes than announced.
             os.write(writer.fileno(), struct.pack("!i", 1000) + b"partial")
