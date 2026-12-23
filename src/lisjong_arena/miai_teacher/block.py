@@ -2,7 +2,7 @@
 
 ```text
 BlockSpec（実行前に固定） --digest--> すべての記録
-run_block（公開の唯一の入口）
+run_block / run_planned_block（公開の入口。中身は同じ）
   保存先を作り、実行IDを started.json に固定
   -> 半荘ごとに、終わった時点の記録のdigestを取る
   -> 一時directoryに、受領記録 receipt.json を含めてすべて書き、読み直して照合
@@ -18,15 +18,15 @@ run_block（公開の唯一の入口）
 - 席ごと・半荘ごとに、新しいbot processと新しいPolicyを作る。
 - 1つの半荘でも止まれば、ブロック全体を止める。飛ばしたり、やり直したりしない。使った保存先は、
   止まった後も、processが強制終了した後も、二度と使えない。
-- ここで使えるseedは、既知の開発用seedだけ。強さの対局に使うseedの予約・並列実行・時間の
-  予算・t区間による判定は、まだ実装していない（#654）。
+- 単独の ``run_block`` で使えるseedは、既知の開発用seedだけ。ほかのseedは、段階Aの計画
+  （``stage_a_plan``）に束ねた条件でしか使えず、``stage_a`` が計画と台帳を確かめてから実行する。
 """
 
 import contextlib
 import platform
 import secrets
 import subprocess
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -86,7 +86,7 @@ from .sandbox import SYSTEM_FILES, ExternalBot, SandboxedBot, content_sha256
 from .seat import TeacherSeat, require_same_replies
 
 PROTOCOL_ID = "arena-miai-teacher-hanchan-v1"
-SPEC_SCHEMA = "arena-miai-teacher-block-spec-v1"
+SPEC_SCHEMA = "arena-miai-teacher-block-spec-v2"
 MANIFEST_SCHEMA = "arena-miai-teacher-block-manifest-v1"
 TEACHER_SEAT_SCHEMA = "arena-miai-teacher-seat-v1"
 START_SCHEMA = "arena-miai-teacher-start-v1"
@@ -170,9 +170,13 @@ class BlockSpec:
     """``measure_environment`` が返した、実行するprocessの環境。"""
     replay_placements: tuple[int, ...]
     """対局後に同じ行を渡し直して、返答が同じことを確かめる配置。"""
+    plan_digest: str | None = None
+    """段階Aの計画から作った時の、計画のdigest。単独の動作確認では ``None``。"""
 
     def __post_init__(self) -> None:
-        if self.seed not in DEVELOPMENT_SEEDS:
+        if self.plan_digest is not None:
+            require_hex(self.plan_digest, 64, "plan_digest")
+        elif self.seed not in DEVELOPMENT_SEEDS:
             raise ValueError("only the known development seeds are accepted")
         parse_participant(self.policy.to_document(), "policy")
         require_hex(self.arena_revision, 40, "arena_revision")
@@ -190,6 +194,7 @@ class BlockSpec:
                 ROLE_TEACHER: self.teacher.to_document(),
                 ROLE_POLICY: self.policy.to_document(),
             },
+            "plan_digest": self.plan_digest,
             "protocol": PROTOCOL_ID,
             "replay_placements": list(self.replay_placements),
             "rules_digest": RULES_DIGEST,
@@ -301,8 +306,16 @@ def _at(placement: int, seat: int | None, transcript: Sequence = ()):
         raise
 
 
-def play_hanchan(spec: BlockSpec, placement: int, run_id: str) -> PlayedHanchan:
-    """1半荘を実行する。教師の席ごとに、隔離した新しいprocessを1つ使う。"""
+def play_hanchan(
+    spec: BlockSpec,
+    placement: int,
+    run_id: str,
+    check: Callable[[], None] = lambda: None,
+) -> PlayedHanchan:
+    """1半荘を実行する。教師の席ごとに、隔離した新しいprocessを1つ使う。
+
+    ``check`` は1判断ごとに呼び、時間切れなど、外の理由で止めるべき時に例外を上げる。
+    """
     limits = spec.teacher.limits
     roles = placement_roles(placement)
     calls = [0, 0, 0, 0]
@@ -315,6 +328,7 @@ def play_hanchan(spec: BlockSpec, placement: int, run_id: str) -> PlayedHanchan:
 
     def counted(index: int, select, transcript: Sequence):
         def call(observation, options):
+            check()
             calls[index] += 1
             with _at(placement, index, transcript):
                 return select(observation, options)
@@ -385,6 +399,7 @@ def play_hanchan(spec: BlockSpec, placement: int, run_id: str) -> PlayedHanchan:
                         row["transcript"],
                         start_seconds=limits.start_seconds,
                         reply_seconds=limits.reply_seconds,
+                        check=check,
                     )
                     again.finish()
     capture = HanchanCapture(
@@ -423,9 +438,25 @@ class VerifiedBlock:
 def run_block(
     destination: str | Path, spec: BlockSpec, *, wheel_path: str
 ) -> VerifiedBlock:
-    """6半荘を実行し、検査に通った時だけ公開する。
+    """既知の開発用seedの6半荘を単独で実行し、検査に通った時だけ公開する。
 
     ``destination`` はまだ無いdirectory。作ることで、この実行だけのものにする。
+    """
+    if spec.plan_digest is not None:
+        raise ValueError("a planned block runs only as a part of its plan")
+    return run_planned_block(destination, spec, wheel_path=wheel_path)
+
+
+def run_planned_block(
+    destination: str | Path,
+    spec: BlockSpec,
+    *,
+    wheel_path: str,
+    check: Callable[[], None] = lambda: None,
+) -> VerifiedBlock:
+    """``run_block`` の中身。計画に束ねた条件では、``stage_a`` だけが使う。
+
+    計画・台帳・全体の上限はここでは見ない。``stage_a`` が先に確かめる。
     """
     destination = Path(destination)
     destination.mkdir()
@@ -442,11 +473,13 @@ def run_block(
             raise TeacherStop("environment_mismatch", "another Arena revision")
         if provenance["lisjong_revision"] != spec.policy.lisjong_revision:
             raise TeacherStop("environment_mismatch", "another lisjong revision")
-        played = [play_hanchan(spec, placement, run_id) for placement in PLACEMENTS]
+        played = [
+            play_hanchan(spec, placement, run_id, check) for placement in PLACEMENTS
+        ]
         return _publish(destination, spec, run_id, played)
     except BaseException as error:
         try:
-            _stop(destination, _stop_document(spec, run_id, error))
+            settle_stop(destination, _stop_document(spec, run_id, error))
         except OSError:
             # 先に決まった結果や停止は上書きしない。どちらでも、成功は返さない
             if not (destination / OUTCOME_DIRNAME).exists():
@@ -454,7 +487,7 @@ def run_block(
         raise
 
 
-def _stop(destination: Path, document: Mapping) -> None:
+def settle_stop(destination: Path, document: Mapping) -> None:
     """停止を確定する。既に結果か停止が決まっていれば ``OSError``。"""
     with staged_artifact_directory(destination / OUTCOME_DIRNAME) as staging:
         write_new_artifact_file(
@@ -476,9 +509,7 @@ def _chain(error: BaseException | None) -> Iterator[BaseException]:
         error = error.__cause__ or (None if hidden else error.__context__)
 
 
-def _stop_document(
-    spec: BlockSpec, run_id: str, error: BaseException
-) -> dict[str, object]:
+def stop_reasons(error: BaseException) -> list[dict[str, object]]:
     """起きた順に、すべての異常を残す（元の異常と、その後の回収の失敗など）。"""
     stops = [
         {"context": dict(item.context), "detail": item.detail, "reason": item.reason}
@@ -490,11 +521,17 @@ def _stop_document(
         }
         for item in _chain(error)
     ]
+    return stops[::-1]
+
+
+def _stop_document(
+    spec: BlockSpec, run_id: str, error: BaseException
+) -> dict[str, object]:
     return {
         "run_id": run_id,
         "schema": STOP_SCHEMA,
         "spec_digest": spec.digest,
-        "stops": stops[::-1],
+        "stops": stop_reasons(error),
     }
 
 
@@ -792,39 +829,49 @@ def _verify_rounds(events: Sequence[Mapping], hanchan: Mapping, where: str) -> N
 
 
 def summarize_block(block: VerifiedBlock) -> dict[str, object]:
-    """席の合計点、和了率などの副指標、教師の計算量。採否は判定しない。"""
-    records = block.records
-    members = [
-        (index, seat, assignment["role"])
-        for index, row in enumerate(records.hanchans)
-        for seat, assignment in enumerate(row["seats"])
-    ]
-    seed = records.hanchans[0]["seed"]
-    seats = block.teacher_seats
-    decisions = sum(len(row["decision_lines"]) for row in seats)
-    cpu = sum(
-        row["usage"]["cpu_microseconds"] - row["usage"]["startup_cpu_microseconds"]
-        for row in seats
-    )
+    """1ブロックの席の合計点、和了率などの副指標、教師の計算量。採否は判定しない。"""
     return {
-        "metrics": summarize_seat_groups(
-            records, [(seed, members)], layout=LAYOUT, schema=METRICS_SCHEMA
-        ),
-        "teacher": {
-            "cpu_microseconds": cpu,
-            "decisions": decisions,
-            "mean_cpu_seconds_per_decision": cpu / decisions / 1_000_000,
-            "memory_peak_bytes": max(
-                row["usage"]["memory_peak_bytes"] for row in seats
-            ),
-            "slowest_reply_milliseconds": max(
-                row["usage"]["slowest_reply_milliseconds"] for row in seats
-            ),
-            "startup_cpu_microseconds": max(
-                row["usage"]["startup_cpu_microseconds"] for row in seats
-            ),
+        "metrics": summarize_metrics([block.records]),
+        "teacher": summarize_teacher(block.teacher_seats),
+        "totals": block_totals(block.records.hanchans)[0],
+    }
+
+
+def summarize_metrics(blocks: Sequence[VerifiedKyokuRecords]) -> dict[str, object]:
+    """和了率・放銃率・打点・順位など（#439）。``blocks`` は検査済みの、seedの違うブロック。"""
+    joined = replace(
+        blocks[0],
+        hanchans=tuple(row for item in blocks for row in item.hanchans),
+        event_facts=tuple(row for item in blocks for row in item.event_facts),
+    )
+    groups: dict[int, list] = {}
+    for index, row in enumerate(joined.hanchans):
+        groups.setdefault(row["seed"], []).extend(
+            (index, seat, assignment["role"])
+            for seat, assignment in enumerate(row["seats"])
+        )
+    return summarize_seat_groups(
+        joined, list(groups.items()), layout=LAYOUT, schema=METRICS_SCHEMA
+    )
+
+
+def summarize_teacher(seats: Sequence[Mapping]) -> dict[str, object]:
+    """教師の計算量。1判断あたりのCPU時間には、起動（重みの読込）を含めない。"""
+    usages = [row["usage"] for row in seats]
+    decisions = sum(len(row["decision_lines"]) for row in seats)
+    cpu = sum(x["cpu_microseconds"] - x["startup_cpu_microseconds"] for x in usages)
+    return {
+        "cpu_microseconds": cpu,
+        "decisions": decisions,
+        "mean_cpu_seconds_per_decision": cpu / decisions / 1_000_000,
+        **{
+            name: max(usage[name] for usage in usages)
+            for name in (
+                "memory_peak_bytes",
+                "slowest_reply_milliseconds",
+                "startup_cpu_microseconds",
+            )
         },
-        "totals": block_totals(records.hanchans)[0],
     }
 
 
@@ -840,5 +887,10 @@ __all__ = [
     "play_hanchan",
     "read_block",
     "run_block",
+    "run_planned_block",
+    "settle_stop",
+    "stop_reasons",
     "summarize_block",
+    "summarize_metrics",
+    "summarize_teacher",
 ]

@@ -65,6 +65,7 @@ GATE_SCRIPT = (
 SERVICE_ENVIRONMENT = b"LC_ALL=C\0"
 SCRATCH = "/tmp"
 DEVICES = ("/dev/null", "/dev/urandom")
+UNIT_PREFIX = "lisjong-teacher-"
 BOT_AREA = "/bot"
 """botのファイルを見せる唯一の場所。門番と、OSのloaderは、ここを参照しない。"""
 SYSTEM_LIBRARY_AREAS = ("/lib/", "/lib64/", "/usr/lib/")
@@ -177,6 +178,8 @@ class ExternalBot:
         targets = [item.target for item in self.files]
         system = [item.path for item in self.system_files]
         paths = [*targets, *system, *(item.source for item in self.files)]
+        # 実行ファイルも同じ検査をする。``=`` を含む名前は、門番のenvが変数の指定と読む
+        paths += self.argv[:1]
         if any(not _PATH.fullmatch(p) or os.path.normpath(p) != p for p in paths):
             raise ValueError("sandbox paths must be plain, absolute and normalized")
         if not all(_inside(target, BOT_AREA) for target in targets):
@@ -214,8 +217,22 @@ def _inside(path: str, area: str) -> bool:
     return path == area or path.startswith(f"{area}/")
 
 
+def _stays_inside(link: str, depth: int) -> bool:
+    """深さ ``depth`` のdirectoryに置いたリンクが、必ず同じ木の中を指すこと。
+
+    ``..`` は先頭だけに、木の一番上までの数だけ認める。名前の後の ``..`` は、その名前が別の
+    リンクだと木の外へ出られるので認めない。
+    """
+    parts = link.split("/")
+    ups = next((i for i, part in enumerate(parts) if part != ".."), len(parts))
+    return ups <= depth and not {"", ".."} & set(parts[ups:])
+
+
 def content_sha256(path: str | Path) -> str:
-    """ファイルはbytes、directoryは相対path・種類・中身を並べたもののSHA-256。"""
+    """ファイルはbytes、directoryは相対path・種類・中身を並べたもののSHA-256。
+
+    directoryの外へ出られるリンクがあれば止める。中身を確かめたものだけが動くようにするため。
+    """
     path = Path(path)
     if stat.S_ISREG(path.lstat().st_mode):
         with path.open("rb") as stream:
@@ -225,14 +242,16 @@ def content_sha256(path: str | Path) -> str:
     digest = hashlib.sha256()
     for item in sorted(path.rglob("*"), key=lambda p: p.relative_to(path).as_posix()):
         mode = item.lstat().st_mode
+        parts = item.relative_to(path).parts
         if stat.S_ISLNK(mode):
             kind, content = "link", os.readlink(item)
+            if not _stays_inside(content, len(parts) - 1):
+                raise TeacherStop("bundle_mismatch", f"{parts} links outside")
         elif stat.S_ISDIR(mode):
             kind, content = "dir", ""
         else:
             kind, content = "file", content_sha256(item)
-        name = item.relative_to(path).as_posix()
-        digest.update(f"{kind}\0{name}\0{content}\0".encode())
+        digest.update(f"{kind}\0{'/'.join(parts)}\0{content}\0".encode())
     return digest.hexdigest()
 
 
@@ -429,6 +448,32 @@ def group_doubt(group: Path) -> str | None:
     return "the cgroup state is unknown"
 
 
+def teacher_units(owner: int | None = None) -> list[str]:
+    """systemdに残っているservice。``owner`` は、作ったprocessの番号で絞る時に渡す。"""
+    pattern = f"{UNIT_PREFIX}*" if owner is None else f"{UNIT_PREFIX}{owner}-*"
+    options = ("--all", "--full", "--plain", "--no-legend")
+    listing = _systemctl("list-units", *options, pattern)
+    if listing is None:
+        raise TeacherStop("recovery_unconfirmed", "systemd does not list the units")
+    return [line.split()[0] for line in listing.splitlines() if line.strip()]
+
+
+def remove_units(owner: int, seconds: float) -> None:
+    """``owner`` が作ったserviceをすべて止め、残っていないことを確かめる。
+
+    普段は ``SandboxedBot`` が止める。作ったprocessごと強制終了した時のためのもの。
+    """
+    deadline = time.monotonic() + seconds
+    while units := teacher_units(owner):
+        if time.monotonic() >= deadline:
+            raise TeacherStop("recovery_unconfirmed", f"still there: {units}")
+        for unit in units:
+            _systemctl("kill", "--kill-whom=all", "--signal=SIGKILL", unit)
+            _systemctl("stop", unit)
+            _systemctl("reset-failed", unit)
+        time.sleep(_POLL_SECONDS)
+
+
 class SandboxedBot:
     """1席・1半荘分の、隔離したbot。``with`` で使い、出る時に必ずprocessを残さない。"""
 
@@ -437,7 +482,7 @@ class SandboxedBot:
             raise TeacherStop("sandbox_unavailable", "refusing to run a bot as root")
         self._bot = bot
         self._seat = seat
-        self._unit = f"lisjong-teacher-{os.getpid()}-{secrets.token_hex(6)}.service"
+        self._unit = f"{UNIT_PREFIX}{os.getpid()}-{secrets.token_hex(6)}.service"
         self._group: Path | None = None
         self._client: subprocess.Popen | None = None
         self._channel: LineChannel | None = None
@@ -612,11 +657,14 @@ __all__ = [
     "SandboxedBot",
     "SystemFile",
     "SYSTEM_FILES",
+    "UNIT_PREFIX",
     "content_sha256",
     "group_doubt",
     "isolation_problems",
     "limit_problems",
+    "remove_units",
     "require_system_files",
     "service_argv",
+    "teacher_units",
     "verify_files",
 ]

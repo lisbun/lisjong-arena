@@ -349,6 +349,49 @@ class EventStreamTest(unittest.TestCase):
         )
         self.assertEqual(kinds(events), ["dora", "tsumo", "dahai"])
 
+    def test_the_dora_of_an_open_kan_comes_before_the_call_of_its_discard(self):
+        stream = SeatEventStream(S)
+        kan = meld("DAIMINKAN", "C C C C", E, "C")
+        pon = meld("PON", "E E E", W, "E")
+        rivers = {E: [("C", True, False)], W: [("E", True, False)]}
+        stream.on_delivery((discard(E, "C"),))
+        stream.on_delivery((MeldCalledProgress(W, kan),))
+        stream.on_delivery((discard(W, "E"),))
+        common = {"wall": 68, "rivers": rivers}
+        before = observe(S, KIND.DISCARD_REACTION, HAND, melds={W: [kan]}, **common)
+        events = stream.events_for(before)
+        # 大明槓のドラは、次の打牌がロンされないと決まるまで公開されない
+        self.assertEqual(
+            kinds(events),
+            ["start_kyoku", "tsumo", "dahai", "daiminkan", "tsumo", "dahai"],
+        )
+        self.assertEqual(
+            events[3],
+            {
+                "type": "daiminkan",
+                "actor": 2,
+                "target": 0,
+                "pai": "C",
+                "consumed": ["C"] * 3,
+            },
+        )
+        self.assertEqual((events[4]["actor"], events[4]["pai"]), (2, "?"))
+        # engineは、ドラの公開と、その打牌への鳴きを1回で配る
+        stream.on_delivery(
+            (DoraIndicatorRevealedProgress(W, tile("2s")), MeldCalledProgress(S, pon))
+        )
+        after = observe(
+            S,
+            KIND.TURN,
+            HAND.replace("E E ", ""),
+            dora="9s 2s",
+            melds={W: [kan], S: [pon]},
+            **common,
+        )
+        events = stream.events_for(after)
+        # 返答を求める鳴きが最後になる
+        self.assertEqual(kinds(events), ["dora", "pon"])
+
     def test_any_disagreement_with_the_observation_stops(self):
         correct = {"drawn": "F", "wall": 68, "rivers": {E: RIVER_1P}}
         for changes in (

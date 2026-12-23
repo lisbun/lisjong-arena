@@ -20,7 +20,8 @@ from _engine_aabb_protocol_fixtures import (
     INCUMBENT,
     WHEEL_PATH,
 )
-from _engine_aabb_record_fixtures import SCRIPT_X, SCRIPT_Y, capture
+from _engine_aabb_record_fixtures import SCRIPT_X
+from _miai_teacher_block_fixtures import RUN, synthetic
 from _miai_teacher_fixtures import (
     BOT,
     MEASURED,
@@ -42,7 +43,6 @@ from lisjong_arena.heuristic_candidate_engine_aabb.record_store import build_rec
 from lisjong_arena.miai_teacher import block
 from lisjong_arena.miai_teacher.block import (
     BlockArtifactError,
-    BlockSpec,
     PlayedHanchan,
     play_hanchan,
     read_block,
@@ -51,9 +51,7 @@ from lisjong_arena.miai_teacher.block import (
 )
 from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.miai_teacher.line_channel import LineChannel
-from lisjong_arena.miai_teacher.mjai_stream import WINDS
 
-RUN = "0" * 32
 OTHER_RUN = "1" * 32
 STOPPED_NAMES = {block.STARTED_FILENAME, block.OUTCOME_DIRNAME}
 """結果と停止は同じ名前を使うので、どちらの場合もこの2つになる。"""
@@ -70,77 +68,6 @@ def again(item: PlayedHanchan, run_id: str, spec=SPEC, rows=None) -> PlayedHanch
         if "run_id" in row:
             row["run_id"] = run_id
     return block.seal_hanchan(run_id, spec.digest, item.capture, rows)
-
-
-def synthetic(spec: BlockSpec, placement: int, script=SCRIPT_Y) -> PlayedHanchan:
-    """合成した半荘と、それに合うやり取り。各局で1回だけツモ切りする。"""
-    seats = spec.expected_hanchans()[placement].seats
-    base = capture(spec.seed, placement, script)
-    values = {
-        field.name: getattr(base, field.name) for field in dataclasses.fields(base)
-    }
-    counts = list(values["policy_call_counts"])
-    row = build_records([base], event_facts_required=True)[0][0]
-    rows = []
-    for index, assignment in enumerate(seats):
-        if assignment.role != block.ROLE_TEACHER:
-            continue
-        bot = InProcessBot(None, index)
-        lines = [{"type": "start_game"}]
-        decisions = []
-        for number, kyoku in enumerate(row["kyokus"]):
-            if number:
-                lines.append({"type": "end_kyoku"})
-            hidden = [["?"] * 13 for _ in range(4)]
-            hidden[index] = ["1m"] * 13
-            lines.append(
-                {
-                    "type": "start_kyoku",
-                    "bakaze": WINDS[kyoku["prevailing_wind"]],
-                    "dora_marker": "1m",
-                    "kyoku": kyoku["hand_number"],
-                    "honba": kyoku["honba"],
-                    "kyotaku": kyoku["riichi_sticks_before"],
-                    "oya": kyoku["dealer_seat"],
-                    "scores": kyoku["points_before"],
-                    "tehais": hidden,
-                }
-            )
-            decisions.append(len(lines))
-            lines.append({"type": "tsumo", "actor": index, "pai": "9p"})
-        lines += [{"type": "end_kyoku"}, {"type": "end_game"}]
-        counts[index] = len(decisions)
-        transcript = [
-            [
-                json.dumps(line),
-                bot.exchange(json.dumps(line), time.monotonic() + 9).decode(),
-            ]
-            for line in lines
-        ]
-        rows.append(
-            {
-                "decision_lines": decisions,
-                "placement": placement,
-                "replayed": placement in spec.replay_placements,
-                "run_id": RUN,
-                "schema": block.TEACHER_SEAT_SCHEMA,
-                "seat": index,
-                "seed": spec.seed,
-                "transcript": transcript,
-                "usage": {
-                    "cpu_microseconds": 5_000,
-                    "memory_peak_bytes": 1_000 + index,
-                    "slowest_reply_milliseconds": 7,
-                    "startup_cpu_microseconds": 1_000,
-                },
-            }
-        )
-    values.update(
-        seats=seats,
-        policy_call_counts=tuple(counts),
-        selector_call_counts=tuple(counts),
-    )
-    return block.seal_hanchan(RUN, spec.digest, type(base)(**values), rows)
 
 
 class PlayHanchanTest(unittest.TestCase):
@@ -189,6 +116,32 @@ class PlayHanchanTest(unittest.TestCase):
         self.assertEqual((stop.context["placement"], stop.context["seat"]), (5, 3))
         self.assertIn('"tsumo"', stop.context["lines"][-1][0])
         self.assertTrue(all(bot.closed for bot in InProcessBot.created))
+
+    def test_an_outside_reason_stops_the_play_and_the_replay(self):
+        """時間切れなどは、4席のどの判断の前でも、聞き直しの1行ごとにも確かめる。"""
+        asked = []
+
+        def check():
+            asked.append(len(InProcessBot.created))
+            if stop_when(asked):
+                raise TeacherStop("time_limit")
+
+        for name, stop_when, bots in (
+            ("play", lambda asked: len(asked) == 50, 2),
+            # 聞き直しの1席目を始めた後、10行目で止める
+            ("replay", lambda asked: asked.count(3) == 10, 3),
+        ):
+            asked.clear()
+            InProcessBot.created, PassivePolicy.created = [], []
+            factory = mock.Mock(return_value=PassivePolicy)
+            with (
+                self.subTest(name=name),
+                patched(SandboxedBot=InProcessBot, resolve_factory=factory),
+                self.assertRaisesRegex(TeacherStop, "time_limit"),
+            ):
+                play_hanchan(SPEC, 0, RUN, check)
+            self.assertEqual(len(InProcessBot.created), bots)
+            self.assertTrue(all(bot.closed for bot in InProcessBot.created))
 
     def test_a_failed_recovery_names_the_hanchan_and_keeps_the_first_error(self):
         class Unrecovered(InProcessBot):
@@ -265,7 +218,7 @@ class BlockTest(unittest.TestCase):
         self.destination = self.parent / "block"
 
     def _run(self, spec=SPEC, *, play=None, measured=MEASURED):
-        def played(_spec, placement, run_id):
+        def played(_spec, placement, run_id, _check):
             return again(self.played[placement], run_id)
 
         with patched(
@@ -344,7 +297,7 @@ class BlockTest(unittest.TestCase):
             self.assertIn(name, text)
 
     def test_a_stop_publishes_nothing_but_the_reason(self):
-        def play(_spec, placement, run_id):
+        def play(_spec, placement, run_id, _check):
             if placement == 4:
                 raise TeacherStop(
                     "recovery_unconfirmed", "left", placement=4, seat=1
@@ -375,7 +328,7 @@ class BlockTest(unittest.TestCase):
 
         # 停止した後の、直接の公開
         self._start(self.destination)
-        block._stop(self.destination, external)
+        block.settle_stop(self.destination, external)
         with self.assertRaisesRegex(TeacherStop, "already_settled"):
             self._publish()
         self.assertEqual(self._stops(), external)
@@ -392,7 +345,7 @@ class BlockTest(unittest.TestCase):
                         patched(write_new_artifact_file=real_write),
                         mock.patch.object(Path, "rename", real_rename),
                     ):
-                        block._stop(self.destination, external)
+                        block.settle_stop(self.destination, external)
 
             def write(path, text, moment=moment, stop_once=stop_once):
                 if moment == "receipt" and path.name == block.RECEIPT_FILENAME:
@@ -449,9 +402,9 @@ class BlockTest(unittest.TestCase):
             self.assertEqual(InProcessBot.created[1]._process.returncode, 0)
 
     def test_a_stop_during_a_run_is_kept_and_the_run_does_not_succeed(self):
-        def play(_spec, placement, run_id):
+        def play(_spec, placement, run_id, _check):
             if placement == 5:
-                block._stop(self.destination, {"reason": "external"})
+                block.settle_stop(self.destination, {"reason": "external"})
             return again(self.played[placement], run_id)
 
         with self.assertRaisesRegex(TeacherStop, "already_settled"):
@@ -461,7 +414,7 @@ class BlockTest(unittest.TestCase):
     def test_a_published_result_cannot_be_stopped_afterwards(self):
         written = self._run()
         with self.assertRaises(OSError):
-            block._stop(self.destination, {"reason": "late"})
+            block.settle_stop(self.destination, {"reason": "late"})
         self.assertEqual(self._read(written), written)
         self.assertEqual(self._names(self.destination), STOPPED_NAMES)
         # 手で両方を置いた保存物は読まない
@@ -705,6 +658,7 @@ class SpecTest(unittest.TestCase):
             {"arena_revision": "main"},
             {"replay_placements": (1, 0)},
             {"replay_placements": (6,)},
+            {"plan_digest": "x"},
             {"teacher": dataclasses.replace(BOT, identity=INCUMBENT.policy_identity)},
             {"policy": dataclasses.replace(INCUMBENT, policy_identity="A B")},
         ):

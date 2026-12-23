@@ -1,4 +1,4 @@
-# 教師候補 Miai B との対局：接続・隔離・局単位記録
+# 教師候補 Miai B との対局：接続・隔離・記録・判定
 
 対象：Issue #654（親 [lisbun/lisjong-project#155](https://github.com/lisbun/lisjong-project/issues/155) のT1 段階A）。
 実装：`src/lisjong_arena/miai_teacher/`
@@ -19,6 +19,8 @@ sandbox        隔離したbotへ1行渡し、1行受け取る（席ごと・半
 mjai_replies   返答を合法手の1つへ対応付ける。無ければ止める
   ▼
 block          教師2席・lisjong Policy 2席の6配置を回し、検査に通った時だけ保存する
+  ▼
+stage_a        計画したブロックを並列に回し、上限と停止を受け持ち、結果をまとめて判定する
 ```
 
 Miai専用で、ほかのbotや環境への一般化はしていない。Miaiの入出力は、公開ソース
@@ -70,7 +72,7 @@ systemdのuser service（`systemd-run --user`）を席ごとに1つ作る。root
 | 対象 | 設定 |
 |---|---|
 | ファイル | 空の領域から始め、許可したファイルだけを読取り専用で見せる。botのファイルは `/bot` の中だけ。その外に見せるのは、rootだけが書けるOSの共有ライブラリと、門番が使うOSのファイルだけ。ホーム、`/mnt`（Windows側）、`/proc`、`/run`（各種の制御用socket）は存在しない |
-| 書込み | 専用の `/tmp`（メモリ上、上限つき）だけ。終われば消える |
+| 書込み | 専用の `/tmp`（メモリ上、上限つき）と、systemdが作る専用の `/dev/mqueue` だけ。どちらもserviceごとに別で、終われば消える |
 | 環境変数 | `LC_ALL` だけ |
 | 通信 | 外につながらない専用のnetwork。socketの作成も拒否 |
 | ほかのprocess | 信号、メモリの読み書き、優先度の変更などをsystem callごと拒否 |
@@ -87,6 +89,9 @@ Arenaが許可を送った時だけ、同じprocessがbotに切り替わる。�
    見えるものを読む。
 
 1つでも合わなければ、許可を送らずに止める。
+
+directoryで渡すファイルの中に、そのdirectoryの外へ出られるリンクがあれば、同じく止める。リンクの先は
+SHA-256に入らないため、中身を確かめていないものが動くのを防ぐ。中だけを指す相対リンクは使える。
 
 門番の起動に、botのファイルは関わらない。`/bot` の外、その親、互いに重なる場所を含む指定は、serviceを
 作る前に拒否する。loaderの動きを変える環境変数（`LD_PRELOAD` など）も渡さない。
@@ -138,22 +143,110 @@ Arenaが許可を送った時だけ、同じprocessがbotに切り替わる。�
   確かめる。
 - `stopped.json` には、起きた異常を順に（回収の失敗も含めて）残す。やり取りは、その席から見えた直前の
   分だけを残す。
-- 公開の入口は `run_block` だけである。止まった保存先と、強制終了して途中のままの保存先は、書くことも
-  読むこともできない。
-- 使えるseedは、既知の開発用seed（472005・472006）だけである。
+- 止まった保存先と、強制終了して途中のままの保存先は、書くことも読むこともできない。
+- 単独の `run_block` で使えるseedは、既知の開発用seed（472005・472006）だけである。ほかのseedは、次の
+  計画に束ねた時だけ使える。
 - 読む時は、保存物の中の条件ではなく、呼び出し側が持つ `BlockSpec` と `receipt_sha256` に照合する。
 
-## 6. 試験
+## 6. 段階Aの計画・実行・判定
+
+規則は[T1の計画](https://github.com/lisbun/lisjong-project/issues/155)（v3とv3.1）のとおりで、commandの引数では
+変えられない。相手は、実行環境に入っている固定revisionの現行Stable（`placement-aware-speed-call`）。
+
+| | 計測（measurement） | 対局（match） |
+|---|---|---|
+| seed | 開発用seed 2つを2回ずつ | 台帳で予約済みの40個 |
+| 量 | 4ブロック・24半荘 | 40ブロック・240半荘 |
+| 目的 | 速さ、メモリ、時間、保存量。同じseedの2回が同じ対局になること | 強さの判定 |
+| 点数・勝敗 | 集計しない | 集計する |
+| 時間の上限 | 2時間か、段階Aの残りの短い方 | 段階Aの残り |
+
+### 開始条件
+
+計画を作る時に計算し、1つでも満たさなければ計画を作れない。値は丸めずに比べる。
+
+| 条件 | 計算 |
+|---|---|
+| メモリ | 12 GiB以内。Arenaの（並列数＋1）processと、同時に動く教師（1ブロックに2つ）の、**強制する上限**の合計で数える。並列数は、これに収まる最大（4まで）に自動で決まる |
+| 速さ | 1判断のCPU時間が平均0.3秒以内（4並列の場合。並列を減らす時は比例して短くする）。教師の子processを含み、起動（重みの読込）は含めない |
+| 時間 | 使った時間＋残りの見込み×1.2が、8時間以内。使った時間は、計測と、ほかの教師の分も合わせて渡す |
+| 保存量 | 使った量＋見込み×1.2が、20 GB以内 |
+
+見込みは、計測で最も遅かったブロックが続くとして計算し、後の `verify` の時間も足す。起動の時間は、
+ブロックの時間の中に入る。計測と対局で、教師・相手・環境・メモリの割当が1つでも違えば、計画を作れない。
+
+### 実行
+
+1. OSの上限が計画と同じこと、前の実行のbotが残っていないこと、空き容量、コードがmainに入った固定
+   revisionであること、実行環境、台帳のseedが未使用（`RESERVED`）であることを確かめる。
+2. ブロックごとに新しいprocessを作り、計画の並列数まで同時に動かす。
+3. 1つのブロックが止まるか、時間・保存量の上限を超えたら、ほかのブロックにも伝え、botを片付けてから
+   全体を止める。応じないprocessは強制終了し、残ったserviceも止める。やり直しや、成功した分だけの
+   集計はしない。
+4. すべて終わったら、全ブロックを保存先から読み直して検査し、集計する。1のコード・環境・台帳を
+   もう一度確かめる。
+
+```text
+<保存先>/
+  plan.json、started.json
+  blocks/00 ...     ブロックごとの保存物（§5）
+  outcome/          結果（summary.json、timing.json、receipt.json）か、停止（stopped.json）の一方だけ
+```
+
+`summary.json` は `blocks/` だけから計算し直せる値で、`verify` が計算し直して照合する。`timing.json`
+（時間・メモリ・保存量）は計算し直せない測定値で、受領記録に束ねる。受領記録のSHA-256は、保存物とは別の
+場所に残す。
+
+### 判定
+
+D＝1ブロック（同じseedの6半荘）を通した、教師とStableの1席あたり最終点差（ウマ・オカ込み、1,000点＝1 pt）。
+区間は `平均D ± t(自由度39, 97.5%) × 標準偏差 / √40`。上から順に当てはめる。
+
+1. 区間の上限が+3 pt未満 → `NO-GO`
+2. 区間の下限が0 ptを超える → `GO`
+3. それ以外 → `INCONCLUSIVE`
+
+`GO` 以外は不合格で、seedの追加や再判定はしない。速さの条件は、対局の240半荘でも計算し直して一緒に
+報告する。`GO` は「大幅に強い」ことの証明ではなく、比べた相手も固定revisionのStableだけなので、差と
+区間を一緒に報告する。副指標（順位、和了率、放銃率、平均和了打点、平均放銃失点）では判定を変えない。
+
+### 使い方
+
+`bot.json` は、教師の名前・起動方法・ファイルの置き場所とSHA-256・上限（`ExternalBot` の項目）を書いた
+もの。置き場所を含むので、commitも公開もしない。台帳は `seed-registry` branchの最新を読む
+（[seed契約](seed-registry.md)）。
+
+```bash
+M="python -m lisjong_arena.miai_teacher"
+$M plan-measurement --bot bot.json --wheel <lisjong_nativeのwheel> --owner-issue lisbun/lisjong-arena#<番号> \
+  --process-mebibytes <Arenaの1processの上限> --spent-seconds <秒> --spent-bytes <byte> --output measurement.json
+<表示されたscope> $M run --bot bot.json --plan measurement.json --wheel <wheel> --output <新しい保存先>
+$M verify --bot bot.json --plan measurement.json --receipt <受領記録のSHA-256> --stage <保存先>
+$M plan-match --bot bot.json --measurement-plan measurement.json --measurement <保存先> \
+  --measurement-receipt <SHA-256> --ledger <台帳> --allocation <予約のidentity> \
+  --owner-issue lisbun/lisjong-arena#<番号> --spent-seconds <秒> --spent-bytes <byte> --output match.json
+<表示されたscope> $M run --bot bot.json --plan match.json --wheel <wheel> --ledger <台帳> --output <新しい保存先>
+```
+
+- `run` は、`plan-*` が表示した `systemd-run --user --scope ...` の中で起動する。上限が計画と違えば、対局の
+  前に止まる。
+- どのcommandも、botの取得、seedの予約、台帳の変更はしない。
+
+## 7. 試験
 
 ```bash
 python -m unittest discover -s tests -p "test_miai_teacher_*.py" -v
 ```
 
-- botは自作の偽bot（`tests/_miai_teacher_fake_bot.py`）だけを使う。
+- botは自作の偽bot（`tests/_miai_teacher_fake_bot.py`）だけを使う。段階Aの試験の対局は、ほとんどが合成した
+  半荘である。
 - 本物のsystemdで隔離を試す `RealSandboxTest` は、user managerのない環境（GitHub Actionsなど）と
-  rootではskipする。**skipは成功ではない。** 使う予定のPCで、skipなしで通ることを確かめる。
+  rootではskipする。**skipは成功ではない。** 使う予定のPCで、skipなしで通ることを確かめる。隔離した
+  偽botで計測を最初から最後まで通す試験と、強制終了したブロックのbotを片付ける試験も、ここに含む。
 
-## 7. まだ無いもの
+## 8. まだ無いもの
 
-- 開発対局の計画と実行：seed台帳との照合、並列実行、時間・メモリ・保存量の予算、t区間によるGO / NO-GO。
 - Miaiの取得と、重みの利用条件の全文確認。
+- 本物のMiaiに合成した局面を渡して、対応の正しさを確かめる道具（T1の計画 §4の「接続の確認」）。
+- §3のルールの差2つの扱い。
+- 実際のメモリの割当と上限の値。本物を動かして測るまで決められない。

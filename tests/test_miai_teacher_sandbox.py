@@ -4,6 +4,7 @@
 非特権のuser namespaceを使えない環境（CIなど）ではskipするので、実行の有無を結果で確かめる。
 """
 
+import contextlib
 import dataclasses
 import functools
 import json
@@ -18,21 +19,28 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from _miai_teacher_block_fixtures import synthetic
 from _miai_teacher_fake_bot import STARTED
-from _miai_teacher_fixtures import SPEC, PassivePolicy
+from _miai_teacher_fixtures import MEASURED, SPEC, PassivePolicy
+from _miai_teacher_stage_fixtures import MEASURED_PLAN, outside
 
 from lisjong_arena.miai_teacher import block, sandbox
 from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.miai_teacher.sandbox import (
+    UNIT_PREFIX,
     BoundFile,
     ExternalBot,
     SandboxedBot,
     SandboxLimits,
     SystemFile,
     content_sha256,
+    remove_units,
     service_argv,
+    teacher_units,
     verify_files,
 )
+from lisjong_arena.miai_teacher.stage_a import read_stage, run_stage
+from lisjong_arena.miai_teacher.stage_a_plan import MEASUREMENT_SEEDS
 
 FAKE_BOT = Path(__file__).with_name("_miai_teacher_fake_bot.py")
 LIMITS = SandboxLimits(
@@ -76,6 +84,61 @@ def sandbox_unavailable() -> str | None:
 def controllers_available() -> bool:
     text = (sandbox.CGROUP_ROOT / "cgroup.controllers").read_text(encoding="ascii")
     return set(text.split()) >= CONTROLLERS
+
+
+@contextlib.contextmanager
+def without_controllers():
+    """上限の検査は、controllerのない環境では必ず失敗する（それが正しい動作）。
+
+    ほかの隔離を試すために、その環境に限って外す。
+    """
+    if controllers_available():
+        yield
+        return
+    usage = {"cpu_microseconds": 1, "memory_peak_bytes": 1}
+    with (
+        mock.patch.object(sandbox, "limit_problems", return_value=[]),
+        mock.patch.object(SandboxedBot, "usage", return_value=usage),
+    ):
+        yield
+
+
+def isolated_block(destination, spec, *, wheel_path, check):
+    """段階Aのブロックのprocessで動く。隔離・聞き直し・保存は本物で、相手はtest用Policy。
+
+    時間を短くするため、seedごとに1つの配置だけを対局し、ほかは合成した半荘にする。最初の
+    2ブロックは、その配置の聞き直しもする。
+    """
+    real = block.play_hanchan
+
+    def played(spec, placement, run_id, check):
+        if placement == MEASUREMENT_SEEDS.index(spec.seed):
+            return real(spec, placement, run_id, check)
+        return synthetic(spec, placement, run_id=run_id)
+
+    with (
+        without_controllers(),
+        mock.patch.object(block, "play_hanchan", played),
+        mock.patch.object(block, "resolve_factory", return_value=PassivePolicy),
+        mock.patch.object(block, "measure_environment", lambda _wheel: MEASURED),
+    ):
+        return block.run_planned_block(
+            destination, spec, wheel_path=wheel_path, check=check
+        )
+
+
+def deaf_block(destination, spec, *, wheel_path, check):
+    """1つのブロックが止まった時、ほかは対局の途中で、止める合図を見ない。"""
+    ready = destination.with_name("ready")
+    if destination.name == "00":
+        while not ready.exists():
+            time.sleep(0.05)
+        raise TeacherStop("illegal_action")
+    with without_controllers(), SandboxedBot(spec.teacher, 0) as running:
+        running.exchange(START, time.monotonic() + 60)
+        if destination.name == "01":
+            ready.touch()
+        time.sleep(120)
 
 
 @functools.cache
@@ -333,6 +396,79 @@ class DescriptionTest(unittest.TestCase):
         digests.add(content_sha256(tree))
         self.assertEqual(len(digests), 5)
 
+    def test_links_that_can_leave_the_directory_are_rejected(self):
+        for link in (
+            "/usr/bin/sh",
+            "../../outside",
+            "a/../../../outside",
+            "a/../b",
+            "a//b",
+            "",
+        ):
+            with self.subTest(link=link):
+                self.assertFalse(sandbox._stays_inside(link, 1))
+        for link in ("a", "a/b", "../a", ".."):
+            with self.subTest(link=link):
+                self.assertTrue(sandbox._stays_inside(link, 1))
+        tree = self.directory / "tree"
+        (tree / "inner").mkdir(parents=True)
+        (tree / "inner" / "up").symlink_to("../program")
+        content_sha256(tree)
+        for link in ("../../program", "/usr/bin/sh"):
+            (tree / "inner" / "up").unlink()
+            (tree / "inner" / "up").symlink_to(link)
+            with self.subTest(link=link):
+                with self.assertRaisesRegex(TeacherStop, "links outside"):
+                    content_sha256(tree)
+
+    def test_the_executable_is_checked_like_every_other_path(self):
+        directory = self.directory / "app"
+        directory.mkdir()
+        files = (BoundFile.measure(directory, "/bot/app"),)
+        small_bot(self.directory, files=files, argv=("/bot/app/bin/program",))
+        for name in (
+            "/bot/app/../../usr/bin/sh",
+            "/bot/app/./program",
+            "/bot/app//program",
+            "/bot/app/A=1",
+            "/bot/app/{seat}",
+        ):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                small_bot(self.directory, files=files, argv=(name,))
+
+    def test_units_of_a_killed_process_are_removed_or_reported(self):
+        left = ["lisjong-teacher-7-a.service", "lisjong-teacher-7-b.service"]
+        calls = []
+
+        def systemctl(*arguments):
+            calls.append(arguments)
+            if arguments[0] == "list-units":
+                self.assertEqual(arguments[-1], "lisjong-teacher-7-*")
+                return "".join(f"{unit} loaded active running x\n" for unit in left)
+            if arguments[0] == "reset-failed":
+                left.remove(arguments[1])
+            return ""
+
+        with mock.patch.object(sandbox, "_systemctl", systemctl):
+            sandbox.remove_units(7, 1.0)
+        self.assertEqual(left, [])
+        self.assertIn(
+            (
+                "kill",
+                "--kill-whom=all",
+                "--signal=SIGKILL",
+                f"{UNIT_PREFIX}7-a.service",
+            ),
+            calls,
+        )
+        for answer in ("lisjong-teacher-7-a.service loaded active\n", None):
+            with (
+                self.subTest(answer=answer),
+                mock.patch.object(sandbox, "_systemctl", return_value=answer),
+                self.assertRaisesRegex(TeacherStop, "recovery_unconfirmed"),
+            ):
+                sandbox.remove_units(7, 0.0)
+
     def test_unsafe_descriptions_are_rejected(self):
         good = small_bot(self.directory).files[0]
         for files in (
@@ -498,16 +634,7 @@ class RealSandboxTest(unittest.TestCase):
         hook = mock.patch.object(threading, "excepthook").start()
         self.addCleanup(hook.assert_not_called)
         self.addCleanup(mock.patch.stopall)
-        if not controllers_available():
-            # 上限の検査は、controllerのない環境では必ず失敗する（それが正しい動作）。
-            # ほかの隔離を試すために、この環境に限って外す。
-            usage = {"cpu_microseconds": 1, "memory_peak_bytes": 1}
-            for patcher in (
-                mock.patch.object(sandbox, "limit_problems", return_value=[]),
-                mock.patch.object(SandboxedBot, "usage", return_value=usage),
-            ):
-                patcher.start()
-                self.addCleanup(patcher.stop)
+        self.enterContext(without_controllers())
 
     def _units(self) -> str:
         return subprocess.run(
@@ -632,6 +759,36 @@ class RealSandboxTest(unittest.TestCase):
         for row in played.teacher_seats:
             self.assertGreater(row["usage"]["cpu_microseconds"], 0)
             self.assertGreater(len(row["decision_lines"]), 100)
+        self.assertEqual(self._units(), "")
+
+    def _stage(self, player, *, stop_seconds=180):
+        """隔離した偽botで、計測を最初から最後まで実行する。保存先と計画を返す。"""
+        bot = fake_bot(
+            self.directory,
+            "normal",
+            runtime_seconds=600,
+            reply_seconds=30.0,
+            output_bytes=1 << 24,
+        )
+        plan = dataclasses.replace(MEASURED_PLAN, teacher=bot)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        destination = Path(temporary.name, "stage")
+        real = {"remove_units": remove_units, "teacher_units": teacher_units}
+        with outside(plan, player, STOP_SECONDS=stop_seconds, **real):
+            return destination, plan, run_stage(destination, plan, wheel_path="unused")
+
+    def test_a_whole_measurement_with_isolated_bots(self):
+        destination, plan, stage = self._stage(isolated_block)
+        receipt = stage.receipt_sha256
+        self.assertEqual(read_stage(destination, plan, receipt_sha256=receipt), stage)
+        self.assertGreater(stage.summary["teacher"]["decisions"], 1_000)
+        self.assertEqual(self._units(), "")
+
+    def test_bots_of_a_killed_block_process_are_removed(self):
+        with self.assertRaises(TeacherStop) as caught:
+            self._stage(deaf_block, stop_seconds=1)
+        self.assertEqual(caught.exception.reason, "illegal_action")
         self.assertEqual(self._units(), "")
 
     def test_memory_limit_covers_the_service(self):
