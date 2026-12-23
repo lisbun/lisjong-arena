@@ -4,6 +4,7 @@ Miaiのコード・重みは使わない。手の選び方に意味はなく、�
 ``normal`` は、鳴かず・立直せず、ツモった牌をそのまま切る。ほかのmodeは異常な動きをする。
 """
 
+import hashlib
 import json
 import os
 import signal
@@ -60,6 +61,22 @@ def reply(event, seat):
     return NONE
 
 
+def digest(lines):
+    """それまでに受け取った行（改行を除く）のdigest。"""
+    return hashlib.sha256(b"\n".join(lines)).hexdigest()
+
+
+def recorded(path, analyze):
+    """表にある答えを返す。``--analyze`` の時は、手を並べた方。"""
+    with open(path, encoding="utf-8") as stream:
+        table = json.load(stream)
+    lines = []
+    for line in sys.stdin.buffer:
+        lines.append(line.rstrip(b"\n"))
+        answer = table[digest(lines)][0 if analyze else 1]
+        print(json.dumps(answer, separators=(",", ":")), flush=True)
+
+
 STARTED = "the fake bot started"
 """起動した証拠。許可の前に動いていれば、標準エラー出力に残る。"""
 
@@ -76,6 +93,8 @@ def main():
                 os.close(1)
             time.sleep(float(extra[0]) if extra else 3_600)
             os._exit(0)
+    if mode == "recorded":
+        recorded(extra[0], "--analyze" in extra)
     turns = 0
     for line in sys.stdin:
         event = json.loads(line)

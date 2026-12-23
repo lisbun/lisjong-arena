@@ -21,20 +21,11 @@ from unittest import mock
 from _engine_aabb_protocol_fixtures import ENVIRONMENT, INCUMBENT, WHEEL_PATH
 from _miai_teacher_block_fixtures import synthetic
 from _miai_teacher_fixtures import BOT, MEASURED, SPEC, needs_stage_a_engine
-from _miai_teacher_legal import (
-    DEAD_WALL,
-    NAMES,
-    ORPHANS,
-    SEATS,
-    ComparedRound,
-    build_wall,
-    scripted_wall,
-    waits,
-)
+from _miai_teacher_legal import NAMES, SEATS, ComparedRound, scripted_wall, waits
+from _miai_teacher_positions import KNOWN, STYLES, random_wall
 from _miai_teacher_stage_fixtures import MEASURED_PLAN
 from lisjong_engine.furiten import FuritenReason
 from lisjong_engine.rules import RiichiAnkanPolicy, RuleSet
-from lisjong_engine.tile import STANDARD_TILES
 from lisjong_engine.wind import Wind
 
 from lisjong_arena._artifact_io import canonical_json_text
@@ -59,155 +50,8 @@ from lisjong_arena.miai_teacher.stage_a_plan import plan_from_document
 E, S, W, N = SEATS
 
 # ---------------------------------------------------------------------------
-# 固定した局面。標準ルールでは差が出る場面を、段階Aのルールで比べる
+# 固定した局面。標準ルールでは差が出る場面（KNOWN）を、段階Aのルールで比べる
 # ---------------------------------------------------------------------------
-
-_QUIET = {
-    E: "1m 4m 7m 1p 4p 7p 1s 4s 7s E S W N",
-    S: "2m 5m 8m 2p 5p 8p 2s 5s 8s E S W N",
-    W: "3m 6m 9m 3p 6p 9p 3s 6s 9s E S W N",
-    N: "1m 4m 7m 1p 4p 7p 1s 4s 7s E S W N",
-}
-"""互いに鳴けず、当たりもしない配牌。"""
-
-
-def riichi_then_draw(rule_set, hand: str, last: str, *, draws: str = "C P P F"):
-    """東家が1巡目に中を切って立直し、2巡目に ``last`` を引いた場面。"""
-    others = {
-        S: "9m 9m 2p 3p 7p 2s 3s 7s E S W N F",
-        W: "9m 7m 2p 3p 7p 2s 3s 7s E S W N F",
-        N: "7m 8m 2p 3p 7p 2s 3s 7s E S W N F",
-    }
-    wall = scripted_wall({**others, E: hand}, f"{draws} {last}")
-    compared = ComparedRound(wall, rule_set)
-    compared.follow((E, "riichi"), (E, "discard C drawn"))
-    while E not in compared.options():
-        compared.play({})
-    return compared, E
-
-
-def kokushi_on_a_closed_kan(rule_set):
-    """東家が9mを暗槓し、西家が国士無双の9m待ち。"""
-    hands = {
-        **_QUIET,
-        E: "9m 9m 9m 2p 5p 8p 2s 4s 7s 1p 4p 7p 6s",
-        W: "1m 1p 9p 1s 9s E S W N P F C C",
-    }
-    compared = ComparedRound(scripted_wall(hands, "9m"), rule_set)
-    compared.follow((E, "ankan 9m"))
-    return compared, W
-
-
-def another_reading_after_riichi(rule_set):
-    """111222333mは、刻子3つにも順子3つにも読める。1mの暗槓で待ちは変わらない。"""
-    return riichi_then_draw(rule_set, "1m 1m 1m 2m 2m 2m 3m 3m 3m 7s 8s 9s 5p", "1m")
-
-
-def fourth_copy_of_a_wait(rule_set):
-    """1m・4m待ちで、4枚目の1mを引いた。暗槓すると、1mは使い切る。"""
-    return riichi_then_draw(rule_set, "1m 1m 1m 2m 3m 4m 4m 4p 5p 6p 5s 5s 5s", "1m")
-
-
-def wait_used_up_by_a_closed_kan(rule_set):
-    """2mを暗槓済みの1113mに、1mを引いた。使い切った2mも待ちに数えると、待ちが変わる。"""
-    hands = {
-        E: "1m 1m 1m 2m 2m 2m 3m 5p 5p 5p 4s 5s 6s",
-        S: "9m 9m 1p 3p 7p 2s 3s 7s E S W N F",
-        W: "9m 7m 1p 3p 7p 2s 3s 7s E S W N F",
-        N: "7m 8m 1p 3p 7p 2s 3s 7s E S W N F",
-    }
-    wall = scripted_wall(hands, "2m P P C 1m", dead="C 9p 9p 9p")
-    compared = ComparedRound(wall, rule_set)
-    compared.follow((E, "ankan 2m"), (E, "riichi"), (E, "discard C drawn"))
-    while E not in compared.options():
-        compared.play({})
-    return compared, E
-
-
-def last_discard_after_a_kan(rule_set):
-    """残り1枚で東家が暗槓し、嶺上牌の後に東を切る。南家は東単騎で、ほかに役がない。"""
-    other = "4m 8m 1p 5p 9p 2s 4s 9s S W N P C"
-    hands = {
-        E: "9m 9m 9m 1p 5p 9p 2s 4s 9s E S W N",
-        S: "1m 2m 3m 5m 6m 7m 2p 3p 4p 6s 7s 8s E",
-        W: other,
-        N: other.replace("5p", "5pr"),
-    }
-    wall = scripted_wall(hands, "9m", live=54, dead="F F F C 3p 3p 3s 3s 8p 8p")
-    compared = ComparedRound(wall, rule_set)
-    compared.follow((E, "ankan 9m"), (E, "discard E"))
-    return compared, S
-
-
-def after_a_yakuless_wait_nobody_could_answer(rule_set):
-    """1m（役なし）と4m（三色同順）の両面待ち。1mには、誰も鳴けず、全員が見送りだけになる。"""
-    other = "4m 7m 1p 5p 9p 2s 7s 9s E S W N 8m"
-    hands = {
-        E: "9m 9m 9m 1p 5p 9p 2s 7s 9s E S W N",
-        S: "2m 3m P P 2p 3p 4p 6p 7p 8p 2s 3s 4s",
-        W: other,
-        N: other.replace("5p", "5pr"),
-    }
-    compared = ComparedRound(scripted_wall(hands, "F F 1m 4m"), rule_set)
-    compared.follow((W, "discard 1m drawn"))
-    if any(engine or miai for engine, miai in compared.options().values()):
-        raise AssertionError("somebody can answer the first tile")
-    compared.follow((N, "discard 4m drawn"))
-    return compared, S
-
-
-def after_a_yakuless_wait_passed(rule_set):
-    """南家は1m（役なし）と白（役牌）のシャンポン待ち。1mが通り、同じ巡に白が出た。"""
-    other = "4m 7m 1p 5p 9p 2s 7s 9s E S W N 8m"
-    hands = {
-        E: "9m 9m 9m 1p 5p 9p 2s 7s 9s E S W N",
-        S: "1m 1m P P 2p 3p 4p 6p 7p 8p 4s 5s 6s",
-        W: other,
-        N: other.replace("5p", "5pr"),
-    }
-    compared = ComparedRound(scripted_wall(hands, "F F 1m P"), rule_set)
-    compared.follow((W, "discard 1m drawn"), (N, "discard P drawn"))
-    return compared, S
-
-
-KNOWN = {
-    # 場面: (作り方, 外すと差が戻る設定, 席, 片方だけに出る手)
-    "kokushi": (
-        kokushi_on_a_closed_kan,
-        {"kokushi_ankan_chankan_enabled": False},
-        ("only Miai", "ron"),
-    ),
-    "reading": (
-        another_reading_after_riichi,
-        {"riichi_ankan_policy": "PRESERVE_WAIT_AND_DECOMPOSITION"},
-        ("only Miai", "ankan 1m"),
-    ),
-    "fourth copy": (
-        fourth_copy_of_a_wait,
-        {"riichi_ankan_policy": "PRESERVE_WAIT_ONLY"},
-        ("only Miai", "ankan 1m"),
-    ),
-    "used up": (
-        wait_used_up_by_a_closed_kan,
-        {"riichi_ankan_policy": "PRESERVE_WAIT_ONLY"},
-        ("only engine", "ankan 1m"),
-    ),
-    "last discard": (
-        last_discard_after_a_kan,
-        {"houtei_after_rinshan_enabled": False},
-        ("only Miai", "ron"),
-    ),
-    "yakuless wait without a window": (
-        after_a_yakuless_wait_nobody_could_answer,
-        {"yakuless_wait_furiten_enabled": False},
-        ("only engine", "ron"),
-    ),
-    "yakuless wait": (
-        after_a_yakuless_wait_passed,
-        {"yakuless_wait_furiten_enabled": False},
-        ("only engine", "ron"),
-    ),
-}
 
 
 def without(changes: dict) -> RuleSet:
@@ -340,64 +184,6 @@ class KnownDifferenceTest(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # 乱数で作った局
 # ---------------------------------------------------------------------------
-
-STYLES = {
-    # 種類: (順子より刻子を作る割合, 鳴く割合, 槓する割合, 立直する割合, 和了する割合)
-    "mixed": (0.45, 0.45, 0.8, 0.6, 0.15),
-    "riichi": (0.75, 0.02, 0.8, 1.0, 0.15),
-    "last tiles": (0.7, 0.45, 0.8, 0.6, 0.15),
-    "calls": (0.35, 0.9, 0.05, 0.1, 0.15),
-    "orphans": (0.45, 0.05, 0.8, 0.6, 0.15),
-    "missed": (0.45, 0.6, 0.8, 0.05, 0.0),
-}
-
-
-def random_wall(rng: random.Random, style: str):
-    """聴牌に近い配牌と、``style`` の場面が起きやすいツモ順の山。"""
-    pool = list(STANDARD_TILES)
-    rng.shuffle(pool)
-    triplets = STYLES[style][0]
-
-    def take(kind: int) -> list:
-        for index, tile in enumerate(pool):
-            if tile.tile_type.id == kind:
-                return [pool.pop(index)]
-        return []
-
-    hands = []
-    for _ in SEATS:
-        hand = []
-        if rng.random() < (0.5 if style == "orphans" else 0.08):
-            hand = [tile for kind in ORPHANS for tile in take(kind)]
-        while len(hand) < 11 and rng.random() < 0.95:
-            if rng.random() < triplets:
-                kinds = [rng.randrange(34)] * rng.choice((2, 3, 3, 4))
-            else:
-                low = rng.randrange(3) * 9 + rng.randrange(7)
-                kinds = [low, low + 1, low + 2]
-            hand += [tile for kind in kinds for tile in take(kind)]
-        pool += hand[13:]
-        hand = hand[:13]
-        while len(hand) < 13:
-            hand.append(pool.pop())
-        hands.append(hand)
-    first = set()
-    for hand in hands:
-        held = Counter(tile.tile_type.id for tile in hand)
-        if style == "missed":
-            first |= waits(tuple(held[kind] for kind in range(34)))
-            first |= {kind for kind in held if held[kind] == 2}
-        elif style != "calls":
-            first |= {kind for kind in held if held[kind] == 3}
-    rng.shuffle(pool)
-    pool.sort(key=lambda tile: tile.tile_type.id not in first)
-    short = style == "last tiles"
-    live = rng.choice((58, 59, 60, 61) if short else (122, 90, 66))
-    draws = pool[: live - 52]
-    if rng.random() < 0.5:
-        rng.shuffle(draws)
-    left = pool[live - 52 :]
-    return build_wall(hands, draws, left[:DEAD_WALL], [], live)
 
 
 def random_choice(rng: random.Random, style: str, compared: ComparedRound) -> dict:

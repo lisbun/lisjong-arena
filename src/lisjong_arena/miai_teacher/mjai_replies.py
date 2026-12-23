@@ -113,10 +113,12 @@ def _descriptor(
         own = next(m for m in observation.melds if m.seat is observation.viewer_seat)
         consumed = _tiles(reply["consumed"], 3)
         if not any(
-            meld.meld_type is PublicMeldType.PON and _same_tiles(meld.tiles, consumed)
+            meld.meld_type is PublicMeldType.PON
+            and meld.tiles[0].tile_type == tile.tile_type
+            and _same_tiles(meld.tiles, consumed)
             for meld in own.melds
         ):
-            raise _malformed("the added kan does not extend an own pon")
+            raise _malformed("the added kan does not extend the own pon of its tile")
         return KakanActionDescriptor(tile)
     source = SEATS[reply["target"]]
     if kind == "hora":

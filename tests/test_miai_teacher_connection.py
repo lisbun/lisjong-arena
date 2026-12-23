@@ -513,6 +513,26 @@ class ReplyTest(unittest.TestCase):
                 with self.assertRaisesRegex(TeacherStop, "malformed_reply"):
                     parse_reply(line, 0)
 
+    def test_an_added_kan_names_the_pon_of_its_tile(self):
+        """ポンが2つある時も、加える牌と同じ種類の、赤まで同じ3枚だけを受け付ける。"""
+        melds = [
+            meld("PON", "E E E", S, "E"),
+            meld("PON", "5m 5m 5mr", S, "5m"),
+            meld("CHI", "1p 2p 3p", N, "1p"),
+        ]
+        turn = self._turn(melds={E: melds})
+        options = tuple(actions.KakanActionDescriptor(tile(x)) for x in ("E", "5m"))
+        right = [["E"] * 3, ["5m", "5m", "5mr"]]
+        for option, pai, consumed in zip(options, ("E", "5m"), right, strict=True):
+            reply = {"type": "kakan", "actor": 0, "pai": pai, "consumed": consumed}
+            self.assertEqual(encode(option, turn), {**reply, "consumed": consumed})
+            self.assertIs(select_action(reply, turn, options), option)
+            wrong = [names for names in right if names is not consumed]
+            for names in (*wrong, ["5m"] * 3, ["P"] * 3, ["1p", "2p", "3p"]):
+                with self.subTest(pai=pai, consumed=names):
+                    with self.assertRaisesRegex(TeacherStop, "own pon of its tile"):
+                        select_action({**reply, "consumed": names}, turn, options)
+
     def test_a_reply_selects_exactly_the_same_legal_action(self):
         options = (
             actions.PassActionDescriptor(tile("5m"), E),
