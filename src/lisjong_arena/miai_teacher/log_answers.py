@@ -75,7 +75,7 @@ class Situation(Enum):
     OTHER_ANKAN = "other_ankan"
     """他家の暗槓。応答は復元できないので、答えても答えなくてもよい。"""
     UNRESOLVED = "unresolved"
-    """判断の機会はあったが、復元できなかった。答えても答えなくてもよい。"""
+    """判断の機会はあったが、復元できなかった。合法手とは比べられない。"""
     SILENT = "silent"
     """自席の判断ではないか、見送りしかない。"""
     SINGLE = "single"
@@ -176,7 +176,8 @@ def _seat_script(
 ) -> SeatScript:
     steps: list[Step] = []
     table = SeatTable(seat)
-    declarations: tuple[DiscardAction, ...] = ()
+    known: tuple[DiscardAction, ...] | None = ()
+    """今の手番で立直した時の宣言牌。手番の判断を復元できなければNone。"""
     for line in seat_lines(events, seat):
         table.apply(line.text)
         decision = decisions.get(line.event_index)
@@ -185,18 +186,25 @@ def _seat_script(
             table.require_same(decision.decision.input)
         if situation is Situation.OWN_REACH:
             # 牌譜が立直した時だけ、求めた宣言牌を、復元した次の判断とも比べられる
-            restored = () if decision is None else decision.decision.legal_actions
-            if decision is not None and set(restored) != set(declarations):
+            if (
+                decision is not None
+                and known is not None
+                and set(decision.decision.legal_actions) != set(known)
+            ):
                 raise TeacherStop(
                     "declaration_mismatch", "another set after the riichi"
                 )
-        declarations = ()
+        declarations: tuple[DiscardAction, ...] = ()
         if situation is Situation.CHOICE:
             legal = decision.decision.legal_actions
             if any(type(action) is RiichiAction for action in legal):
                 declarations = legal_declarations(
                     events[: line.event_index + 1], seat, legal, game_mode=game_mode
                 )
+        if situation is Situation.UNRESOLVED:
+            known = None
+        elif line.event["type"] != "dora":  # 手番と宣言の間に入れるのは、ドラの公開だけ
+            known = declarations
         steps.append(Step(line, situation, decision, declarations))
     shown = {step.line.event_index for step in steps}
     if not (decisions.keys() | unresolved) <= shown:
@@ -367,8 +375,6 @@ class SeatCheck:
         self._seat = seat
         self._pending: tuple[int, dict] | None = None
         """教師が直前の判断で立直を選んだ時の、手の番号と宣言牌。"""
-        self._unknown = False
-        """直前の自分の判断を復元できなかった。"""
         self.answers: list[TeacherAnswer] = []
         self.optional: Counter[str] = Counter()
         """答えてもよい行で、実際に答えた件数。"""
@@ -384,19 +390,48 @@ class SeatCheck:
             self.optional[step.situation.value] += found.reply is not None
             return
         pending, self._pending = self._pending, None
-        unknown, self._unknown = self._unknown, False
-        reach = step.situation is Situation.OWN_REACH
-        if step.situation is Situation.UNRESOLVED or (unknown and reach):
-            # 直前の判断を復元できなければ、教師が立直を選んだかも分からない
-            self.optional[Situation.UNRESOLVED.value] += found.reply is not None
-            self._unknown = step.situation is Situation.UNRESOLVED
-        elif reach:
-            self._after_riichi(found, pending)
+        if step.situation is Situation.UNRESOLVED:
+            self._unresolved(found)
+        elif step.situation is Situation.OWN_REACH:
+            self._after_riichi(step, found, pending)
         else:
             self._choice(step, found)
 
-    @staticmethod
-    def _after_riichi(found: _Analysis, pending: tuple[int, dict] | None) -> None:
+    def _unresolved(self, found: _Analysis) -> None:
+        """合法手を復元できない行。省くのは合法手との比較だけで、答え自体は調べる。
+
+        教師が立直を選んだかは答えから分かるので、宣言の行はいつもと同じに調べられる。
+        """
+        self.optional[Situation.UNRESOLVED.value] += found.reply is not None
+        if not found.actions:
+            if found.reply is not None:
+                raise TeacherStop("reply_mismatch", "a reply without a list")
+            return
+        self._probabilities(found)
+        read = []
+        for action in found.actions:
+            if action.get("type") == "reach":
+                raise _malformed("a riichi without its tile")
+            riichi = action.get("type") == "reach_dahai"
+            plain = _discard(action) if riichi else dict(action)
+            read.append((riichi, parse_reply(json.dumps(plain), self._seat)))
+        if any(item in read[:index] for index, item in enumerate(read)):
+            raise TeacherStop("action_mismatch", "the bot lists an action twice")
+        self._first(found)
+
+    def _first(self, found: _Analysis) -> dict:
+        """返答は先頭の候補と同じ。立直なら、宣言の行で返すはずの牌を覚える。"""
+        first = found.actions[0]
+        if first["type"] == "reach_dahai":
+            self._pending = (found.chosen, _discard(first))
+            first = {"type": "reach", "actor": self._seat}
+        if found.reply != first:
+            raise TeacherStop("reply_mismatch", "not the first listed action")
+        return first
+
+    def _after_riichi(
+        self, step: Step, found: _Analysis, pending: tuple[int, dict] | None
+    ) -> None:
         if found.actions:
             raise TeacherStop("unexpected_action", "a list after the own riichi")
         if pending is None:
@@ -404,6 +439,11 @@ class SeatCheck:
                 raise TeacherStop("unexpected_action", "a declaration never chosen")
         elif (found.chosen, found.reply) != pending:
             raise TeacherStop("reply_mismatch", "another discard after the riichi")
+        elif step.decision is not None:
+            # 手番を復元できなかった時も、復元できた宣言後の合法手とは比べられる
+            observed = step.decision.decision
+            if self._read(pending[1], observed.input) not in observed.legal_actions:
+                raise TeacherStop("declaration_mismatch", "the bot declares another")
 
     def _choice(self, step: Step, found: _Analysis) -> None:
         observed = step.decision.decision
@@ -432,12 +472,7 @@ class SeatCheck:
             merged[riichi] = math.fsum(declared.values())
         _require_same(listed, observed.legal_actions, "an action")
         _require_same(tiles, step.declarations, "a declaration tile")
-        first = found.actions[0]
-        if first["type"] == "reach_dahai":
-            self._pending = (found.chosen, _discard(first))
-            first = {"type": "reach", "actor": self._seat}
-        if found.reply != first:
-            raise TeacherStop("reply_mismatch", "not the first listed action")
+        first = self._first(found)
         if step.situation is Situation.SINGLE:
             return
         self.answers.append(

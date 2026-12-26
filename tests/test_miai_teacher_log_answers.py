@@ -4,7 +4,6 @@ import json
 import math
 import unittest
 from collections import Counter
-from dataclasses import replace
 from unittest import mock
 
 from _miai_teacher_log_fixtures import (
@@ -31,6 +30,7 @@ from _riichilab_source_pilot_fixtures import (
 from lisjong.action_vocabulary import decode_action
 from lisjong.policy_contract import DiscardAction, RiichiAction
 
+from lisjong_arena.miai_teacher import log_answers
 from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.miai_teacher.log_answers import (
     Situation,
@@ -290,15 +290,46 @@ class RiichiTest(unittest.TestCase):
         with self.assertRaisesRegex(TeacherStop, "reply_mismatch"):
             ask(script, order=order, change=stale)
 
-    def test_a_line_before_the_declaration_does_not_clear_the_tile(self):
-        """嶺上ツモと宣言の間に、ドラの公開が入る並び。"""
-        script = script_of(riichi_log("5p", "5pr", ("4p", False, True)))
-        steps = list(script.steps)
-        at = next(n for n, s in enumerate(steps) if s.declarations) + 1
-        quiet = next(s for s in steps if s.situation is Situation.SILENT)
-        script = replace(script, steps=(*steps[:at], quiet, *steps[at:]))
+    def test_a_dora_before_the_declaration_does_not_clear_the_tile(self):
+        """手番と宣言の間に、ドラの公開が入る並び。牌譜から作る側も通す。"""
+        log = riichi_log("5p", "5pr", ("4p", False, True))
+        at = next(n for n, e in enumerate(log) if e["type"] == "reach")
+        log.insert(at, {"type": "dora", "dora_marker": "8s"})
+        script = script_of(log)
+        turn = next(n for n, s in enumerate(script.steps) if s.declarations)
+        self.assertEqual(
+            [s.situation for s in script.steps[turn : turn + 3]],
+            [Situation.CHOICE, Situation.SILENT, Situation.OWN_REACH],
+        )
+        self.assertEqual(script.steps[turn + 1].declarations, ())
         found = ask(script, order=tile_first(("reach_dahai", "5pr", True)))
         self.assertEqual([type(a.chosen) for a in found.answers], [RiichiAction])
+
+        def wrong(step, answer):
+            if step.situation is Situation.OWN_REACH:
+                answer["reply"] = answer["reply"] | {"pai": "4p", "tsumogiri": False}
+
+        with self.assertRaisesRegex(TeacherStop, "reply_mismatch"):
+            order = tile_first(("reach_dahai", "5pr", True))
+            ask(script, order=order, change=wrong)
+
+    def test_a_wrong_set_of_tiles_stops_with_and_without_a_dora_between(self):
+        real = log_answers.legal_declarations
+
+        def short(*args, **options):
+            return real(*args, **options)[1:]
+
+        for dora in (False, True):
+            log = riichi_log("5p", "5pr", ("4p", False, True))
+            at = next(n for n, e in enumerate(log) if e["type"] == "reach")
+            if dora:
+                log.insert(at, {"type": "dora", "dora_marker": "8s"})
+            with (
+                self.subTest(dora=dora),
+                mock.patch.object(log_answers, "legal_declarations", short),
+                self.assertRaisesRegex(TeacherStop, "declaration_mismatch"),
+            ):
+                script_of(log)
 
     def test_nobody_declares(self):
         script = script_of(riichi_log("5p", "5pr", ("5pr", True, False)))
@@ -509,17 +540,16 @@ class OptionalAnswerTest(unittest.TestCase):
         self.assertEqual(ask(script, change=change).optional, (("other_ankan", 1),))
         self.assertEqual(ask(script).optional, (("other_ankan", 0),))
 
-    def test_a_decision_that_could_not_be_restored(self):
-        for declared in (False, True):
-            with self.subTest(declared=declared):
-                self._unresolved(declared)
+    TURN, AFTER = "tsumo", "reach"
 
-    def _unresolved(self, declared):
-        log = riichi_log("5p", "5pr", ("5p", False, declared))
+    def _partly(self, *lost):
+        """席0の、``lost`` の行の判断だけを復元できなかったことにした台本。"""
+        log = riichi_log("5p", "5pr", ("5p", False, True))
         build = materialization._build_row
 
         def fail(entry, **options):
-            if entry.seat == 0:
+            kind = log[entry.prefix_event_index]["type"]
+            if entry.seat == 0 and kind in lost:
                 build(entry, **options | {"decision_observer": None})
                 raise materialization._RowUnresolved(
                     materialization.RowUnresolvedReason.DRAWN_TILE_SLOTS_RESTRICTED
@@ -527,15 +557,118 @@ class OptionalAnswerTest(unittest.TestCase):
             return build(entry, **options)
 
         with mock.patch.object(materialization, "_build_row", fail):
-            script = script_of(log)
-        found = [s for s in script.steps if s.situation is Situation.UNRESOLVED]
-        self.assertEqual([s.line.event["type"] for s in found], ["tsumo"])
-        self.assertIsNone(found[0].decision)
-        change = self._answering(Situation.UNRESOLVED)
-        self.assertEqual(ask(script, change=change).optional, (("unresolved", 1),))
-        if declared:  # 教師も立直を選んだなら、宣言の行でも答える
-            late = self._answering(Situation.OWN_REACH)
-            self.assertEqual(ask(script, change=late).optional, (("unresolved", 1),))
+            return script_of(log)
+
+    @staticmethod
+    def _listing(*tiles, reply=None, **more):
+        """復元できなかった手番に、立直の候補を並べて答え、宣言の行でも答える教師。"""
+        reach = {"type": "reach_dahai", "actor": 0}
+        listed = [{**reach, "pai": pai, "tsumogiri": pai == "5pr"} for pai in tiles]
+        declared = {**listed[0], "type": "dahai"}
+        shares = more.pop("shares", [1 / len(tiles)] * len(tiles))
+
+        def change(step, answer):
+            if step.situation is Situation.UNRESOLVED:
+                answer.update(
+                    acted=True,
+                    chosen_action=100,
+                    reply={"type": "reach", "actor": 0},
+                    top_k=[
+                        {"action_id": 100 + n, "label": "", "logit": 0} | item
+                        for n, item in enumerate(
+                            {"mjai": m, "prob": p}
+                            for m, p in zip(listed, shares, strict=True)
+                        )
+                    ],
+                )
+            if step.situation is Situation.OWN_REACH:
+                answer.update(
+                    acted=True, chosen_action=100, reply=reply or declared, **more
+                )
+
+        return change
+
+    def test_each_side_of_a_riichi_can_be_unresolved(self):
+        for lost in ((self.TURN,), (self.AFTER,), (self.TURN, self.AFTER)):
+            script = self._partly(*lost)
+            by_kind = {
+                s.line.event["type"]: s
+                for s in script.steps
+                if s.line.event.get("actor") == 0
+            }
+            turn, after = by_kind["tsumo"], by_kind["reach"]
+            with self.subTest(lost=lost):
+                self.assertEqual(turn.decision is None, self.TURN in lost)
+                self.assertEqual(after.decision is None, self.AFTER in lost)
+                if self.TURN in lost:
+                    self.assertIs(turn.situation, Situation.UNRESOLVED)
+                    for change, count in (
+                        (self._listing("5pr", "4p"), 1),
+                        (lambda *_: None, 0),
+                    ):
+                        found = ask(script, change=change)
+                        self.assertEqual(found.optional, (("unresolved", count),))
+                        self.assertEqual(found.answers, ())
+                else:
+                    order = tile_first(("reach_dahai", "5pr", True))
+                    found = ask(script, order=order)
+                    self.assertEqual(len(found.answers), 1)
+
+    def test_an_unresolved_turn_excuses_nothing_else(self):
+        tile = {"type": "dahai", "actor": 0, "pai": "5pr", "tsumogiri": True}
+        extra = {"action_id": 1, "label": "", "logit": 0, "mjai": tile, "prob": 1}
+        cases = {
+            "a list after the riichi": self._listing("5pr", top_k=[extra]),
+            "another tile than its first": self._listing(
+                "5pr", "4p", reply=tile | {"pai": "4p", "tsumogiri": False}
+            ),
+            "not a number": self._listing("5pr", "4p", shares=[math.nan, 0.5]),
+            "negative": self._listing("5pr", "4p", shares=[1.5, -0.5]),
+            "a wrong sum": self._listing("5pr", "4p", shares=[0.5, 0.4]),
+            "the first is not the largest": self._listing(
+                "5pr", "4p", shares=[0.4, 0.6]
+            ),
+            "the same tile twice": self._listing("4p", "4p"),
+        }
+        for lost in ((self.TURN,), (self.TURN, self.AFTER)):
+            script = self._partly(*lost)
+            for name, change in cases.items():
+                with self.subTest(name, lost=lost), self.assertRaises(TeacherStop):
+                    ask(script, change=change)
+
+        def silent_after(step, answer):
+            if step.situation is not Situation.OWN_REACH:
+                self._listing("5pr")(step, answer)
+
+        def only_after(step, answer):
+            if step.situation is Situation.OWN_REACH:
+                self._listing("5pr")(step, answer)
+
+        def without_list(step, answer):
+            if step.situation is Situation.UNRESOLVED:
+                answer.update(acted=True, reply={"type": "reach", "actor": 0})
+
+        for change in (silent_after, only_after, without_list):
+            with self.assertRaises(TeacherStop):
+                ask(script, change=change)
+
+    def test_the_declared_tile_is_compared_with_the_restored_line(self):
+        """手番を復元できなくても、宣言後を復元できれば、宣言できない牌は止まる。"""
+        change = self._listing("1m")
+        with self.assertRaisesRegex(TeacherStop, "declaration_mismatch"):
+            ask(self._partly(self.TURN), change=change)
+        ask(self._partly(self.TURN, self.AFTER), change=change)  # 比べる相手がない
+
+    def test_a_restored_turn_is_checked_when_the_next_line_is_not(self):
+        script = self._partly(self.AFTER)
+
+        def another(step, answer):
+            if step.situation is Situation.OWN_REACH:
+                answer["reply"] = answer["reply"] | {"pai": "4p", "tsumogiri": False}
+
+        order = tile_first(("reach_dahai", "5pr", True))
+        with self.assertRaisesRegex(TeacherStop, "reply_mismatch"):
+            ask(script, order=order, change=another)
 
     def test_an_unsupported_game_stops(self):
         log = riichi_log("5p", "5pr", ("5p", False, False))
