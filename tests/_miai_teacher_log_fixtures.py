@@ -53,7 +53,8 @@ _CLAIMS = (
 def _pick(observation, rng: random.Random):
     """向聴数を下げる向きに、乱数を混ぜて打つ。立直・鳴き・槓・和了を一通り起こす。"""
     by_type: dict = {}
-    for action in observation.legal_actions():
+    # RiichiEnvは手と席を毎回違う順で返す。乱数を使う前に、決まった順へ並べる
+    for action in sorted(observation.legal_actions(), key=lambda a: a.to_mjai()):
         by_type.setdefault(action.action_type, []).append(action)
     for kind, chance in _CLAIMS:
         if kind in by_type and rng.random() < chance:
@@ -76,7 +77,7 @@ def play(seed: int) -> list[dict]:
     observations = env.reset()
     while not env.done():
         observations = env.step(
-            {seat: _pick(item, rng) for seat, item in observations.items()}
+            {seat: _pick(observations[seat], rng) for seat in sorted(observations)}
         )
     return [json.loads(e) if isinstance(e, str) else e for e in env.mjai_log]
 
