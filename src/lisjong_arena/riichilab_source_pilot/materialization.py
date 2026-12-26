@@ -265,6 +265,12 @@ class MaterializationDecisionObservation:
     teacher actionとbaseline actionを同じDecisionContext上で比較するための
     experiment-local seamである。game_idはpolicy instanceをgame x seatで
     isolateするためだけに渡し、public aggregateへは出さない。
+
+    `round_ordinal`は0始まりの局の通し番号、`prefix_event_index`はこのdecisionが
+    生じた時点で適用済みだった最後のeventの位置（入力`events`の添字）、
+    `implicit_pass`はrecordにactionがなく見送りと確定したことを表す。
+    `prefix_event_index`は全席のeventを数えた値でplayer-safeではないので、
+    判断側の記録やPolicyへ渡さない（Issue #663）。
     """
 
     game_id: str
@@ -276,6 +282,9 @@ class MaterializationDecisionObservation:
     legal_action_count: int
     is_open_hand: bool
     is_riichi_declared: bool
+    round_ordinal: int
+    prefix_event_index: int
+    implicit_pass: bool
 
 
 DecisionObserver = Callable[[MaterializationDecisionObservation], None]
@@ -1834,6 +1843,9 @@ def _build_row(
         legal_action_count=legal_count,
         is_open_hand=bool(own_melds),
         is_riichi_declared=bool(view.raw.riichi_declared[int(runtime.seat)]),
+        round_ordinal=entry.round_ordinal,
+        prefix_event_index=entry.prefix_event_index,
+        implicit_pass=mjai is None,
     )
     if legal_count < MINIMUM_LEGAL_ACTION_COUNT:
         # forced rowもteacher intentをexact legal candidateへ解決してから

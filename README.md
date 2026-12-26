@@ -172,6 +172,7 @@ omniscient game log    提供しない
 - [RiichiLab protocol bridge](docs/riichilab-protocol-bridge.md)
 - [RiichiLab durable ranked game record](docs/durable-ranked-game-record.md)
 - [RiichiLab bounded server-log corpus](docs/riichilab-corpus.md)
+- [RiichiLab対局のレビュー記録（#663、1席分の全判断）](docs/riichilab-review.md)
 - [RiichiLab downstream reconstruction qualification](docs/riichilab-downstream-qualification.md)
 - [RiichiLab HB0 adapter（#647、Pilot176の手牌fact・構造待ちcoverage）](docs/riichilab-hb0-feasibility.md)
 - [HB0.2 launcher（#647、1つのsystemd serviceによる実行と受理）](docs/hb0-647-launcher.md)
