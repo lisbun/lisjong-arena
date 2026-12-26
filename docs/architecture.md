@@ -232,6 +232,10 @@ neutralなHTTP / JSON / gzip / MJAI validation primitiveだけを共有する。
 MJAI coverageは独立に報告し、statistical analysis / Policy比較 / opponent enrichmentは
 downstream consumerの責務として持たない。
 
+人間の対局の振り返りは、1対局・1席だけを扱う別のcontractとする。Arena Issue #663の
+[RiichiLab対局のレビュー記録](riichilab-review.md)は、判断側（player-safe）と答え合わせ
+（他家の手牌・局結果）を別区画に持ち、表示側はRiichiEnvなしで読む。
+
 bounded Issueがexact corpus identityへbindしたdataset化を必要とする場合は、acquisition contractを
 拡張せず、そのIssue固有のexperiment-local materialization pathとして持つ。Arena Issue #211の
 [RiichiLab source pilot](riichilab-source-pilot.md)はその形であり、麻雀rules / state transitionを

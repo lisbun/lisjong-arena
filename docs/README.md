@@ -41,6 +41,7 @@ repository READMEは入口に留め、本ページで「いま正本として読
 ### RiichiLab research corpus
 
 - [RiichiLab self-history acquisition](riichilab-self-history.md)
+- [RiichiLab対局のレビュー記録（#663、1席分の全判断）](riichilab-review.md)
 - [RiichiLab longitudinal diagnostic](riichilab-longitudinal.md)
 - [RiichiLab bounded server-log corpus](riichilab-corpus.md)
 - [RiichiLab downstream reconstruction qualification](riichilab-downstream-qualification.md)
