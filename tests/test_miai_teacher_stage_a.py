@@ -190,8 +190,8 @@ class PlanTest(unittest.TestCase):
             return start_problems({**EVIDENCE, **changes}, **spent)
 
         self.assertEqual(problems(), [])
-        # 速さ：4並列で1判断0.3秒ちょうどまで。3並列なら0.225秒まで
-        for workers, limit in ((4, 300_000_000), (3, 225_000_000), (1, 75_000_000)):
+        # 速さ：4並列で1判断0.5秒ちょうどまで。3並列なら0.375秒まで
+        for workers, limit in ((4, 500_000_000), (3, 375_000_000), (1, 125_000_000)):
             with self.subTest(workers=workers):
                 quick = {"longest_block_nanoseconds": 1, "workers": workers}
                 self.assertEqual(problems(cpu_microseconds=limit, **quick), [])
