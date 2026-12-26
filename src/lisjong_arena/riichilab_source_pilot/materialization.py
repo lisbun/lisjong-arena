@@ -322,6 +322,23 @@ class RowUnresolvedReason(Enum):
     NON_TARGET_SEAT = "non_target_seat"
 
 
+@dataclass(frozen=True, slots=True)
+class UnresolvedDecision:
+    """target seatに判断の機会はあったが、復元できなかった位置（#654 段階B）。
+
+    件数だけでは、その位置を「判断がない」と取り違える。観測は作れていないので渡さない。
+    `prefix_event_index`は`MaterializationDecisionObservation`と同じく、player-safeではない。
+    """
+
+    actor_seat: Seat
+    round_ordinal: int
+    prefix_event_index: int
+    reason: RowUnresolvedReason
+
+
+UnresolvedObserver = Callable[[UnresolvedDecision], None]
+
+
 class GameUnsupportedReason(Enum):
     """そのgame全体を採用しない理由。"""
 
@@ -1217,6 +1234,7 @@ def materialize_game(
     target_seats: dict[Seat, int],
     game_mode: str,
     decision_observer: DecisionObserver | None = None,
+    unresolved_observer: UnresolvedObserver | None = None,
 ) -> GameMaterialization:
     """1 raw gameをGate 0 contractでmaterializeする。
 
@@ -1238,6 +1256,7 @@ def materialize_game(
             target_seats=dict(target_seats),
             game_mode=game_mode,
             decision_observer=decision_observer,
+            unresolved_observer=unresolved_observer,
         )
     except _GameUnsupported as signal:
         return GameMaterialization(
@@ -1319,6 +1338,7 @@ def _materialize_game(
     target_seats: dict[Seat, int],
     game_mode: str,
     decision_observer: DecisionObserver | None,
+    unresolved_observer: UnresolvedObserver | None,
 ) -> GameMaterialization:
     for event in events:
         _validate_replay_event(event)
@@ -1365,6 +1385,18 @@ def _materialize_game(
     rounds = 0
     round_ordinal = -1
     call_trigger: tuple[str, int] | None = None
+
+    def count_unresolved(entry: _PendingDecision, reason: RowUnresolvedReason) -> None:
+        unresolved[reason.value] += 1
+        if unresolved_observer is not None:
+            unresolved_observer(
+                UnresolvedDecision(
+                    actor_seat=Seat(entry.seat),
+                    round_ordinal=entry.round_ordinal,
+                    prefix_event_index=entry.prefix_event_index,
+                    reason=reason,
+                )
+            )
 
     def emit(
         entry: _PendingDecision, mjai: dict | None, teacher_event_index: int | None
@@ -1448,7 +1480,7 @@ def _materialize_game(
                 decision_observer=decision_observer,
             )
         except _RowUnresolved as signal:
-            unresolved[signal.reason.value] += 1
+            count_unresolved(entry, signal.reason)
             return
         if row is None:
             forced_rows += 1
@@ -1479,8 +1511,9 @@ def _materialize_game(
             authority is None or authority.action_type != ActionType.PASS
         ):
             if entry.seat in runtimes:
-                reason = RowUnresolvedReason.AMBIGUOUS_PASS_AFTER_COMPETING_CLAIM
-                unresolved[reason.value] += 1
+                count_unresolved(
+                    entry, RowUnresolvedReason.AMBIGUOUS_PASS_AFTER_COMPETING_CLAIM
+                )
             return
         emit(entry, None, None)
 
@@ -1949,6 +1982,7 @@ __all__ = [
     "MaterializationDecisionObservation",
     "MaterializedRow",
     "RowUnresolvedReason",
+    "UnresolvedDecision",
     "action_family",
     "materialize_game",
     "pack_feature_values",

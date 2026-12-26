@@ -30,11 +30,13 @@ from _miai_teacher_fixtures import (
     PassivePolicy,
     needs_stage_a_engine,
 )
+from _miai_teacher_log_fixtures import recorded_table, riichi_log, script_of
 from _miai_teacher_stage_fixtures import MEASURED_PLAN, outside
 
 from lisjong_arena.miai_teacher import block, sandbox
 from lisjong_arena.miai_teacher.__main__ import read_bot
 from lisjong_arena.miai_teacher.errors import TeacherStop
+from lisjong_arena.miai_teacher.log_answers import analyzing, ask_seat
 from lisjong_arena.miai_teacher.sandbox import (
     UNIT_PREFIX,
     BoundFile,
@@ -49,6 +51,7 @@ from lisjong_arena.miai_teacher.sandbox import (
     teacher_units,
     verify_files,
 )
+from lisjong_arena.miai_teacher.seat import require_same_replies
 from lisjong_arena.miai_teacher.stage_a import read_stage, run_stage
 from lisjong_arena.miai_teacher.stage_a_plan import MEASUREMENT_SEEDS
 
@@ -869,6 +872,21 @@ class RealSandboxTest(unittest.TestCase):
         with self.assertRaisesRegex(TeacherStop, "action_mismatch"):
             wrong.run(scripts[:4])
         self.assertEqual(self._units(), "")
+
+    def test_answers_to_a_log_with_an_isolated_bot(self):
+        """段階B：牌譜への答えを集め、新しいprocessへ聞き直す。"""
+        script = script_of(riichi_log("5p", "5pr", ("4p", False, True)))
+        bot = analyzing(self._recorded_bot(recorded_table(script)))
+        limits = {"start_seconds": 5.0, "reply_seconds": 5.0}
+        with SandboxedBot(bot, script.seat) as running:
+            found = ask_seat(script, running, **limits)
+            running.finish()
+        self._assert_nothing_left(running)
+        self.assertEqual(len(found.answers), 1)
+        with SandboxedBot(bot, script.seat) as running:
+            require_same_replies(running, found.transcript, **limits)
+            running.finish()
+        self._assert_nothing_left(running)
 
     def _start_stage(self, player: str, mode="normal", *, stop_seconds=180):
         """本物のscopeの中で、段階Aの計測を始める。上限はscopeに付けない。"""
