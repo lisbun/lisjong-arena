@@ -617,6 +617,28 @@
       "state": "COMMITTED"
     },
     {
+      "allocation_identity": "79ea45ca17f5d0576405d7262f16e77c482c60fbd6a8762448d5793386f73360",
+      "allocation_timestamp": "2026-12-26T09:27:26.474853Z",
+      "arena_revision": "81814c147d31a8494c06cb47569389ee1b572bdb",
+      "owner_issue": "lisbun/lisjong-arena#654",
+      "owner_repository": "lisbun/lisjong-arena",
+      "population": "miai-teacher-stage-a",
+      "protocol": "arena-miai-teacher-stage-a-v1",
+      "protocol_revision": "arena-miai-teacher-stage-a-v1",
+      "provenance_reference": "https://github.com/lisbun/lisjong-project/issues/155#issuecomment-8088774086",
+      "purpose": "T1 stage A: Miai B vs current Heuristic Stable",
+      "schema_version": "arena-seed-allocation-v1",
+      "seed_domain": "lisjong-engine-project-standard-v1-hanchan-v1",
+      "seed_membership": {
+        "first": 653000,
+        "kind": "range",
+        "last": 653039
+      },
+      "seed_membership_identity": "78e851d337363379fa121fd68b88625db32b421b69763d4b6fbf91ea8c742fc7",
+      "split": "DEVELOPMENT",
+      "state": "RESERVED"
+    },
+    {
       "allocation_identity": "196ab0bd5969ed851ff713765c6a8321c3ff5f8ac5770e5301419d1924c7c81d",
       "allocation_timestamp": "2026-09-24T22:50:21.494309Z",
       "arena_revision": "bfa578d276555852fd5fac273d5d3f29b7ee9d09",
