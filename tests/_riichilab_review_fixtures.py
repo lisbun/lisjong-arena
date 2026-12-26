@@ -10,7 +10,7 @@ import json
 import os
 import time
 
-from lisjong.policy_contract import PassAction
+from lisjong.policy_contract import PassAction, Seat
 
 from lisjong_arena.model import PolicySpec
 from lisjong_arena.riichilab_corpus.http import HttpResponse
@@ -111,8 +111,46 @@ class ExitOnPassPolicy(_FailOnPassPolicy):
         os._exit(3)
 
 
+class OtherSeatPolicy(_FailOnPassPolicy):
+    """候補にない、別の席の手を返す。"""
+
+    def choose_action(self, decision):
+        if any(isinstance(action, PassAction) for action in decision.legal_actions):
+            return PassAction(Seat((decision.input.self_seat + 1) % 4))
+        return super().choose_action(decision)
+
+
+class NotAnActionPolicy(_FailOnPassPolicy):
+    def choose_action(self, decision):
+        if any(isinstance(action, PassAction) for action in decision.legal_actions):
+            return "pass"
+        return super().choose_action(decision)
+
+
 def broken_factory():
     os._exit(4)
+
+
+STARTS_ENV = "LISJONG_ARENA_TEST_REVIEW_STARTS"
+_process_started = False
+
+
+def flaky_start_factory():
+    """``STARTS_ENV``の計画（1文字が1回の起動、``x``が失敗）に従って起動する。"""
+    global _process_started
+    if not _process_started:
+        directory, plan = os.environ[STARTS_ENV].rsplit("|", 1)
+        number = 0
+        while True:
+            try:
+                open(os.path.join(directory, str(number)), "x").close()
+                break
+            except FileExistsError:
+                number += 1
+        if plan[number] == "x":
+            os._exit(4)
+        _process_started = True
+    return SleepOnPassPolicy()
 
 
 def catalog(factory=FirstLegalPolicy) -> dict[str, PolicySpec]:

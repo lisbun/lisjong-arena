@@ -151,7 +151,11 @@ def parse_game_info(payload: bytes, *, game_id: str) -> GameInfo:
 
 @dataclass(frozen=True, slots=True)
 class Subject:
-    """対象席。対局情報がなければ``kind``と``player_id``は不明（``None``）。"""
+    """対象席。対局情報がなければ``kind``と``player_id``は不明（``None``）。
+
+    ``name_confirmed_by_log``は、牌譜の同じ席の表示名と一致すれば``True``、牌譜が
+    表示名を持たなければ``None``。食い違えば対象席を作らない。
+    """
 
     seat: int
     kind: str | None
@@ -196,9 +200,10 @@ def resolve_subject(
     player = matches[0]
     confirmed = None
     if log_names is not None:
-        confirmed = log_names[player.seat] == player.name
-        if not confirmed and player.name in log_names:
-            raise ReviewError("対局情報と牌譜で、プレーヤーの席が一致しません")
+        # 改名でも起こり得るが、席の取り違えと区別できないので受け入れない。
+        if log_names[player.seat] != player.name:
+            raise ReviewError("対局情報と牌譜で、対象席の表示名が一致しません")
+        confirmed = True
     return Subject(
         player.seat,
         player.kind,

@@ -98,8 +98,9 @@ def _write_new_bytes(path: Path, payload: bytes) -> None:
 
 
 def record_excluded_game(root: Path, *, game_id: str, log_sha256: str) -> Path:
-    """牌譜を開いた対局を、独立評価の除外一覧へ1回だけ追記する。
+    """牌譜を開いた対局を、独立評価の除外一覧へ追記する。
 
+    同じ対局・同じ牌譜は1行だけにし、同じ対局でもbyte列が違えば別の行を残す。
     以後の処理が失敗しても残す。既存行を読めなければ追記せず止める。
     """
     path = root / EXCLUDED_GAMES_FILENAME
@@ -108,7 +109,7 @@ def record_excluded_game(root: Path, *, game_id: str, log_sha256: str) -> Path:
             entry = strict_json_loads(line, EXCLUDED_GAMES_FILENAME)
             if type(entry) is not dict or type(entry.get("game_id")) is not str:
                 raise ReviewError(f"除外一覧を読めません: {path}")
-            if entry["game_id"] == game_id:
+            if (entry["game_id"], entry.get("log_sha256")) == (game_id, log_sha256):
                 return path
     root.mkdir(parents=True, exist_ok=True)
     with path.open("ab") as stream:
@@ -134,6 +135,13 @@ class _Source:
     log_origin: str
 
 
+def _game_id_in_log(start: Mapping[str, object]) -> str:
+    """牌譜自身が名乗る対局ID。取得元のURLやfile名では代用しない。"""
+    if "game_uuid" not in start:
+        raise ReviewError("牌譜にgame_uuidがなく、どの対局か確認できません")
+    return parse_game_id(start["game_uuid"])
+
+
 def _load_source(
     root: Path,
     *,
@@ -145,12 +153,10 @@ def _load_source(
     """指定file、保存済みfile、取得の順で、牌譜と対局情報を1対局分だけ用意する。"""
     if log_file is not None:
         log, origin = log_file.read_bytes(), "local_file"
-        in_log = parse_jsonl_gzip(log)[0].get("game_uuid")
-        if in_log is None:
-            raise ReviewError("牌譜にgame_uuidがなく、どの対局か確認できません")
-        if game_id not in (None, parse_game_id(in_log)):
+        in_log = _game_id_in_log(parse_jsonl_gzip(log)[0])
+        if game_id not in (None, in_log):
             raise ReviewError("牌譜が指定した対局のものではありません")
-        game_id = parse_game_id(in_log)
+        game_id = in_log
     elif game_id is None:
         raise ReviewError("対局のURLかUUID、または牌譜fileを指定してください")
     else:
@@ -198,7 +204,7 @@ def _checked_events(source: _Source) -> tuple[list[dict], list[str] | None]:
         raise ReviewError("牌譜に伏せ牌か復元できない手牌があります")
     events = list(parse_jsonl_gzip(source.log))
     start = events[0]
-    if "game_uuid" in start and start["game_uuid"] != source.game_id:
+    if _game_id_in_log(start) != source.game_id:
         raise ReviewError("牌譜が指定した対局のものではありません")
     if start.get("game_mode", GAME_MODE) != GAME_MODE:
         raise ReviewError(f"未対応のgame_modeです: {start['game_mode']!r}")
@@ -304,7 +310,6 @@ def _document(
         "schema": REVIEW_SCHEMA_ID,
         "schema_version": REVIEW_SCHEMA_VERSION,
         "source": {
-            "game_id_in_log": "game_uuid" in events[0],
             "license": license_value(played_at),
             "log_byte_count": len(source.log),
             "log_origin": source.log_origin,

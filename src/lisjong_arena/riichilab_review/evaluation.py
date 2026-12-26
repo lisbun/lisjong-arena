@@ -36,6 +36,8 @@ from .errors import ReviewError
 
 _SPAWN = multiprocessing.get_context("spawn")
 _STARTUP_LIMIT_SECONDS = 120.0
+_MAX_STARTUP_FAILURES = 3
+"""一度でも起動できた後に、続けて許す起動失敗の回数。"""
 _COPIES_PER_TILE_TYPE = 4
 
 
@@ -149,6 +151,13 @@ def evaluate_decisions(
 
     上限を超えた判断はprocessごと止めて「評価なし」にし、残りを続ける。processの
     起動時間は上限に含めない。
+
+    processの起動失敗は、個々の判断の失敗と分けて扱う。
+
+    - 一度も起動できなければ、環境の問題として``ReviewError``で全体を止める。
+    - 一度でも起動できた後の失敗（作り直したprocessなど）では、済んだ評価を捨てない。
+      起動し直し、続けて``_MAX_STARTUP_FAILURES``回失敗したら増やすのをやめる。動く
+      processがなくなれば、残りを``worker_failed``（``startup_failed``）にする。
     """
     validate_max_workers(workers)
     if not 0 < time_limit_seconds <= 3600:
@@ -162,6 +171,8 @@ def evaluate_decisions(
     queue = deque(index for index in range(len(decisions)) if index not in outcomes)
     total, skipped = len(queue), len(outcomes)
     pool = [_Worker(spec.factory) for _ in range(min(workers, total))]
+    started = False
+    startup_failures = 0
 
     def finish(worker: _Worker, outcome: PolicyOutcome) -> None:
         outcomes[worker.index] = outcome
@@ -172,11 +183,28 @@ def evaluate_decisions(
     def replace(worker: _Worker) -> None:
         worker.stop()
         pool.remove(worker)
-        if queue:
+        if queue and startup_failures < _MAX_STARTUP_FAILURES:
             pool.append(_Worker(spec.factory))
+
+    def startup_failed(worker: _Worker) -> None:
+        nonlocal startup_failures
+        startup_failures += 1
+        if started:
+            replace(worker)
+        else:
+            worker.stop()
+            pool.remove(worker)
 
     try:
         while len(outcomes) < len(decisions):
+            if not pool:
+                if not started:
+                    raise ReviewError("評価用のprocessを起動できません")
+                for index in queue:
+                    outcomes[index] = PolicyOutcome(
+                        reason="worker_failed", detail="startup_failed"
+                    )
+                break
             for worker in list(pool):
                 if worker.ready and worker.index is None and queue:
                     index = queue.popleft()
@@ -199,14 +227,14 @@ def evaluate_decisions(
                         message = worker.connection.recv()
                     except EOFError, OSError:
                         if not worker.ready:
-                            raise ReviewError(
-                                "評価用のprocessを起動できません"
-                            ) from None
+                            startup_failed(worker)
+                            continue
                         finish(worker, PolicyOutcome(reason="worker_failed"))
                         replace(worker)
                         continue
                     if not worker.ready:
-                        worker.ready = True
+                        worker.ready = started = True
+                        startup_failures = 0
                         continue
                     action, error, elapsed = message
                     if error is not None:
@@ -220,7 +248,8 @@ def evaluate_decisions(
                     finish(worker, outcome)
                 elif time.monotonic() >= worker.deadline:
                     if not worker.ready:
-                        raise ReviewError("評価用のprocessが時間内に起動しません")
+                        startup_failed(worker)
+                        continue
                     finish(worker, PolicyOutcome(reason="timeout"))
                     replace(worker)
     finally:

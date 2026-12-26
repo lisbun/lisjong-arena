@@ -4,23 +4,29 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from _riichilab_review_fixtures import (
     GAME_ID,
     NAMES,
     RUNTIME,
+    STARTS_ENV,
     ExitOnPassPolicy,
     FakeTransport,
+    NotAnActionPolicy,
+    OtherSeatPolicy,
     RaiseOnPassPolicy,
     SleepOnPassPolicy,
     broken_factory,
     catalog,
+    flaky_start_factory,
     game_info,
     info_bytes,
     log_bytes,
@@ -159,13 +165,12 @@ class SourceTest(unittest.TestCase):
         self.assertTrue(by_id.name_confirmed_by_log)
         by_name = resolve_subject(info=info, log_names=None, player_name=NAMES[2])
         self.assertEqual((by_name.seat, by_name.kind), (2, "bot"))
+        self.assertIsNone(by_name.name_confirmed_by_log)
         renamed = ("former name", *NAMES[1:])
-        self.assertIs(
-            resolve_subject(
-                info=info, log_names=renamed, player_id="human-1"
-            ).name_confirmed_by_log,
-            False,
+        former = resolve_subject(
+            info=None, log_names=renamed, player_name="former name"
         )
+        self.assertEqual((former.seat, former.player_id), (0, None))
 
         twins = game_info()["players"]
         twins[1]["bot_name"] = NAMES[0]
@@ -176,6 +181,8 @@ class SourceTest(unittest.TestCase):
             {"info": info, "log_names": NAMES, "player_name": "synthetic"},
             {"info": info, "log_names": NAMES, "player_id": "101"},
             {"info": info, "log_names": swapped, "player_id": "human-1"},
+            {"info": info, "log_names": renamed, "player_id": "human-1"},
+            {"info": info, "log_names": renamed, "player_name": NAMES[0]},
             {"info": None, "log_names": NAMES, "player_id": "human-1"},
             {"info": None, "log_names": None, "player_name": NAMES[0]},
             {"info": None, "log_names": ("x", "x", "y", "z"), "player_name": "x"},
@@ -330,8 +337,10 @@ class BuildTest(ReviewCase):
             with self.subTest(name), self.assertRaises((ReviewError, CorpusError)):
                 self.build(events, **options)
             self.assertEqual(self.reviews(), [])
-        # 牌譜を開いた対局は、記録を作れなくても除外対象に1回だけ残る。
-        self.assertEqual([row["game_id"] for row in self.excluded()], [GAME_ID])
+        # 牌譜を開いた対局は、記録を作れなくても除外対象に残る。
+        rows = self.excluded()
+        self.assertEqual({row["game_id"] for row in rows}, {GAME_ID})
+        self.assertEqual(len({row["log_sha256"] for row in rows}), len(rows))
 
     def test_output_must_be_outside_git_and_is_not_overwritten(self) -> None:
         events = server_log(normal_discard_log())
@@ -348,6 +357,13 @@ class BuildTest(ReviewCase):
             self.build(events)
         self.assertEqual(built.path.read_bytes(), before)
         self.assertEqual(len(self.excluded()), 1)
+
+        # 同じ対局でも牌譜のbyte列が違えば、除外一覧に別の行を残す。
+        with self.assertRaisesRegex(ReviewError, "上書きしません"):
+            self.build(server_log(normal_discard_log(), scores=(1, 2, 3, 4)))
+        rows = self.excluded()
+        self.assertEqual([row["game_id"] for row in rows], [GAME_ID] * 2)
+        self.assertEqual(len({row["log_sha256"] for row in rows}), 2)
 
     def test_unreadable_exclusion_list_stops_the_build(self) -> None:
         self.output.mkdir()
@@ -381,12 +397,27 @@ class FetchTest(ReviewCase):
         self.assertEqual(again.record.document["source"]["log_origin"], "saved")
         self.assertEqual(again.record.document["subject"]["kind"], "bot")
 
-    def test_failed_fetch_leaves_no_record_or_log(self) -> None:
+    def test_failed_fetch_leaves_no_record(self) -> None:
+        without_id = server_log(normal_discard_log())
+        del without_id[0]["game_uuid"]
+        other_game = server_log(
+            normal_discard_log(), game_uuid="00000000-0000-4000-8000-000000000001"
+        )
         for name, responses, error in (
             ("no info", {}, HttpTransportError),
             ("no log", {INFO_URL: info_bytes()}, HttpTransportError),
             ("bad log", {INFO_URL: info_bytes(), LOG_URL: b"x"}, CorpusError),
             ("unknown type", {INFO_URL: info_bytes(game_type="other")}, ReviewError),
+            (
+                "no game id in log",
+                {INFO_URL: info_bytes(), LOG_URL: log_bytes(without_id)},
+                ReviewError,
+            ),
+            (
+                "other game in log",
+                {INFO_URL: info_bytes(), LOG_URL: log_bytes(other_game)},
+                ReviewError,
+            ),
         ):
             with self.subTest(name):
                 self.output = self.root / name
@@ -397,7 +428,12 @@ class FetchTest(ReviewCase):
                         transport=FakeTransport(responses),
                     )
                 self.assertEqual(self.reviews(), [])
-                self.assertEqual(list(self.output.glob("logs/*")), [])
+
+        # 保存済みの牌譜も、同じ確認を通らなければ使わない。
+        with self.assertRaisesRegex(ReviewError, "game_uuid"):
+            self.output = self.root / "no game id in log"
+            self.build(game_id=GAME_ID, player_id="human-1")
+        self.assertEqual(self.reviews(), [])
 
 
 class EvaluationTest(unittest.TestCase):
@@ -422,6 +458,8 @@ class EvaluationTest(unittest.TestCase):
         for factory, limit, reason, detail in (
             (SleepOnPassPolicy, 2.0, "timeout", None),
             (RaiseOnPassPolicy, 30.0, "policy_error", "RuntimeError"),
+            (OtherSeatPolicy, 30.0, "policy_error", "PolicyActionValidationError"),
+            (NotAnActionPolicy, 30.0, "policy_error", "PolicyActionValidationError"),
             (ExitOnPassPolicy, 30.0, "worker_failed", None),
         ):
             with self.subTest(reason=reason):
@@ -444,6 +482,34 @@ class EvaluationTest(unittest.TestCase):
                 time_limit_seconds=30.0,
                 workers=2,
             )
+
+    def test_restart_failure_keeps_finished_evaluations(self) -> None:
+        """1件目の時間切れの後、作り直したprocessが起動に失敗する。"""
+        passable, discard = self.decisions()
+        first = discard.legal_actions[0]
+        for name, plan, expected in (
+            ("recovers", "oxxo", [(first, None), (None, None), (first, None)]),
+            (
+                "never recovers",
+                "oxxx",
+                [(first, None), (None, None), (None, "startup_failed")],
+            ),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                starts = {STARTS_ENV: f"{directory}|{plan}"}
+                with mock.patch.dict(os.environ, starts):
+                    outcomes = evaluate_decisions(
+                        catalog(flaky_start_factory)[STABLE_POLICY],
+                        [discard, passable, discard],
+                        time_limit_seconds=2.0,
+                        workers=1,
+                    )
+                self.assertEqual(
+                    [(outcome.action, outcome.detail) for outcome in outcomes],
+                    expected,
+                )
+                self.assertEqual(outcomes[1].reason, "timeout")
+                self.assertEqual(len(os.listdir(directory)), len(plan))
 
     def test_stable_policy_runs_in_the_worker(self) -> None:
         decisions = self.decisions()
@@ -501,6 +567,8 @@ class RecordTest(ReviewCase):
             "leaked field": change(("decisions", 0, "other_hands"), []),
             "action range": change(("decisions", 0, "actual_action_index"), 99),
             "agreement": change(("decisions", 0, "policy_choice", "agreement"), other),
+            "implicit pass": change(("decisions", 0, "actual_is_implicit_pass"), True),
+            "name mismatch": change(("subject", "name_confirmed_by_log"), False),
             "ukeire": change(
                 ("decisions", 0, "efficiency", "discards", 0, "ukeire_count"), 999
             ),

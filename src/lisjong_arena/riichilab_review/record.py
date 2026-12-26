@@ -16,7 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from lisjong.policy_contract import DiscardAction, InternalAction, PolicyInput, Seat
+from lisjong.policy_contract import (
+    DiscardAction,
+    InternalAction,
+    PassAction,
+    PolicyInput,
+    Seat,
+)
 
 from lisjong_arena._artifact_io import (
     ArtifactValidationError,
@@ -266,7 +272,10 @@ def _parse_decision(
             f"{context}.actual_action_index",
         )
     ]
-    expect_bool(raw["actual_is_implicit_pass"], f"{context}.actual_is_implicit_pass")
+    if expect_bool(
+        raw["actual_is_implicit_pass"], f"{context}.actual_is_implicit_pass"
+    ) and not isinstance(actual, PassAction):
+        raise ReviewError(f"{context}.actual_is_implicit_pass is not a pass")
     _check_efficiency(raw["efficiency"], legal_actions, f"{context}.efficiency")
     return ReviewDecision(
         round_index=_index(raw["round_index"], round_count, f"{context}.round_index"),
@@ -402,14 +411,13 @@ def _check_metadata(document: dict[str, Any]) -> tuple[Seat, int]:
     seat = Seat(_index(subject["seat"], _SEAT_COUNT, "subject.seat"))
     for key in ("display_name", "kind", "player_id"):
         _optional(expect_str, subject[key], f"subject.{key}")
-    _optional(
-        expect_bool, subject["name_confirmed_by_log"], "subject.name_confirmed_by_log"
-    )
+    confirmed = subject["name_confirmed_by_log"]
+    if confirmed is not None and confirmed is not True:
+        raise ReviewError("subject.name_confirmed_by_log must be true or null")
 
     source = expect_object(
         document["source"],
         {
-            "game_id_in_log",
             "license",
             "log_byte_count",
             "log_origin",
@@ -418,7 +426,6 @@ def _check_metadata(document: dict[str, Any]) -> tuple[Seat, int]:
         },
         "source",
     )
-    expect_bool(source["game_id_in_log"], "source.game_id_in_log")
     expect_int(source["log_byte_count"], "source.log_byte_count")
     expect_str(source["log_origin"], "source.log_origin")
     expect_str(source["log_sha256"], "source.log_sha256")
