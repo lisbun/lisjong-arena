@@ -235,6 +235,12 @@ class SeatTable:
             _take(self._hand, [added])
             self._drawn = None
 
+    def own_tiles(self) -> tuple[tuple[Tile, ...], tuple[PublicMeld, ...]]:
+        """自分の手の内（ツモった牌を含む）と副露。"""
+        if not self._started:
+            raise _stop("no hand outside a round")
+        return tuple(self._hand.elements()), tuple(self._melds[self._seat])
+
     def require_same(self, observed: PolicyInput) -> None:
         """渡した行から分かる状態が、復元した観測と同じこと。"""
         table = observed.round

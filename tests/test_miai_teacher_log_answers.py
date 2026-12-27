@@ -2,6 +2,7 @@
 
 import json
 import math
+import random
 import unittest
 from collections import Counter
 from unittest import mock
@@ -10,6 +11,9 @@ from _miai_teacher_log_fixtures import (
     MODE,
     FakeLogTeacher,
     candidates,
+    encode,
+    environment_waits,
+    kan_log,
     play,
     riichi_log,
     script_of,
@@ -27,8 +31,14 @@ from _riichilab_source_pilot_fixtures import (
     start_kyoku,
     tsumo,
 )
-from lisjong.action_vocabulary import decode_action
-from lisjong.policy_contract import DiscardAction, RiichiAction
+from lisjong.action_vocabulary import decode_action, encode_action
+from lisjong.policy_contract import (
+    DiscardAction,
+    MeldKind,
+    PublicMeld,
+    RiichiAction,
+    Seat,
+)
 
 from lisjong_arena.miai_teacher import log_answers
 from lisjong_arena.miai_teacher.errors import TeacherStop
@@ -37,9 +47,12 @@ from lisjong_arena.miai_teacher.log_answers import (
     analyzing,
     ask_seat,
     prepare_game,
+    require_recorded,
 )
 from lisjong_arena.miai_teacher.log_stream import SeatTable, seat_lines
+from lisjong_arena.miai_teacher.riichi_waits import living_declarations, shape_waits
 from lisjong_arena.miai_teacher.seat import require_same_replies
+from lisjong_arena.riichienv.adapter.tile_conversion import tile_from_mjai
 from lisjong_arena.riichilab_source_pilot import materialization
 
 LIMITS = {"start_seconds": 1.0, "reply_seconds": 1.0}
@@ -125,9 +138,11 @@ class WholeGameTest(unittest.TestCase):
             {
                 "chosen",
                 "declarations",
+                "line",
                 "prefix_event_index",
                 "probabilities",
                 "round_ordinal",
+                "supplied",
             },
         )
         for item, answer in zip(record["answers"], found.answers, strict=True):
@@ -360,6 +375,405 @@ class RiichiTest(unittest.TestCase):
             with self.subTest(name), self.assertRaises(TeacherStop) as caught:
                 ask(script, order=tile_first(first), change=change)
             self.assertEqual(caught.exception.context["situation"], "own_reach")
+
+
+def tiles_of(names: str) -> tuple:
+    return tuple(map(tile_from_mjai, names.split()))
+
+
+def ankan_of(names: str) -> PublicMeld:
+    return PublicMeld(MeldKind.ANKAN, tiles_of(names), None, None)
+
+
+class LivingDeclarationsTest(unittest.TestCase):
+    """待ちの残る宣言牌の計算。"""
+
+    def living(self, hand: str, declared: str, *kans: str) -> set[str]:
+        tiles = tiles_of(hand)
+        found = living_declarations(
+            tiles,
+            tuple(map(ankan_of, kans)),
+            [
+                DiscardAction(Seat(0), t, False)
+                for t in dict.fromkeys(tiles_of(declared))
+            ],
+        )
+        return {encode(action)["pai"] for action in found}
+
+    def test_only_the_own_hand_and_kans_use_a_wait_up(self):
+        base = "1m 2m 3m 7m 8m 9m E E "
+        cases = {
+            "4p in the kan": (base + "3p 5p N", "N", ["4p 4p 4p 4p"], set()),
+            "a red five": (base + "4p 6p N", "N", ["5pr 5p 5p 5p"], set()),
+            "one of two waits": (base + "4p 5p N", "N", ["3p 3p 3p 3p"], {"N"}),
+            "another kan": (base + "3p 5p N", "N", ["S S S S"], {"N"}),
+            "one of two tiles": (
+                base + "3p 5p 6p",
+                "3p 6p",
+                ["4p 4p 4p 4p"],
+                {"3p"},
+            ),
+            # 切る牌は数えない：4pを切れば手に残るのは3枚
+            "the thrown copy": (
+                "1m 1m 1m 1m 2m 3m 7m 8m 9m E E E N N",
+                "1m",
+                [],
+                {"1m"},
+            ),
+            # 手の内と暗槓の合計：7m単騎に見えて、7mは手の内で4枚
+            "hand alone": (
+                "7m 7m 7m 7m 1p 2p 3p 4p 5p 6p 7p 8p 9p N",
+                "N 7m",
+                [],
+                {"7m"},
+            ),
+        }
+        for name, (hand, declared, kans, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.living(hand, declared, *kans), expected)
+
+    def test_what_cannot_be_counted_stops(self):
+        base = "1m 2m 3m 7m 8m 9m E E 3p 5p "
+        pon = PublicMeld(MeldKind.PON, tiles_of("4p 4p 4p"), Seat(1), tiles_of("4p")[0])
+        tile = [DiscardAction(Seat(0), tiles_of("N")[0], False)]
+        cases = {
+            "an open hand": (base + "N", (pon,), tile),
+            "13 tiles": (base, (ankan_of("4p 4p 4p 4p"),), tile),
+            "five copies": (base + "4p", (ankan_of("4p 4p 4p 4p"),), tile),
+            "a tile not held": (base + "S", (ankan_of("4p 4p 4p 4p"),), tile),
+            "no wait": (
+                "1m 2m 3m 7m 8m 9m E E 3p 6p N",
+                (ankan_of("4p 4p 4p 4p"),),
+                tile,
+            ),
+        }
+        for name, (hand, melds, declared) in cases.items():
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(TeacherStop, "waits_unknown"),
+            ):
+                living_declarations(tiles_of(hand), melds, declared)
+
+    def test_the_shapes_agree_with_the_environment(self):
+        """RiichiEnvは5枚目を待ちに数えるかを約束しないので、持てる牌だけで比べる。"""
+        rng, ready = random.Random(5), 0
+        pool = [kind for kind in (*range(9), 27, 28) for _ in range(4)]
+        for size in (13, 10, 7, 4):
+            for _ in range(700):
+                held = Counter(rng.sample(pool, size))
+                counts = [held[kind] for kind in range(34)]
+                theirs = environment_waits(held)
+                ours = {kind for kind in shape_waits(counts) if held[kind] < 4}
+                self.assertEqual(ours, {k for k in theirs if held[k] < 4}, counts)
+                ready += bool(ours)
+        self.assertGreater(ready, 300)
+
+
+class UsedUpRiichiTest(unittest.TestCase):
+    """待ちを使い切った宣言牌を、教師が挙げない局面。"""
+
+    NONE = ("N", True, False)
+
+    def riichi_step(self, script):
+        return next(
+            s
+            for s in script.steps
+            if s.declarations and len(s.decision.decision.legal_actions) < 13
+        )
+
+    def answer(self, log, order=None, change=lambda *_: None):
+        """暗槓の後の手番の答え。その前の手番（和了・暗槓できる）は並べ替えない。"""
+        script = script_of(log)
+        step = self.riichi_step(script)
+
+        def ordered(now, found):
+            if now is step and order is not None:
+                found.sort(key=lambda a: (a["type"], a.get("pai")) != order)
+                assert (found[0]["type"], found[0]["pai"]) == order, found
+            return found
+
+        def changed(now, answer):
+            if now is step:
+                change(answer)
+
+        found = ask(script, order=ordered, change=changed)
+        at = step.decision.prefix_event_index
+        [answer] = [a for a in found.answers if a.prefix_event_index == at]
+        self.recorded(found)
+        return step, answer, found
+
+    def recorded(self, found, change=lambda _: None):
+        document = json.loads(
+            json.dumps(found.to_document(game_id="g", teacher="d" * 64))
+        )
+        change(document["answers"])
+        require_recorded(found.seat, document["answers"], found.transcript)
+
+    def names(self, actions):
+        return [encode(action)["pai"] for action in actions]
+
+    def test_every_tile_is_left_out(self):
+        for declared in (False, True):  # 牌譜がここで立直しても、教師は答えない
+            log = kan_log("N", ("N", True, declared), ("N", True, False))
+            step, answer, _ = self.answer(log)
+            with self.subTest(declared=declared):
+                self.assertEqual(self.names(answer.supplied), ["N"])
+                self.assertEqual([p for _, p in answer.declarations], [0.0])
+                shares = dict(answer.probabilities)
+                self.assertEqual(shares[RiichiAction(Seat(0))], 0.0)
+                self.assertAlmostEqual(math.fsum(shares.values()), 1, 12)
+                self.assertEqual(set(shares), set(step.decision.decision.legal_actions))
+                self.assertIs(type(answer.chosen), DiscardAction)
+
+    def test_a_tile_never_chosen_is_not_answered_after_the_riichi(self):
+        script = script_of(kan_log("N", ("N", True, True)))
+        reply = {"type": "dahai", "actor": 0, "pai": "N", "tsumogiri": True}
+
+        def change(step, answer):
+            if step.situation is Situation.OWN_REACH:
+                answer.update(acted=True, reply=reply)
+
+        with self.assertRaisesRegex(TeacherStop, "unexpected_action"):
+            ask(script, change=change)
+
+    def test_some_tiles_are_left_out_and_the_teacher_declares(self):
+        for declared in ("3p", "6p", None):
+            tile = declared or "6p"
+            log = kan_log("6p", (tile, tile == "6p", declared is not None))
+            step, answer, _ = self.answer(log, ("reach_dahai", "3p"))
+            with self.subTest(log=declared):
+                self.assertEqual(sorted(self.names(step.declarations)), ["3p", "6p"])
+                self.assertEqual(self.names(answer.supplied), ["6p"])
+                shares = {self.names([a])[0]: p for a, p in answer.declarations}
+                self.assertGreater(shares["3p"], 0)
+                self.assertEqual(shares["6p"], 0)
+                self.assertIs(type(answer.chosen), RiichiAction)
+                riichi = dict(answer.probabilities)[RiichiAction(Seat(0))]
+                self.assertEqual(riichi, shares["3p"])
+
+    def test_the_line_after_a_partial_riichi_is_checked(self):
+        script = script_of(kan_log("6p", ("3p", False, True)))
+        step = self.riichi_step(script)
+
+        def order(now, found):
+            if now is step:
+                found.sort(key=lambda a: a["type"] != "reach_dahai")
+            return found
+
+        def change(now, answer):
+            if now.situation is Situation.OWN_REACH:
+                wrong = {"pai": "6p", "tsumogiri": True}
+                answer["reply"] = answer["reply"] | wrong
+
+        ask(script, order=order)
+        with self.assertRaisesRegex(TeacherStop, "reply_mismatch"):
+            ask(script, order=order, change=change)
+
+    def test_some_tiles_are_left_out_and_the_teacher_discards(self):
+        _, answer, _ = self.answer(kan_log("6p", ("6p", True, False)), ("dahai", "1m"))
+        self.assertEqual(self.names(answer.supplied), ["6p"])
+        self.assertIs(type(answer.chosen), DiscardAction)
+        self.assertGreater(dict(answer.probabilities)[RiichiAction(Seat(0))], 0)
+
+    @staticmethod
+    def add(pai, tsumogiri, share=0.0):
+        """教師の一覧に、立直の候補を1つ足す。"""
+
+        def change(answer):
+            listed = {"type": "reach_dahai", "actor": 0, "pai": pai}
+            answer["top_k"].append(
+                {
+                    **answer["top_k"][-1],
+                    "action_id": 900 + len(answer["top_k"]),
+                    "mjai": listed | {"tsumogiri": tsumogiri},
+                    "prob": share,
+                }
+            )
+
+        return change
+
+    def test_a_whole_list_is_taken_as_it_is(self):
+        """使い切りの形でも、教師が全部挙げれば補わない。挙げた確率0とも区別する。"""
+        for drawn in ("N", "6p"):
+            log = kan_log(drawn, (drawn, True, False))
+            _, answer, _ = self.answer(log, change=self.add(drawn, True))
+            with self.subTest(drawn):
+                self.assertEqual(answer.supplied, ())
+                shares = {self.names([a])[0]: p for a, p in answer.declarations}
+                self.assertEqual(shares[drawn], 0)
+
+    def test_every_other_difference_stops(self):
+        def drop(kind, pai=None):
+            def change(answer):
+                items = answer["top_k"]
+                gone = next(
+                    x
+                    for x in items[1:]
+                    if x["mjai"]["type"] == kind and pai in (None, x["mjai"]["pai"])
+                )
+                items.remove(gone)
+                items[0]["prob"] += gone["prob"]
+
+            return change
+
+        def both(*changes):
+            def change(answer):
+                for one in changes:
+                    one(answer)
+
+            return change
+
+        all_left, some_left = ("N", ("N", True, False)), ("6p", ("6p", True, False))
+        alive = {"kan": "S S S S"}
+        cases = {
+            "a living tile is missing": (some_left, {}, drop("reach_dahai", "3p")),
+            "only the used-up tile": (
+                some_left,
+                {},
+                both(drop("reach_dahai", "3p"), self.add("6p", True)),
+            ),
+            "a living riichi is missing": (all_left, alive, drop("reach_dahai")),
+            "a discard is missing too": (all_left, {}, drop("dahai", "2m")),
+            "a tile that is not legal": (all_left, {}, self.add("1m", False)),
+            "the used-up tile from the hand": (all_left, {}, self.add("N", False)),
+            "a living tile twice": (some_left, {}, self.add("3p", False)),
+            "a wrong sum": (all_left, {}, lambda a: a["top_k"][0].update(prob=0.9)),
+            "a negative share": (
+                all_left,
+                {},
+                lambda a: a["top_k"][-1].update(prob=-1),
+            ),
+            "another reply": (
+                all_left,
+                {},
+                lambda a: a.update(reply=a["top_k"][1]["mjai"]),
+            ),
+        }
+        for name, ((drawn, turn), more, change) in cases.items():
+            with self.subTest(name), self.assertRaises(TeacherStop) as caught:
+                self.answer(kan_log(drawn, turn, **more), change=change)
+            self.assertNotEqual(caught.exception.reason, "waits_unknown")
+
+    def test_copies_outside_the_own_hand_do_not_excuse(self):
+        """4pを自分で3枚・他家が1枚。公開牌で残り0でも、教師が挙げなければ止まる。"""
+        hand = "1m 2m 3m 7m 8m 9m 3p 5p 4p 4p".split()
+
+        def drop(answer):
+            listed = answer["top_k"]
+            kept = [x for x in listed if x["mjai"]["type"] != "reach_dahai"]
+            lost = math.fsum(x["prob"] for x in listed) - math.fsum(
+                x["prob"] for x in kept
+            )
+            kept[0]["prob"] += lost
+            answer.update(
+                top_k=kept, reply=kept[0]["mjai"], chosen_action=kept[0]["action_id"]
+            )
+
+        for more in ({"river": "4p"}, {"dora": "4p"}):
+            log = kan_log(
+                "N", *[("N", True, False)] * 2, kan="S S S S", hand=hand, **more
+            )
+            script = script_of(log)
+            turns = [s for s in script.steps if s.declarations]
+            ask(script)
+            last = turns[-1]
+
+            def change(step, answer, last=last):
+                if step is last:
+                    drop(answer)
+
+            with (
+                self.subTest(more),
+                self.assertRaisesRegex(TeacherStop, "action_mismatch"),
+            ):
+                ask(script, change=change)
+
+    def test_a_changed_record_is_found(self):
+        def answers(log, first):
+            found = self.answer(log, first)[2]
+            at = [n for n, a in enumerate(found.answers) if a.supplied][-1]
+            return found, at
+
+        some, at = answers(kan_log("6p", ("6p", True, False)), ("reach_dahai", "3p"))
+        every, last = answers(kan_log("N", ("N", True, False)), None)
+        living = encode_action(some.answers[at].declarations[0][0])
+        gone = encode_action(some.answers[at].supplied[0])
+        if living == gone:
+            living = encode_action(some.answers[at].declarations[1][0])
+
+        def edit(index, **fields):
+            return lambda listed: listed[index].update(fields)
+
+        def riichi(index, share):
+            def change(listed):
+                for pair in listed[index]["probabilities"]:
+                    if type(decode_action(pair[0], Seat(0))) is RiichiAction:
+                        pair[1] = share
+
+            return change
+
+        share = some.answers[at].probabilities
+        share = next(p for a, p in share if type(a) is RiichiAction)
+        cases = {
+            "no mark": (some, edit(at, supplied=[])),
+            "the mark on the living tile": (some, edit(at, supplied=[living])),
+            "both marked": (some, edit(at, supplied=[living, gone])),
+            "marked twice": (some, edit(at, supplied=[gone, gone])),
+            "a share for the supplied": (
+                some,
+                edit(at, declarations=[[living, share], [gone, 0.01]]),
+            ),
+            "another share": (some, riichi(at, share / 2)),
+            "without the tile": (every, edit(last, declarations=[], supplied=[])),
+            "a share where there was none": (every, riichi(last, 0.1)),
+            "another line": (some, edit(at, line=0)),
+        }
+        for name, (found, change) in cases.items():
+            with self.subTest(name), self.assertRaises(TeacherStop):
+                self.recorded(found, change)
+
+    def test_a_mark_where_a_wait_is_left_is_found(self):
+        """記録と生の答えが揃って書き換わっても、待ちの計算し直しで分かる。"""
+        found = ask(script_of(riichi_log("5p", "5pr", ("5p", False, False))))
+        document = json.loads(json.dumps(found.to_document(game_id="g", teacher="t")))
+        [answer] = document["answers"]
+        lost = answer["declarations"][0][0]
+        lines = [list(pair) for pair in found.transcript]
+        raw = json.loads(lines[answer["line"]][1])
+        name = encode(decode_action(lost, Seat(0)))
+        kept = [
+            x
+            for x in raw["top_k"]
+            if (x["mjai"]["type"], x["mjai"].get("pai"), x["mjai"].get("tsumogiri"))
+            != ("reach_dahai", name["pai"], name["tsumogiri"])
+        ]
+        lines[answer["line"]][1] = json.dumps(raw | {"top_k": kept})
+        total = math.fsum(x["prob"] for x in kept)
+        shares = [x["prob"] / total for x in kept if x["mjai"]["type"] == "reach_dahai"]
+        ids = {i: 0.0 for i, _ in answer["declarations"]}
+        for x in kept:
+            if x["mjai"]["type"] == "reach_dahai":
+                action = DiscardAction(
+                    Seat(0), tile_from_mjai(x["mjai"]["pai"]), x["mjai"]["tsumogiri"]
+                )
+                ids[encode_action(action)] = x["prob"] / total
+        answer.update(declarations=[list(x) for x in ids.items()], supplied=[lost])
+        for pair in answer["probabilities"]:
+            if type(decode_action(pair[0], Seat(0))) is RiichiAction:
+                pair[1] = math.fsum(shares)
+        with self.assertRaisesRegex(TeacherStop, "has a wait that is left"):
+            require_recorded(0, document["answers"], lines)
+
+    def test_a_stop_says_where_and_what(self):
+        with self.assertRaises(TeacherStop) as caught:
+            self.answer(kan_log("N", ("N", True, False)), change=self.add("1m", False))
+        context = caught.exception.context
+        self.assertEqual(context["situation"], "choice")
+        self.assertIn("reach_dahai", context["answer"])
+        self.assertGreater(len(context["legal"]), 2)
+        self.assertEqual(len(context["declarations"]), 1)
+        self.assertEqual(json.loads(json.dumps(context)), context)
+        self.assertNotIn("reach_dahai", str(caught.exception))
 
 
 class WrongAnswerTest(unittest.TestCase):
