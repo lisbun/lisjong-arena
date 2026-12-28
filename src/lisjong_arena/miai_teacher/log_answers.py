@@ -7,7 +7,8 @@ SeatScript -> ask_seat（``--analyze`` のbotへ1行ずつ） -> 検査 -> SeatA
 
 - どの行で何を答えるべきかは、復元した状態とイベントだけで決める。botの答え方からは決めない。
 - 答えが牌譜と違っても、次の行は牌譜どおりに渡す。
-- 検査に1つでも外れたら ``TeacherStop`` で止める。飛ばしたり、置き換えたりしない。
+- 検査に1つでも外れたら ``TeacherStop`` で止める。飛ばしたり、置き換えたりしない。例外は、待ちを
+  自分で使い切った立直の宣言牌だけ（``riichi_waits``）。欠けた宣言牌に確率0を補い、印を残す。
 - 記録するのは、判断の位置・選んだ手・候補ごとの確率だけ。特徴や学習用のラベルは持たない。
 """
 
@@ -20,7 +21,11 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from hashlib import sha256
 
-from lisjong.action_vocabulary import ACTION_VOCABULARY_VERSION, encode_action
+from lisjong.action_vocabulary import (
+    ACTION_VOCABULARY_VERSION,
+    decode_action,
+    encode_action,
+)
 from lisjong.policy_contract import (
     AnkanAction,
     ChiAction,
@@ -55,9 +60,10 @@ from lisjong_arena.riichilab_source_pilot.materialization import (
 from .errors import TeacherStop
 from .log_stream import SeatLine, SeatTable, seat_lines
 from .mjai_replies import KYUUSHU_REASON, parse_reply
+from .riichi_waits import living_declarations
 from .sandbox import ExternalBot
 
-SCHEMA = "arena-miai-teacher-log-answers-v1"
+SCHEMA = "arena-miai-teacher-log-answers-v2"
 ANALYZE = ("--analyze", "--top-k", "256")
 """256は、1席が持ち得る手の数より多い。一覧は途中で切れない。"""
 PROBABILITY_TOLERANCE = 1e-4
@@ -354,6 +360,22 @@ def _require_same(
         raise TeacherStop("action_mismatch", f"the bot lists {what} that is not legal")
 
 
+def _left_out(step: Step, tiles: Sequence[DiscardAction]) -> tuple[DiscardAction, ...]:
+    """教師が挙げなくてよい宣言牌。挙げた牌が、待ちの残る宣言牌と過不足なく同じ時だけ返す。
+
+    それ以外は空を返すので、続く合法手との比較で止まる。
+    """
+    legal = step.declarations
+    if len(set(tiles)) != len(tiles) or set(tiles) == set(legal):
+        return ()
+    observed = step.decision.decision.input
+    own = observed.players[int(observed.self_seat)]
+    living = living_declarations(observed.own_hand.concealed_tiles, own.melds, legal)
+    if set(tiles) != set(living):
+        return ()
+    return tuple(action for action in legal if action not in set(living))
+
+
 @dataclass(frozen=True, slots=True)
 class TeacherAnswer:
     """選ぶ余地のある判断1つの答え。"""
@@ -365,7 +387,11 @@ class TeacherAnswer:
     probabilities: tuple[tuple[InternalAction, float], ...]
     """合法手の順。立直は1つにまとめ、合計は1。"""
     declarations: tuple[tuple[DiscardAction, float], ...]
-    """宣言牌ごとの、立直の確率の内訳。"""
+    """宣言牌ごとの、立直の確率の内訳。合法な宣言牌の全部で、``supplied`` は0。"""
+    supplied: tuple[DiscardAction, ...]
+    """教師が挙げなかったので、0を補った宣言牌。教師が挙げた確率0とは区別する。"""
+    line: int
+    """答えた行の、``SeatAnswers.transcript`` での番号。"""
 
 
 class SeatCheck:
@@ -375,11 +401,13 @@ class SeatCheck:
         self._seat = seat
         self._pending: tuple[int, dict] | None = None
         """教師が直前の判断で立直を選んだ時の、手の番号と宣言牌。"""
+        self._line = -1
         self.answers: list[TeacherAnswer] = []
         self.optional: Counter[str] = Counter()
         """答えてもよい行で、実際に答えた件数。"""
 
     def take(self, step: Step, line: bytes) -> None:
+        self._line += 1
         found = parse_analysis(line)
         if step.situation is Situation.SILENT:
             # ドラの公開などが宣言との間に入っても、覚えた宣言牌は消えない
@@ -466,13 +494,16 @@ class SeatCheck:
                 raise _malformed("a riichi without its tile")
             listed.append(taken)
             merged[taken] = share
-        if tiles:
+        first = self._first(found)
+        # ここまでは教師の生の答えだけの検査。補うのは、合法手と比べる時だけ
+        supplied = _left_out(step, tiles)
+        declared |= dict.fromkeys(supplied, 0.0)
+        if declared:
             riichi = RiichiAction(Seat(self._seat))
             listed.append(riichi)
             merged[riichi] = math.fsum(declared.values())
         _require_same(listed, observed.legal_actions, "an action")
-        _require_same(tiles, step.declarations, "a declaration tile")
-        first = self._first(found)
+        _require_same([*tiles, *supplied], step.declarations, "a declaration tile")
         if step.situation is Situation.SINGLE:
             return
         self.answers.append(
@@ -482,6 +513,8 @@ class SeatCheck:
                 self._read(first, observed.input),
                 tuple((action, merged[action]) for action in observed.legal_actions),
                 tuple((action, declared[action]) for action in step.declarations),
+                supplied,
+                self._line,
             )
         )
 
@@ -528,9 +561,11 @@ class SeatAnswers:
                 {
                     "chosen": encode_action(item.chosen),
                     "declarations": _shares(item.declarations),
+                    "line": item.line,
                     "prefix_event_index": item.prefix_event_index,
                     "probabilities": _shares(item.probabilities),
                     "round_ordinal": item.round_ordinal,
+                    "supplied": [encode_action(action) for action in item.supplied],
                 }
                 for item in self.answers
             ],
@@ -545,6 +580,67 @@ class SeatAnswers:
 
 def _shares(items: Sequence[tuple[InternalAction, float]]) -> list[list]:
     return [[encode_action(action), share] for action, share in items]
+
+
+def require_recorded(
+    seat: int,
+    answers: Sequence[Mapping],
+    transcript: Sequence[Sequence[str]],
+) -> None:
+    """記録した答えの宣言牌・確率・補った印を、渡した行と生の答えから作り直して比べる。
+
+    ``answers`` は ``to_document`` の答え。牌譜は要らない。待ちは、渡した行だけから組み立てた
+    手牌で計算し直す。
+
+    合法な宣言牌の全部が記録にあるかは、ここでは分からない。補った牌を印ごと失った記録は通る
+    ので、読む側が、復元した判断から ``legal_declarations`` で求めた全部と比べる。
+    """
+
+    def stop(detail: str) -> TeacherStop:
+        return TeacherStop("record_mismatch", detail)
+
+    by_line = {answer["line"]: answer for answer in answers}
+    if len(by_line) != len(answers) or list(by_line) != sorted(by_line):
+        raise stop("the lines of the answers are not in order")
+    table = SeatTable(seat)
+    for index, (text, raw) in enumerate(transcript):
+        table.apply(text)
+        answer = by_line.pop(index, None)
+        if answer is None:
+            continue
+        found = parse_analysis(raw.encode("utf-8"))
+        total = math.fsum(found.probabilities)
+        listed = {
+            encode_action(_declared_tile(action, seat)): share / total
+            for action, share in zip(found.actions, found.probabilities, strict=True)
+            if action.get("type") == "reach_dahai"
+        }
+        shares = dict(map(tuple, answer["declarations"]))
+        taken = dict(map(tuple, answer["probabilities"]))
+        if len(shares) != len(answer["declarations"]) or len(taken) != len(
+            answer["probabilities"]
+        ):
+            raise stop("an action is recorded twice")
+        supplied = answer["supplied"]
+        if len(set(supplied)) != len(supplied) or listed.keys() & set(supplied):
+            raise stop("a tile that the bot listed is marked as supplied")
+        if shares != listed | dict.fromkeys(supplied, 0.0):
+            raise stop("the declaration tiles are not those of the answer")
+        riichi = taken.get(encode_action(RiichiAction(Seat(seat))))
+        if riichi != (math.fsum(shares.values()) if shares else None):
+            raise stop("the share of the riichi is not that of its tiles")
+        if supplied:
+            legal = [decode_action(i, Seat(seat)) for i in shares]
+            living = living_declarations(*table.own_tiles(), legal)
+            if listed.keys() != {encode_action(action) for action in living}:
+                raise stop("a supplied tile has a wait that is left")
+    if by_line:
+        raise stop("an answer without its line")
+
+
+def _declared_tile(action: Mapping, seat: int) -> DiscardAction:
+    value = parse_reply(json.dumps(_discard(action)), seat)
+    return DiscardAction(Seat(seat), tile_from_mjai(value["pai"]), value["tsumogiri"])
 
 
 def ask_seat(
@@ -565,14 +661,17 @@ def ask_seat(
         check()
         seconds = reply_seconds if index else start_seconds
         text = step.line.text
-        raw = bot.exchange(text.encode("ascii"), time.monotonic() + seconds)
+        raw = None
         try:
+            raw = bot.exchange(text.encode("ascii"), time.monotonic() + seconds)
             checked.take(step, raw)
         except TeacherStop as error:
             context = {
                 "event_index": step.line.event_index,
+                "line": index,
                 "seat": script.seat,
                 "situation": step.situation.value,
+                **_compared(step, raw),
             }
             raise TeacherStop(
                 error.reason, error.detail, **error.context, **context
@@ -584,6 +683,16 @@ def ask_seat(
         tuple(sorted(checked.optional.items())),
         tuple(transcript),
     )
+
+
+def _compared(step: Step, raw: bytes | None) -> dict[str, object]:
+    """止まった行の合法手と、教師の生の答え。手元の記録にだけ残し、公開しない。"""
+    legal = step.decision.decision.legal_actions if step.decision else ()
+    return {
+        "legal": [encode_action(action) for action in legal],
+        "declarations": [encode_action(action) for action in step.declarations],
+        "answer": None if raw is None else raw.decode("utf-8", "replace"),
+    }
 
 
 __all__ = [
@@ -602,4 +711,5 @@ __all__ = [
     "legal_declarations",
     "parse_analysis",
     "prepare_game",
+    "require_recorded",
 ]
