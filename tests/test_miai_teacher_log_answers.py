@@ -719,6 +719,16 @@ class UsedUpRiichiTest(unittest.TestCase):
             "the mark on the living tile": (some, edit(at, supplied=[living])),
             "both marked": (some, edit(at, supplied=[living, gone])),
             "marked twice": (some, edit(at, supplied=[gone, gone])),
+            "the supplied tile twice": (
+                some,
+                edit(at, declarations=[[living, share], [gone, 0.0], [gone, 0.0]]),
+            ),
+            "an action twice": (
+                some,
+                lambda listed: listed[at]["probabilities"].append(
+                    listed[at]["probabilities"][0]
+                ),
+            ),
             "a share for the supplied": (
                 some,
                 edit(at, declarations=[[living, share], [gone, 0.01]]),
@@ -731,6 +741,8 @@ class UsedUpRiichiTest(unittest.TestCase):
         for name, (found, change) in cases.items():
             with self.subTest(name), self.assertRaises(TeacherStop):
                 self.recorded(found, change)
+        # ここの限界。宣言牌の全部は、読む側が復元した判断と比べる
+        self.recorded(some, edit(at, declarations=[[living, share]], supplied=[]))
 
     def test_a_mark_where_a_wait_is_left_is_found(self):
         """記録と生の答えが揃って書き換わっても、待ちの計算し直しで分かる。"""

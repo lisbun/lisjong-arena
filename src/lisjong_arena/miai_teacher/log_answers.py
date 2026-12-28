@@ -591,6 +591,9 @@ def require_recorded(
 
     ``answers`` は ``to_document`` の答え。牌譜は要らない。待ちは、渡した行だけから組み立てた
     手牌で計算し直す。
+
+    合法な宣言牌の全部が記録にあるかは、ここでは分からない。補った牌を印ごと失った記録は通る
+    ので、読む側が、復元した判断から ``legal_declarations`` で求めた全部と比べる。
     """
 
     def stop(detail: str) -> TeacherStop:
@@ -613,14 +616,17 @@ def require_recorded(
             if action.get("type") == "reach_dahai"
         }
         shares = dict(map(tuple, answer["declarations"]))
+        taken = dict(map(tuple, answer["probabilities"]))
+        if len(shares) != len(answer["declarations"]) or len(taken) != len(
+            answer["probabilities"]
+        ):
+            raise stop("an action is recorded twice")
         supplied = answer["supplied"]
         if len(set(supplied)) != len(supplied) or listed.keys() & set(supplied):
             raise stop("a tile that the bot listed is marked as supplied")
         if shares != listed | dict.fromkeys(supplied, 0.0):
             raise stop("the declaration tiles are not those of the answer")
-        riichi = dict(map(tuple, answer["probabilities"])).get(
-            encode_action(RiichiAction(Seat(seat)))
-        )
+        riichi = taken.get(encode_action(RiichiAction(Seat(seat))))
         if riichi != (math.fsum(shares.values()) if shares else None):
             raise stop("the share of the riichi is not that of its tiles")
         if supplied:
