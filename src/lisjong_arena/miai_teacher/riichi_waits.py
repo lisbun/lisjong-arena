@@ -11,9 +11,11 @@ from collections.abc import Iterable, Sequence
 from functools import lru_cache
 
 from lisjong.policy_contract import (
+    DecisionContext,
     DiscardAction,
     MeldKind,
     PublicMeld,
+    RiichiAction,
     Tile,
     TileCategory,
 )
@@ -112,4 +114,27 @@ def living_declarations(
     return tuple(found)
 
 
-__all__ = ["living_declarations", "shape_waits"]
+def hand_declarations(decision: DecisionContext) -> tuple[DiscardAction, ...]:
+    """立直できる手番の、宣言牌になる打牌。立直できなければ空。
+
+    自席の手牌だけで求める。切ると聴牌で、自分で使い切っていない待ちが残るもの。
+    """
+    legal = decision.legal_actions
+    if not any(type(action) is RiichiAction for action in legal):
+        return ()
+    tiles = decision.input.own_hand.concealed_tiles
+    held = Counter(map(_kind, tiles))
+    ready = []
+    for action in legal:
+        if type(action) is DiscardAction:
+            left = held - Counter([_kind(action.tile)])
+            if shape_waits([left[kind] for kind in range(_KINDS)]):
+                ready.append(action)
+    melds = decision.input.players[int(decision.input.self_seat)].melds
+    found = living_declarations(tiles, melds, ready)
+    if not found:
+        raise TeacherStop("declaration_mismatch", "a riichi without a declaration tile")
+    return found
+
+
+__all__ = ["hand_declarations", "living_declarations", "shape_waits"]

@@ -241,8 +241,13 @@ class SeatTable:
             raise _stop("no hand outside a round")
         return tuple(self._hand.elements()), tuple(self._melds[self._seat])
 
-    def require_same(self, observed: PolicyInput) -> None:
-        """渡した行から分かる状態が、復元した観測と同じこと。"""
+    def require_same(
+        self, observed: PolicyInput, *, dead_wall: int = _DEAD_WALL
+    ) -> None:
+        """渡した行から分かる状態が、観測と同じこと。
+
+        ``dead_wall`` は、観測の残り牌に含まれる王牌の数。復元した観測は14、engineの観測は0。
+        """
         table = observed.round
         checks = {
             "seat": (Seat(self._seat), observed.self_seat),
@@ -252,7 +257,7 @@ class SeatTable:
             ),
             "kyotaku": (self._sticks, table.riichi_sticks),
             "dora": (tuple(self._dora), table.dora_indicators),
-            "live_wall": (self._wall + _DEAD_WALL, table.live_wall_tiles_remaining),
+            "live_wall": (self._wall + dead_wall, table.live_wall_tiles_remaining),
             "hand": (+self._hand, Counter(observed.own_hand.concealed_tiles)),
             "drawn": (self._drawn, observed.own_hand.drawn_tile),
         }

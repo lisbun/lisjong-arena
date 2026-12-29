@@ -104,6 +104,8 @@ class Step:
 class SeatScript:
     seat: int
     steps: tuple[Step, ...]
+    supplies: bool = True
+    """待ちを自分で使い切った宣言牌に、0を補うか。段階C（``own_seat``）では補わずに止める。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,8 +399,8 @@ class TeacherAnswer:
 class SeatCheck:
     """1席・1半荘の答えを、行の順に調べる。"""
 
-    def __init__(self, seat: int) -> None:
-        self._seat = seat
+    def __init__(self, seat: int, *, supplies: bool = True) -> None:
+        self._seat, self._supplies = seat, supplies
         self._pending: tuple[int, dict] | None = None
         """教師が直前の判断で立直を選んだ時の、手の番号と宣言牌。"""
         self._line = -1
@@ -496,7 +498,7 @@ class SeatCheck:
             merged[taken] = share
         first = self._first(found)
         # ここまでは教師の生の答えだけの検査。補うのは、合法手と比べる時だけ
-        supplied = _left_out(step, tiles)
+        supplied = _left_out(step, tiles) if self._supplies else ()
         declared |= dict.fromkeys(supplied, 0.0)
         if declared:
             riichi = RiichiAction(Seat(self._seat))
@@ -655,7 +657,7 @@ def ask_seat(
 
     ``check`` は1行ごとに呼び、止めるべき時に例外を上げる。
     """
-    checked = SeatCheck(script.seat)
+    checked = SeatCheck(script.seat, supplies=script.supplies)
     transcript: list[tuple[str, str]] = []
     for index, step in enumerate(script.steps):
         check()
