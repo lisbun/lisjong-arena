@@ -372,7 +372,7 @@ class SyntheticMatch(MatchState):
 
     def __init__(self, walls: Iterator[Wall], **options):
         rules = options.pop("rules", None) or stage_a_rules()
-        super().__init__(seed=0, rules=rules, **options)
+        super().__init__(seed=options.pop("seed", 0), rules=rules, **options)
         self._walls = walls
 
     def start_round(self) -> RoundState:

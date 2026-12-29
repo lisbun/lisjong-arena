@@ -20,7 +20,6 @@ read_own_hanchan -> 全部を検査して読む        comparable -> run を除�
 """
 
 import json
-import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -49,7 +48,6 @@ from lisjong_arena.heuristic_candidate_engine_aabb.kyoku_record import (
     validate_hanchan_row,
     verify_schedule,
 )
-from lisjong_arena.heuristic_candidate_engine_aabb.protocol import require_hex
 from lisjong_arena.heuristic_candidate_engine_aabb.record_store import (
     HanchanCapture,
     build_records,
@@ -59,6 +57,13 @@ from lisjong_arena.overall_champion_aabb.lock import document_identity
 
 from . import block
 from .block import PLACEMENTS, ROLE_POLICY, ROLE_TEACHER
+from .conditions import (
+    NewPolicies,
+    read_document,
+    require_conditions,
+    require_run_id,
+    same_value,
+)
 from .errors import TeacherStop
 from .mjai_stream import SEAT_INDEX, WINDS
 from .own_seat import OwnSeat, OwnSeatRecord, read_record
@@ -76,11 +81,13 @@ LAYOUT = replace(
     manifest_schema="arena-miai-teacher-own-record-manifest-v1",
 )
 _KIND = ObservationDecisionKind
-_RUN_ID = re.compile(r"[0-9a-f]{32}")
-_FIELDS = {
-    *("event_facts", "hanchan", "own_seats", "placement", "requests", "run"),
-    *("schema", "seed", "spec_digest", "teacher_seats"),
-}
+_FIELDS = frozenset(
+    {
+        *("event_facts", "hanchan", "own_seats", "placement", "requests", "run"),
+        *("schema", "seed", "spec_digest", "teacher_seats"),
+    }
+)
+_RUN_FIELDS = frozenset({"run_id", "teacher_usage"})
 
 
 def _wrong(detail: str) -> TeacherStop:
@@ -90,11 +97,6 @@ def _wrong(detail: str) -> TeacherStop:
 def _require(condition: bool, detail: str) -> None:
     if not condition:
         raise _wrong(detail)
-
-
-def _same(one: object, other: object) -> bool:
-    """入れ子の中の型まで同じか。``==`` では、0 と ``False`` と 0.0 が同じになる。"""
-    return canonical_line(one) == canonical_line(other)
 
 
 # -- 実行前に固定する値 --------------------------------------------------------
@@ -119,26 +121,7 @@ class OwnGameSpec:
     """seedと割付を固定した計画のdigest。"""
 
     def __post_init__(self) -> None:
-        if type(self.seed) is not int or self.seed < 0:
-            raise ValueError("the seed must be a whole number")
-        for name in ("own", "environment"):
-            text = getattr(self, name)
-            if type(text) is not str or canonical_line(parse_json_text(text)) != text:
-                raise ValueError(f"{name} must be the text of canonical_line")
-        own = parse_json_text(self.own)
-        if set(own) != {"configuration", "identity"} or not (
-            type(own["identity"]) is str and own["identity"]
-        ):
-            raise ValueError("the own seat needs an identity and a configuration")
-        if own["identity"] == self.teacher.identity:
-            raise ValueError("the teacher and the own seat need different identities")
-        require_hex(self.arena_revision, 40, "arena_revision")
-        require_hex(self.plan_digest, 64, "plan_digest")
-        provenance = parse_json_text(self.environment)["arena"]["provenance"]
-        if provenance["lisjong_engine_revision"] != ENGINE_REVISION:
-            raise ValueError("the environment has another lisjong-engine revision")
-        if provenance["lisjong_arena_revision"] != self.arena_revision:
-            raise ValueError("the environment has another Arena revision")
+        require_conditions(self, ENGINE_REVISION, self.teacher.identity)
 
     @property
     def digest(self) -> str:
@@ -267,8 +250,8 @@ def require_same_requests(record: OwnSeatRecord, requests: Sequence[Mapping]) ->
     """自席の判断が、engineが求めた手と、順番どおりに1件ずつ同じこと。"""
     found = _recorded(record)
     for index, (own, asked) in enumerate(zip(found, requests, strict=False)):
-        if not _same(own, asked):
-            names = [k for k in sorted(own) if not _same(own[k], asked.get(k))]
+        if not same_value(own, asked):
+            names = [k for k in sorted(own) if not same_value(own[k], asked.get(k))]
             raise _wrong(
                 f"seat {record.seat}: request {index} differs: {names or ['fields']}"
             )
@@ -320,33 +303,20 @@ class OwnGames:
     ) -> None:
         if canonical_line(block.measure_environment(wheel_path)) != spec.environment:
             raise TeacherStop("environment_mismatch", "the spec has another one")
-        self._spec, self._policy, self._check = spec, policy, check
-        self._given: list[Policy] = []
-
-    def _new_policy(self, index: int) -> Policy:
-        policy = self._policy(index)
-        self._require_participant(policy)
-        if any(policy is other for other in self._given):
-            raise TeacherStop("participant_mismatch", "a policy is used again")
-        self._given.append(policy)
-        return policy
-
-    def _require_participant(self, policy: Policy) -> None:
-        """両席とも、実行前に固定した同じ文字列と比べる。"""
-        if canonical_line(policy.participant) != self._spec.own:
-            raise TeacherStop("participant_mismatch", "another own seat than the spec")
+        self._spec, self._check = spec, check
+        self._policies = NewPolicies(policy, spec.own)
 
     def play(self, placement: int, run_id: str) -> bytes:
         """1半荘を実行し、読む時と同じ検査に通った記録を返す。"""
         spec = self._spec
-        if not _RUN_ID.fullmatch(run_id):
-            raise ValueError("run_id must be 32-hex")
+        require_run_id(run_id)
+        self._policies.start()
         own: dict[int, OwnSeat] = {}
         requests: dict[int, list] = {i: [] for i in _seats(placement, ROLE_POLICY)}
         counts = [0, 0, 0, 0]
 
         def own_seat(index: int, seat: Seat) -> OwnSeat:
-            own[index] = OwnSeat(seat, self._new_policy(index))
+            own[index] = OwnSeat(seat, self._policies.new(index))
             return own[index]
 
         def deliver(items: tuple) -> None:
@@ -374,8 +344,7 @@ class OwnGames:
         for index, seat in own.items():
             with block.at_seat(placement, index):
                 records[index] = seat.close()
-        for policy in self._given[-len(own) :]:
-            self._require_participant(policy)  # 対局の間も変わっていないこと
+        self._policies.require_unchanged()
         hanchans, events, _ = build_records(
             [
                 HanchanCapture(
@@ -442,17 +411,7 @@ class VerifiedOwnHanchan:
 
 
 def _document(data: bytes) -> dict:
-    """形の合う記録。合わなければ ``ValueError``。"""
-    text = data.decode("utf-8")
-    document = parse_json_text(text)
-    if type(document) is not dict or set(document) != _FIELDS:
-        raise ValueError("not a record of a hanchan")
-    if document["schema"] != SCHEMA or canonical_line(document) != text:
-        raise ValueError("an unknown schema or another form")
-    run = document["run"]
-    if type(run) is not dict or set(run) != {"run_id", "teacher_usage"}:
-        raise ValueError("unknown values of the run")
-    return document
+    return read_document(data, SCHEMA, _FIELDS, _RUN_FIELDS)
 
 
 def comparable(data: bytes) -> bytes:
@@ -471,7 +430,7 @@ def read_own_hanchan(
     try:
         document = _document(data)
         _require(
-            _same(
+            same_value(
                 [document[k] for k in ("spec_digest", "seed", "placement")],
                 [spec.digest, spec.seed, placement],
             ),
@@ -501,7 +460,7 @@ def _verified(document: Mapping, spec: OwnGameSpec, placement: int):
 
     rows, usages = document["teacher_seats"], document["run"]["teacher_usage"]
     _require(
-        _same([row["seat"] for row in rows], _seats(placement, ROLE_TEACHER)),
+        same_value([row["seat"] for row in rows], _seats(placement, ROLE_TEACHER)),
         "other teacher seats",
     )
     for row, usage in zip(rows, usages, strict=True):
