@@ -12,7 +12,7 @@ import random
 from collections import Counter
 from dataclasses import dataclass, field, replace
 
-from _miai_teacher_exceptions import Item, explain
+from _miai_teacher_exceptions import Item, declares_its_own_tiles, explain
 from _miai_teacher_legal import SEATS
 from _miai_teacher_positions import FULL_WALL, _at_random, random_wall
 from _miai_teacher_table_log import (
@@ -33,7 +33,6 @@ from lisjong import policy_contract as lisjong
 from lisjong_engine import action_descriptor as actions
 from lisjong_engine.driver import run_hanchan
 from lisjong_engine.match_state import MatchState
-from lisjong_engine.observation import ObservationDecisionKind
 from lisjong_engine.public_state import PublicTile
 from lisjong_engine.round_result import (
     AbortiveDrawReason,
@@ -47,11 +46,13 @@ from lisjong_arena.lisjong_engine.decision import build_decision
 from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.miai_teacher.tiles import tile_name
 from lisjong_arena.riichienv.adapter.tile_conversion import tile_from_mjai
+from lisjong_arena.riichilab_source_pilot.materialization import GameUnsupportedReason
 
 _INDEX = {seat: index for index, seat in enumerate(SEATS)}
 _NONE = frozenset()
 _KANS = ("ankan", "kakan", "daiminkan")
 _END = ({"type": "end_kyoku"}, {"type": "end_game"})
+_LAST_RON = {Item.LAST_DISCARD_AFTER_A_KAN, Item.FURITEN_AFTER_A_CALL}
 _DRAWN = {"type": "ryukyoku", "reason": "exhaustive_draw", "deltas": [0, 0, 0, 0]}
 
 
@@ -86,7 +87,10 @@ class _Walls(MatchState):
 class _Player:
     """1半荘を進め、局ごとの記録を作る。"""
 
-    def __init__(self, match: _Walls, choose, engine: str, rounds: int) -> None:
+    def __init__(
+        self, match: _Walls, choose, engine: str, rounds: int, *, must_win: bool = True
+    ) -> None:
+        self.must_win = must_win
         self.match, self.choose, self.engine = match, choose, engine
         self.left = rounds
         self.found: list[PlayedRound] = []
@@ -114,7 +118,7 @@ class _Player:
                 _discards(seat, _declarations(self.match, seat, options)),
             )
             allowed = self._selectable(key, decision, options)
-            taken = self._must_win(observation, allowed)
+            taken = self._forced(observation, allowed)
             if taken is None:
                 taken = self.choose(seat, observation, allowed)
             self.rons[key[1]] += type(taken) is actions.RonActionDescriptor
@@ -148,13 +152,10 @@ class _Player:
             kept.append(option)
         return tuple(kept)
 
-    @staticmethod
-    def _must_win(observation, options):
-        """最後の打牌へのロンを見送った局は、復元そのものができない。"""
-        if (
-            observation.decision_kind is ObservationDecisionKind.DISCARD_REACTION
-            and observation.remaining_live_wall_count == 0
-        ):
+    def _forced(self, observation, options):
+        """見送ると復元できなくなるロンは、必ず選ぶ。"""
+        left = observation.remaining_live_wall_count
+        if self.must_win and must_win_here(self.log.events, left):
             for option in options:
                 if type(option) is actions.RonActionDescriptor:
                     return option
@@ -163,7 +164,7 @@ class _Player:
     def completed(self, _evidence) -> None:
         result = self.match.active_round.result
         events = [*self.log.events, *self._ending(result), *_END]
-        self.found.append(PlayedRound(tuple(events), self.choices, True))
+        self.found.append(PlayedRound(tuple(events), self.choices, True, result))
         self._reset()
         self.left -= 1
         if not self.left:
@@ -211,6 +212,37 @@ def _won(actor: int, target: int, tile: str) -> dict:
     }
 
 
+def must_win_here(events: list[dict], left: int) -> bool:
+    """ロンを見送ると、そこで局が終わり、記録を復元できなくなる所か。
+
+    最後の打牌と、2人以上での4つ目の槓になる加槓（見送れば四槓散了）だけ。合成の対局の手の選び方で
+    あって、対局のルールではない。
+    """
+    if events[-1]["type"] == "dahai":
+        return left == 0
+    kans = [event["actor"] for event in events if event["type"] in _KANS]
+    return events[-1]["type"] == "kakan" and len(kans) == 4 and len(set(kans)) > 1
+
+
+def play_wall(
+    wall, choose, rules, engine: str, *, must_win: bool = True
+) -> PlayedRound:
+    """決めた山の1局を、終わりまで進める。"""
+    match = _Walls(iter([wall]), rules)
+    player = _Player(match, choose, engine, 1, must_win=must_win)
+    try:
+        run_hanchan(
+            match,
+            {seat: player.selector(seat) for seat in SEATS},
+            on_delivery=player.deliver,
+            on_round_evidence_complete=player.completed,
+        )
+    except _Enough:
+        pass
+    [played] = player.found
+    return played
+
+
 def play_rounds(
     rng: random.Random, style: str, rules, engine: str, *, rounds: int, scores=None
 ) -> tuple[list[PlayedRound], Counter]:
@@ -235,29 +267,51 @@ def play_rounds(
     return found, avoided
 
 
-def _restored(played: PlayedRound) -> tuple[PlayedRound, Restored]:
-    """復元できる記録と、その復元。
+def _alignment_failed(error: TeacherStop) -> bool:
+    """見送ったロンの後に記録が続かない時の、所定の失敗。"""
+    failed = GameUnsupportedReason.REPLAY_DECISION_ALIGNMENT_FAILED
+    return (error.reason, error.detail) == ("game_not_restored", str(failed))
 
-    最後の打牌に、復元だけがロンを認める席があると（項目3・5）、流局した記録は復元できない。その時だけ、
-    ほかの席のロンで終えた記録を試す。ロンの違いを認めてよいかは、この後 ``explain`` が決める。
+
+def _with_the_last_ron(
+    engine: str, played: PlayedRound
+) -> tuple[PlayedRound, Restored, frozenset[Item]] | None:
+    """最後の打牌に、復元だけがロンを認める局（項目3・5）の、ロンで終えた比較用の分岐。
+
+    ロンで終える席の全員について、復元だけにあるその牌へのロンを、項目3か5で説明できる時だけ作る。
+    engineも認めたロンや、説明できないロンへは差し替えない。
     """
-    try:
-        return played, restore(played.events)
-    except TeacherStop:
-        *before, end = played.events[: -len(_END)]
-        last = before[-1]
-        if end != _DRAWN or last["type"] != "dahai":
-            raise
-        others = [seat for seat in range(4) if seat != last["actor"]]
-        for count in (1, 2):
-            for seats in itertools.combinations(others, count):
-                rons = (_won(seat, last["actor"], last["pai"]) for seat in seats)
-                tried = replace(played, events=(*before, *rons, *_END))
-                try:
-                    return tried, restore(tried.events)
-                except TeacherStop:
-                    continue
-        raise
+    *before, end = played.events[: -len(_END)]
+    last, index = before[-1], len(before) - 1
+    if end != _DRAWN or last["type"] != "dahai":
+        return None
+    others = [seat for seat in range(4) if seat != last["actor"]]
+    for count in (1, 2):
+        for seats in itertools.combinations(others, count):
+            rons = (_won(seat, last["actor"], last["pai"]) for seat in seats)
+            branch = replace(played, events=(*before, *rons, *_END))
+            try:
+                restored = restore(branch.events)
+            except TeacherStop:
+                continue
+            found = {one.key: one for one in differences(branch, restored)}
+            items = set()
+            for seat in seats:
+                one = found.get((seat, index))
+                ron = lisjong.RonAction(
+                    lisjong.Seat(seat),
+                    lisjong.Seat(last["actor"]),
+                    tile_from_mjai(last["pai"]),
+                )
+                if one is None or one.only_engine or one.only_restored != {ron}:
+                    break
+                why = explain(engine, branch, restored, one)
+                if not why or not why <= _LAST_RON:
+                    break
+                items |= why
+            else:
+                return branch, restored, frozenset(items)
+    return None
 
 
 @dataclass
@@ -270,6 +324,8 @@ class Report:
     added_kan: int = 0
     scenes: Counter[str] = field(default_factory=Counter)
     problems: list[tuple] = field(default_factory=list)
+    branches: list[tuple] = field(default_factory=list)
+    """元の記録は復元できず、最後の打牌へのロンで終えた分岐で比べた局。(元の記録, 分岐, 項目)。"""
 
     def __add__(self, other: Report) -> Report:
         return Report(
@@ -280,10 +336,14 @@ class Report:
 def compare(engine: str, played: PlayedRound) -> Report:
     report = Report(rounds=1)
     try:
-        played, restored = _restored(played)
+        restored = restore(played.events)
     except TeacherStop as error:
-        report.problems.append(("not restored", error.reason, error.detail, played))
-        return report
+        branch = _alignment_failed(error) and _with_the_last_ron(engine, played)
+        if not branch:
+            report.problems.append(("not restored", error.reason, error.detail, played))
+            return report
+        original, (played, restored, items) = played, branch
+        report.branches.append((original, played, items))
     report.decisions = len(played.choices.keys() | restored.choices.keys())
     for key, name in input_differences(played, restored):
         if name == ADDED_KAN:
@@ -296,6 +356,11 @@ def compare(engine: str, played: PlayedRound) -> Report:
             report.problems.append(("actions", one.key, one, played))
         else:
             report.items.update(items)
+    for key in played.choices.keys() | restored.choices.keys():
+        if played.events[key[1]]["type"] == "reach":
+            for side in (played, restored):
+                if not declares_its_own_tiles(side, key):
+                    report.problems.append(("declaration", key, side, played))
     for side in (played, restored):
         for (_, index), choice in side.choices.items():
             if not _ron_names_the_tile(played.events[index], choice):
@@ -315,13 +380,19 @@ def _ron_names_the_tile(event: dict, choice: Choice) -> bool:
 def scenes(played: PlayedRound) -> Counter[str]:
     """票 v3 §6が、必ず含めると決めた場面。"""
     events, found = played.events, Counter()
-    kans = 0
-    for index, event in enumerate(events):
-        kans += event["type"] in _KANS
-        if kans == 2 and event["type"] in _KANS:
-            found["two kans in a round"] += 1
-    by = [event["actor"] for event in events if event["type"] in _KANS]
-    if len(by) == 4 and len(set(by)) > 1:
+    by = [
+        event["actor"]
+        for index, event in enumerate(events)
+        if event["type"] in _KANS and events[index + 1]["type"] != "hora"
+    ]  # 槍槓で和了された加槓は、成立していない
+    if len(by) > 1:
+        found["two kans in a round"] += 1
+    if (
+        isinstance(played.result, AbortiveDrawResult)
+        and played.result.reason is AbortiveDrawReason.FOUR_KANS
+        and len(by) == 4
+        and len(set(by)) > 1
+    ):
         found["four kans by two seats"] += 1
     for (seat, index), choice in played.choices.items():
         event = events[index]

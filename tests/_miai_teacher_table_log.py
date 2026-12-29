@@ -76,6 +76,8 @@ class PlayedRound:
     choices: dict[Key, Choice]
     ended: bool
     """局が終わるまで進んだか。偽なら、必要な所まで進めて打ち切った。"""
+    result: object = None
+    """engineの終局の結果。打ち切った時はNone。"""
 
 
 class _Enough(Exception):
@@ -243,7 +245,7 @@ def play_scene(wall: Wall, steps, rules, *, left_tiles: int) -> PlayedRound:
     次の手番に着いたら打ち切り、その手番は記録しない。残した判断は、すべて結果が決まっている。
     """
     match, log = _OneRound(wall, rules), _TableLog()
-    left, choices, ended = list(steps), {}, False
+    left, choices, ended, result = list(steps), {}, False, None
 
     def selector(seat):
         def select(observation, options):
@@ -272,8 +274,8 @@ def play_scene(wall: Wall, steps, rules, *, left_tiles: int) -> PlayedRound:
         return select
 
     def completed(_evidence) -> None:
-        nonlocal ended
-        ended = True
+        nonlocal ended, result
+        ended, result = True, match.active_round.result
         raise _Enough
 
     try:
@@ -288,7 +290,7 @@ def play_scene(wall: Wall, steps, rules, *, left_tiles: int) -> PlayedRound:
     if left:
         raise AssertionError(f"the round ended before {left[0]}")
     end = [RYUKYOKU, {"type": "end_kyoku"}, {"type": "end_game"}]
-    return PlayedRound((*log.events, *end), choices, ended)
+    return PlayedRound((*log.events, *end), choices, ended, result)
 
 
 @dataclass(frozen=True)
