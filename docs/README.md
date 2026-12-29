@@ -51,6 +51,7 @@ repository READMEは入口に留め、本ページで「いま正本として読
 ### 外部の教師bot
 
 - [教師候補 Miai B との対局：接続・隔離・記録・判定](miai-teacher-connection.md) — Issue #654（親lisjong-project#155 T1 段階A）。仕組みと偽botの試験まで。本物の取得・実行・対局は未承認
+- [段階C：合法手が違ってよい場面の表](miai-stage-c-rules.md) — Issue #654（親lisjong-project#155 T1 段階C）。合成した局面だけで確かめたルール差と、照合で例外を認める条件
 
 ### 評価契約と実施記録
 
