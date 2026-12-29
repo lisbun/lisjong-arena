@@ -18,14 +18,20 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from lisjong.policy_contract import (
+    AnkanAction,
     ChiAction,
+    DaiminkanAction,
     DecisionContext,
     DiscardAction,
     InternalAction,
+    KakanAction,
+    KyuushuKyuuhaiAction,
     PassAction,
     Policy,
     PonAction,
     RiichiAction,
+    RonAction,
+    TsumoAction,
     execute_policy,
 )
 from lisjong_engine.action_descriptor import ActionDescriptor
@@ -51,7 +57,7 @@ from lisjong_arena._decision_value_codec import (
     _policy_input_to_value_v3,
 )
 from lisjong_arena.lisjong_engine.decision import build_decision
-from lisjong_arena.riichienv.adapter.tile_conversion import tile_to_mjai
+from lisjong_arena.riichienv.adapter.tile_conversion import tile_from_mjai, tile_to_mjai
 
 from .errors import TeacherStop
 from .log_answers import SeatScript, Situation, Step
@@ -203,15 +209,24 @@ def _events(record: OwnSeatRecord) -> list[dict]:
             raise _wrong("a line is not one event")
         require_visible(event, record.seat)
         events.append(event)
-    kinds = [event["type"] for event in events]
-    if (
-        kinds[:1] != ["start_game"]
-        or kinds[-1] != "end_game"
-        or kinds.count("start_game") != 1
-        or kinds.count("end_game") != 1
-    ):
-        raise _wrong("the lines are not one whole game")
+    _require_whole([event["type"] for event in events])
     return events
+
+
+def _require_whole(kinds: Sequence[str]) -> None:
+    """``start_game → (start_kyoku … end_kyoku)* → end_game`` であること。
+
+    自席が一度も判断しなかった局は、開始も終了も渡していない。
+    """
+    if len(kinds) < 2 or (kinds[0], kinds[-1]) != ("start_game", "end_game"):
+        raise _wrong("the lines are not one whole game")
+    inside = False
+    for kind in kinds[1:-1]:
+        if kind in ("start_game", "end_game") or inside is (kind == "start_kyoku"):
+            raise _wrong(f"{kind} at a wrong place")
+        inside = kind != "end_kyoku"
+    if inside:
+        raise _wrong("a round without its end")
 
 
 def _asks(event: Mapping, seat: int) -> bool:
@@ -224,29 +239,94 @@ def _asks(event: Mapping, seat: int) -> bool:
     )
 
 
-def _follows(chosen: InternalAction, event: Mapping, seat: int) -> bool:
-    """選んだ手と、次の行が合うか。他家の優先で消えうる手は、見送りとの違いだけを見る。"""
-    kind = event["type"]
-    if kind in _ENDS:
-        return type(chosen) is not RiichiAction
+_OWN_TURN = {
+    "tsumo": (
+        *(DiscardAction, RiichiAction, AnkanAction, KakanAction),
+        *(TsumoAction, KyuushuKyuuhaiAction),
+    ),
+    "chi": (DiscardAction,),
+    "pon": (DiscardAction,),
+    "reach": (DiscardAction,),
+}
+_REACTION = {
+    "dahai": (PassAction, ChiAction, PonAction, DaiminkanAction, RonAction),
+    "kakan": (PassAction, RonAction),
+    "ankan": (PassAction, RonAction),
+}
+"""判断を置ける行と、その行への手の種類。ほかの行には置けない。"""
+_CALLS = {ChiAction: "chi", PonAction: "pon", DaiminkanAction: "daiminkan"}
+
+
+def _answers(action: InternalAction, event: Mapping, seat: int) -> bool:
+    """``event`` の直後に選べる種類の手で、相手と牌もその行と合うか。"""
     own = event.get("actor") == seat
-    if type(chosen) is DiscardAction:
-        return own and event == {
-            "type": "dahai",
-            "actor": seat,
-            "pai": tile_to_mjai(chosen.tile),
-            "tsumogiri": chosen.tsumogiri,
-        }
-    if type(chosen) is RiichiAction:
-        return own and kind == "reach"
-    if kind in ("chi", "pon") and own:
-        wanted = {"chi": ChiAction, "pon": PonAction}[kind]
-        return type(chosen) is wanted and sorted(event["consumed"]) == sorted(
-            map(tile_to_mjai, chosen.consumed_tiles)
+    if type(action) not in (_OWN_TURN if own else _REACTION).get(event["type"], ()):
+        return False
+    if type(action) is TsumoAction:
+        return tile_to_mjai(action.winning_tile) == event["pai"]
+    if type(action) is RonAction:
+        tile, source = action.winning_tile, action.target
+    elif type(action) in _CALLS:
+        tile, source = action.called_tile, action.target
+    else:
+        return True
+    if source != event["actor"]:
+        return False
+    if event["type"] == "ankan":  # どの1枚かは決まらない
+        return tile.tile_type == tile_from_mjai(event["consumed"][0]).tile_type
+    return tile_to_mjai(tile) == event["pai"]
+
+
+def _own_line(action: InternalAction, seat: int) -> dict | None:
+    """自席の番に選んだ手が、すぐ次に作る行。局を終える手はNone。"""
+    if type(action) is DiscardAction:
+        tile, drawn = tile_to_mjai(action.tile), action.tsumogiri
+        return {"type": "dahai", "actor": seat, "pai": tile, "tsumogiri": drawn}
+    if type(action) is RiichiAction:
+        return {"type": "reach", "actor": seat}
+    if type(action) is AnkanAction:
+        tiles = sorted(map(tile_to_mjai, action.tiles))
+        return {"type": "ankan", "actor": seat, "consumed": tiles}
+    if type(action) is KakanAction:
+        # 元のポンの3枚は、卓を組み立てる時に確かめる
+        return {"type": "kakan", "actor": seat, "pai": tile_to_mjai(action.added_tile)}
+    return None
+
+
+def _follows(chosen: InternalAction, events: Sequence[Mapping], seat: int) -> bool:
+    """選んだ手と、その後の行が合うか。``events`` は判断の次の行から。
+
+    最後の判断から局の終わりまでの行は、渡していない。そのため、局の最後の判断だけは、終局で説明
+    できる手なら通る。保存する側が、engineへ返した手と比べる。
+    """
+    after = events[0]
+    if after["type"] in _ENDS:
+        return type(chosen) is not RiichiAction  # 宣言牌を選ぶ判断が必ず続く
+    if type(chosen) in (TsumoAction, RonAction, KyuushuKyuuhaiAction):
+        return False
+    wanted = _own_line(chosen, seat)
+    if wanted is not None:
+        shown = {name: after.get(name) for name in wanted}
+        if "consumed" in wanted:
+            shown["consumed"] = sorted(shown["consumed"] or ())
+        return shown == wanted
+    # 応答。立直の成立と槓ドラは、鳴きやツモより先に並ぶ
+    after = next(x for x in events if x["type"] not in ("reach_accepted", "dora"))
+    kind, own = after["type"], after.get("actor") == seat
+    if own and kind != "tsumo":
+        return (
+            kind == _CALLS.get(type(chosen))
+            and after["target"] == chosen.target
+            and after["pai"] == tile_to_mjai(chosen.called_tile)
+            and sorted(after["consumed"])
+            == sorted(map(tile_to_mjai, chosen.consumed_tiles))
         )
-    return type(chosen) is not PassAction or not (
-        own and kind in ("daiminkan", "ankan", "kakan")
-    )
+    if type(chosen) is ChiAction:
+        # チーに優先するポンと大明槓。ロンなら局が終わっている
+        return kind in ("pon", "daiminkan")
+    if type(chosen) is PassAction:
+        return kind in ("tsumo", "chi", "pon", "daiminkan")
+    return False  # 同じ牌を、2席がポンか大明槓することはない
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +359,9 @@ def teacher_script(record: OwnSeatRecord) -> SeatScript:
         table.apply(text)
         if event["type"] == "start_kyoku":
             rounds.append(-1)
+        if event["type"] == "end_kyoku" and steps[-1].decision is None:
+            # 局の始まりは最初の判断と一緒に渡し、最後の判断の後の行は渡していない
+            raise _wrong("a round does not end with a decision")
         line = SeatLine(index, event, text)
         if item is None:
             if _asks(event, record.seat):
@@ -291,7 +374,9 @@ def teacher_script(record: OwnSeatRecord) -> SeatScript:
             table.require_same(decision.input, dead_wall=0)
         if item.chosen not in decision.legal_actions:
             raise _wrong("the chosen action is not legal")
-        if not _follows(item.chosen, events[index + 1], record.seat):
+        if not all(_answers(x, event, record.seat) for x in decision.legal_actions):
+            raise _wrong("the legal actions do not answer this line")
+        if not _follows(item.chosen, events[index + 1 :], record.seat):
             raise _wrong("the next line is not that of the chosen action")
         if rounds[-1] not in (-1, item.round_ordinal) or (
             rounds[-1] == -1 and item.round_ordinal <= max(rounds)
@@ -314,9 +399,6 @@ def teacher_script(record: OwnSeatRecord) -> SeatScript:
         )
     if by_line:
         raise _wrong("a decision without its line")
-    if -1 in rounds:
-        # 局の始まりは、その局の最初の判断と一緒に渡す
-        raise _wrong("a round without a decision")
     return SeatScript(record.seat, tuple(steps), supplies=False)
 
 

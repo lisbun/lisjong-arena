@@ -12,8 +12,13 @@ from _miai_teacher_legal import KINDS, SEATS, waits
 from _miai_teacher_log_fixtures import FakeLogTeacher, kan_log, script_of
 from _miai_teacher_positions import FULL_WALL, STYLES, SyntheticMatch, random_wall
 from lisjong.policy_contract import (
+    AnkanAction,
+    ChiAction,
     DiscardAction,
+    KakanAction,
+    KyuushuKyuuhaiAction,
     PassAction,
+    PonAction,
     RiichiAction,
     RonAction,
     Seat,
@@ -29,12 +34,16 @@ from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.miai_teacher.log_answers import Situation, ask_seat
 from lisjong_arena.miai_teacher.own_seat import (
     OwnSeat,
+    _answers,
+    _follows,
+    _require_whole,
     read_record,
     record_text,
     teacher_script,
 )
 from lisjong_arena.miai_teacher.riichi_waits import _kind, hand_declarations
 from lisjong_arena.miai_teacher.rules import stage_a_rules
+from lisjong_arena.riichienv.adapter.tile_conversion import tile_from_mjai, tile_to_mjai
 
 STAGE_A = hasattr(RiichiAnkanPolicy, "PRESERVE_CONCEALED_WAIT_ONLY")
 SECONDS = {"start_seconds": 60.0, "reply_seconds": 60.0}
@@ -283,6 +292,20 @@ class OwnSeatTest(unittest.TestCase):
                     lines[tsumo] = lines[tsumo].replace(",", ", ", 1)
                 case "no end":
                     lines.pop()
+                case "one more decision after the end":
+                    decisions.append({**decisions[last], "line": len(lines)})
+                case "a second end of a round":
+                    lines.insert(-1, lines[-2])
+                case "a missing end of a round":
+                    del lines[-2]
+                case "a round that starts twice":
+                    lines.insert(2, lines[1])
+                case "a line between two rounds":
+                    lines.insert(-1, next(x for x in lines if '"dahai"' in x))
+                case "a line after the last decision":
+                    lines.insert(-2, next(x for x in lines if '"dahai"' in x))
+                case "a second start of the game":
+                    lines.insert(1, lines[0])
                 case "a line after the end":
                     lines.append(lines[-2])
                 case "a hidden tile":
@@ -306,7 +329,11 @@ class OwnSeatTest(unittest.TestCase):
             "a missing declaration tile",
             *("the wall", "a score", "a round", "a round without a decision"),
             *("a missing line", "a line with a space", "no end", "a hidden tile"),
+            *("a second end of a round", "a missing end of a round"),
+            *("a round that starts twice", "a line between two rounds"),
+            *("a line after the last decision", "a second start of the game"),
             "a line after the end",
+            "one more decision after the end",
         ):
             document = self._document()
             change(document, name)
@@ -334,6 +361,219 @@ class OwnSeatTest(unittest.TestCase):
                 self.assertRaisesRegex(TeacherStop, "live_wall"),
             ):
                 read_record(document)
+
+    def test_a_choice_that_was_not_legal_is_refused(self):
+        kinds = set()
+        for record in self.records:
+            for index, item in enumerate(record.decisions):
+                kind = type(item.chosen)
+                others = [x for x in item.decision.legal_actions if x != item.chosen]
+                if kind in kinds or not others or kind is RiichiAction:
+                    continue
+                kinds.add(kind)
+                document = json.loads(record_text(record))
+                one = document["decisions"][index]
+                one["legal_actions"].remove(one["chosen"])
+                with (
+                    self.subTest(kind=kind),
+                    self.assertRaisesRegex(TeacherStop, "chosen action is not legal"),
+                ):
+                    read_record(document)
+        self.assertLessEqual({DiscardAction, PassAction}, kinds)
+
+    def test_the_order_of_the_rounds(self):
+        first, last, start, end = "start_game", "end_game", "start_kyoku", "end_kyoku"
+        one = [start, "dora", end]
+        for kinds in ([first, last], [first, *one, last], [first, *one, *one, last]):
+            _require_whole(kinds)
+        for kinds in (
+            *([], [first], [last], [last, first], [first, *one], [*one, last]),
+            *([first, first, last], [first, last, last], [first, end, last]),
+            *([first, start, first, end, last], [first, start, last, end, last]),
+            *([end, last], [first, end]),
+            [first, *one, end, last],
+            [first, start, *one, last],
+            [first, start, last],
+            [first, *one, "dora", last],
+            [first, "dora", *one, last],
+        ):
+            with self.subTest(kinds=kinds), self.assertRaises(TeacherStop):
+                _require_whole(kinds)
+
+    def test_a_line_after_the_last_decision_of_a_round_is_refused(self):
+        """選んだ打牌と合う行でも、渡していないはずの所にあれば止める。"""
+        for record in self.records:
+            item = record.decisions[-1]
+            if type(item.chosen) is DiscardAction:
+                break
+        else:
+            raise AssertionError("no such record")
+        thrown = {
+            "type": "dahai",
+            "actor": record.seat,
+            "pai": tile_to_mjai(item.chosen.tile),
+            "tsumogiri": item.chosen.tsumogiri,
+        }
+        document = json.loads(record_text(record))
+        document["lines"].insert(-2, json.dumps(thrown, separators=(",", ":")))
+        with self.assertRaisesRegex(TeacherStop, "does not end with a decision"):
+            read_record(document)
+
+    def test_an_answer_to_a_kan_moved_to_the_draw_before_it_is_refused(self):
+        """他家のツモの後と、その槓を反映する前は、卓が同じ。行の種類で見分ける。"""
+        for kind in ("kakan", "ankan")[: 1 + STAGE_A]:
+            found = 0
+            for record in self.records:
+                for number, item in enumerate(record.decisions):
+                    drawn, event = map(
+                        json.loads, record.lines[item.line - 1 : item.line + 1]
+                    )
+                    if event["type"] != kind or drawn["type"] != "tsumo":
+                        continue
+                    found += 1
+                    document = json.loads(record_text(record))
+                    document["decisions"][number]["line"] -= 1
+                    with (
+                        self.subTest(kind=kind),
+                        self.assertRaisesRegex(TeacherStop, "do not answer this line"),
+                    ):
+                        read_record(document)
+            self.assertGreater(found, 0)
+
+    def test_another_choice_never_agrees_with_the_lines_inside_a_round(self):
+        """全判断で、選んだ手をほかの合法手に変える。行で決まらないものだけが残る。"""
+        seen = Counter()
+        for record in self.records:
+            events = [json.loads(text) for text in record.lines]
+            for item in record.decisions:
+                after = events[item.line + 1 :]
+                self.assertTrue(_follows(item.chosen, after, record.seat))
+                last = after[0]["type"] == "end_kyoku"
+                called = next(
+                    x for x in after if x["type"] not in ("reach_accepted", "dora")
+                )
+                lost = called["type"] in ("pon", "daiminkan") and (
+                    called["actor"] != record.seat
+                )
+                for other in item.decision.legal_actions:
+                    if other == item.chosen or not _follows(other, after, record.seat):
+                        seen["refused"] += other != item.chosen
+                        continue
+                    pair = {type(other), type(item.chosen)}
+                    self.assertTrue(last or (lost and pair <= {ChiAction, PassAction}))
+                    seen["last" if last else "lost chi"] += 1
+        self.assertGreater(seen["refused"], 3_000)
+        self.assertGreater(seen["last"], 0)
+
+    def test_what_may_follow_a_reaction(self):
+        """東家（席0）の5mに、南家（席1）が答える。"""
+        five, red = tile_from_mjai("5m"), tile_from_mjai("5mr")
+        me, east = Seat(1), Seat(0)
+        chi = ChiAction(me, east, five, tuple(map(tile_from_mjai, ("4m", "6m"))))
+        pon, plain = PonAction(me, east, five, (five, red)), (five, five)
+        ron, none = RonAction(me, east, five), PassAction(me)
+        base = {"actor": 1, "target": 0, "pai": "5m"}
+        called = {**base, "type": "chi", "consumed": ["4m", "6m"]}
+        ponned = {**base, "type": "pon", "consumed": ["5m", "5mr"]}
+        theirs = {**ponned, "actor": 2}
+        kan = {**theirs, "type": "daiminkan", "consumed": ["5m", "5m", "5mr"]}
+        draw = {"type": "tsumo", "actor": 1, "pai": "9s"}
+        accepted = {"type": "reach_accepted", "actor": 0}
+        dora = {"type": "dora", "dora_marker": "1m"}
+        end = {"type": "end_kyoku"}
+        for chosen, after, expected in (
+            (none, [draw], True),
+            (none, [accepted, dora, draw], True),
+            (chi, [draw], False),
+            (pon, [draw], False),
+            (ron, [draw], False),
+            (ron, [accepted, draw], False),
+            (none, [ponned], False),
+            (none, [accepted, ponned], False),
+            (none, [accepted, called], False),
+            (pon, [ponned], True),
+            (pon, [accepted, ponned], True),
+            (chi, [accepted, called], True),
+            (chi, [ponned], False),
+            (pon, [{**ponned, "consumed": ["5m", "5m"]}], False),
+            (replace(pon, consumed_tiles=plain), [ponned], False),
+            (pon, [{**ponned, "target": 3}], False),
+            (pon, [{**ponned, "pai": "5mr"}], False),
+            (chi, [theirs], True),
+            (chi, [accepted, kan], True),
+            (none, [theirs], True),
+            (none, [{**called, "actor": 2}], True),
+            (pon, [theirs], False),
+            (chi, [{**called, "actor": 2}], False),
+            (none, [{**draw, "type": "dahai", "tsumogiri": True}], False),
+            (none, [{"type": "dahai", "actor": 2, "pai": "9s"}], False),
+            *((x, [end], True) for x in (none, chi, pon, ron)),
+        ):
+            with self.subTest(chosen=chosen, after=after):
+                self.assertIs(_follows(chosen, after, 1), expected)
+
+    def test_what_may_follow_an_own_turn(self):
+        me, end = Seat(1), {"type": "end_kyoku"}
+        nine, five, red = map(tile_from_mjai, ("9m", "5m", "5mr"))
+        ankan = AnkanAction(me, (five, five, five, red))
+        kakan = KakanAction(me, red, Seat(0), five)
+        four = {"type": "ankan", "actor": 1, "consumed": ["5mr", "5m", "5m", "5m"]}
+        added = {"type": "kakan", "actor": 1, "pai": "5mr", "consumed": ["5m"] * 3}
+        thrown = {"type": "dahai", "actor": 1, "pai": "9m", "tsumogiri": True}
+        for chosen, after, expected in (
+            (ankan, four, True),
+            (ankan, {**four, "consumed": ["9m"] * 4}, False),
+            (ankan, {**four, "actor": 2}, False),
+            (kakan, added, True),
+            (kakan, {**added, "pai": "5m"}, False),
+            (kakan, four, False),
+            (DiscardAction(me, nine, True), thrown, True),
+            (DiscardAction(me, nine, False), thrown, False),
+            (RiichiAction(me), thrown, False),
+            (TsumoAction(me, nine), thrown, False),
+            (KyuushuKyuuhaiAction(me), thrown, False),
+            (RiichiAction(me), end, False),
+            *((x, end, True) for x in (ankan, kakan, TsumoAction(me, nine))),
+            (KyuushuKyuuhaiAction(me), end, True),
+        ):
+            with self.subTest(chosen=chosen, after=after):
+                self.assertIs(_follows(chosen, [after], 1), expected)
+
+    def test_what_a_line_may_be_answered_with(self):
+        me, east, south = Seat(1), Seat(0), Seat(2)
+        five, red, nine = map(tile_from_mjai, ("5m", "5mr", "9m"))
+        thrown = {"type": "dahai", "actor": 0, "pai": "5m", "tsumogiri": False}
+        added = {"type": "kakan", "actor": 0, "pai": "5mr", "consumed": ["5m"] * 3}
+        closed = {"type": "ankan", "actor": 0, "consumed": ["9m"] * 4}
+        drawn = {"type": "tsumo", "actor": 1, "pai": "5mr"}
+        hidden = {"type": "tsumo", "actor": 0, "pai": "?"}
+        pon = PonAction(me, east, five, (five, red))
+        for action, event, expected in (
+            (RonAction(me, east, five), thrown, True),
+            (RonAction(me, east, red), thrown, False),
+            (RonAction(me, south, five), thrown, False),
+            (pon, thrown, True),
+            (replace(pon, target=south), thrown, False),
+            (replace(pon, called_tile=red, consumed_tiles=(five, five)), thrown, False),
+            (RonAction(me, east, red), added, True),
+            (RonAction(me, east, five), added, False),
+            (replace(pon, called_tile=red, consumed_tiles=(five, five)), added, False),
+            (RonAction(me, east, nine), closed, True),
+            (RonAction(me, east, five), closed, False),
+            (PassAction(me), closed, True),
+            (PassAction(me), hidden, False),
+            (PassAction(me), drawn, False),
+            (PassAction(me), {**thrown, "actor": 1}, False),
+            (PassAction(me), {"type": "dora", "dora_marker": "1m"}, False),
+            (PassAction(me), {"type": "reach_accepted", "actor": 0}, False),
+            (TsumoAction(me, red), drawn, True),
+            (TsumoAction(me, five), drawn, False),
+            (DiscardAction(me, nine, False), {"type": "reach", "actor": 1}, True),
+            (RiichiAction(me), {**thrown, "type": "chi", "actor": 1}, False),
+            (DiscardAction(me, nine, False), hidden, False),
+        ):
+            with self.subTest(action=action, event=event):
+                self.assertIs(_answers(action, event, 1), expected)
 
     def test_a_riichi_without_its_line_is_refused(self):
         """立直できる手番で打牌を選んだ記録を、立直を選んだことに書き換える。"""
