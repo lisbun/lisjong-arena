@@ -30,8 +30,10 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from lisjong_engine.driver import run_hanchan
-from lisjong_engine.match_state import MatchState
+from lisjong_engine.driver import ActionSelector, run_hanchan
+from lisjong_engine.match_state import CompletedMatch, MatchState
+from lisjong_engine.seat import Seat
+from lisjong_engine.selector_decision import SelectorDecisionCommit
 
 from lisjong_arena._artifact_io import (
     canonical_json_text,
@@ -304,7 +306,7 @@ def seal_hanchan(
 
 
 @contextlib.contextmanager
-def _at(placement: int, seat: int | None, transcript: Sequence = ()):
+def at_seat(placement: int, seat: int | None, transcript: Sequence = ()):
     """停止した場所と、その席から見えた直前のやり取りを理由に添える。"""
     try:
         yield
@@ -313,6 +315,103 @@ def _at(placement: int, seat: int | None, transcript: Sequence = ()):
         stop.context.setdefault("seat", seat)
         stop.context.setdefault("lines", [list(x) for x in transcript[-STOP_LINES:]])
         raise
+
+
+@dataclass(frozen=True, slots=True)
+class PlayedSeats:
+    """終わった対局と、教師の席ごとの ``decision_lines``・``transcript``・``usage``。"""
+
+    match: CompletedMatch
+    evidence: tuple[object, ...]
+    calls: tuple[int, int, int, int]
+    teachers: dict[int, dict]
+
+
+def play_with_teachers(
+    bot: ExternalBot,
+    placement: int,
+    match: MatchState,
+    other_seat: Callable[[int, Seat], ActionSelector],
+    *,
+    owner: str | None,
+    check: Callable[[], None],
+    on_delivery: Callable[[tuple], None] = lambda items: None,
+    on_commit: Callable[[SelectorDecisionCommit, int], None] | None = None,
+) -> PlayedSeats:
+    """教師の2席に隔離した新しいprocessを1つずつ使い、``match`` を終わりまで進める。
+
+    残りの席は ``other_seat`` が作る。``on_commit`` には、engineが適用した手と、終わった局の数を渡す。
+    """
+    limits = bot.limits
+    roles = placement_roles(placement)
+    calls = [0, 0, 0, 0]
+    selectors = {}
+    teachers: dict[int, TeacherSeat] = {}
+    processes: dict[int, SandboxedBot] = {}
+    startup_cpu: dict[int, int] = {}
+    evidence: list = []
+
+    def counted(index: int, select, transcript: Sequence):
+        def call(observation, options):
+            check()
+            calls[index] += 1
+            with at_seat(placement, index, transcript):
+                return select(observation, options)
+
+        return call
+
+    def deliver(items: tuple) -> None:
+        for teacher in teachers.values():
+            teacher.on_delivery(items)
+        on_delivery(items)
+
+    def committed(commit: SelectorDecisionCommit) -> None:
+        on_commit(commit, len(evidence))
+
+    with contextlib.ExitStack() as running:
+        # 最後に抜けるので、processの回収に失敗した時にも半荘の番号が付く
+        running.enter_context(at_seat(placement, None))
+        for index, seat in enumerate(SEATS):
+            if roles[index] == ROLE_POLICY:
+                selectors[seat] = counted(index, other_seat(index, seat), ())
+                continue
+            with at_seat(placement, index):
+                process = running.enter_context(SandboxedBot(bot, index, owner))
+                teacher = TeacherSeat(
+                    seat,
+                    process,
+                    start_seconds=limits.start_seconds,
+                    reply_seconds=limits.reply_seconds,
+                )
+                teacher.open()
+                startup_cpu[index] = process.usage()["cpu_microseconds"]
+            teachers[index], processes[index] = teacher, process
+            selectors[seat] = counted(index, teacher, teacher.transcript)
+        completed = run_hanchan(
+            match,
+            selectors,
+            on_delivery=deliver,
+            on_round_evidence_complete=evidence.append,
+            on_selector_decision_commit=None if on_commit is None else committed,
+        )
+        rows = {}
+        for index, teacher in teachers.items():
+            with at_seat(placement, index, teacher.transcript):
+                teacher.close()
+                usage = processes[index].usage()
+                processes[index].finish()
+            rows[index] = {
+                "decision_lines": teacher.decision_lines,
+                "transcript": [list(pair) for pair in teacher.transcript],
+                "usage": {
+                    **usage,
+                    "slowest_reply_milliseconds": round(
+                        teacher.slowest_reply_seconds * 1_000
+                    ),
+                    "startup_cpu_microseconds": startup_cpu[index],
+                },
+            }
+    return PlayedSeats(completed, tuple(evidence), tuple(calls), rows)
 
 
 def play_hanchan(
@@ -328,84 +427,34 @@ def play_hanchan(
     limits = spec.teacher.limits
     # 段階Aでは、Arena全体が強制終了しても、systemdがbotを止めるようにする
     owner = None if spec.plan_digest is None else own_scope()
-    roles = placement_roles(placement)
-    calls = [0, 0, 0, 0]
-    selectors = {}
-    teachers: dict[int, TeacherSeat] = {}
-    processes: dict[int, SandboxedBot] = {}
-    startup_cpu: dict[int, int] = {}
-    evidence: list = []
     factory = resolve_factory(spec.policy)
 
-    def counted(index: int, select, transcript: Sequence):
-        def call(observation, options):
-            check()
-            calls[index] += 1
-            with _at(placement, index, transcript):
-                return select(observation, options)
+    def policy_seat(_index: int, seat: Seat) -> ActionSelector:
+        return PolicySeatSelector(seat, factory(**spec.policy.behavior_configuration))
 
-        return call
-
-    def deliver(items: tuple) -> None:
-        for teacher in teachers.values():
-            teacher.on_delivery(items)
-
-    with contextlib.ExitStack() as running:
-        # 最後に抜けるので、processの回収に失敗した時にも半荘の番号が付く
-        running.enter_context(_at(placement, None))
-        for index, seat in enumerate(SEATS):
-            if roles[index] == ROLE_POLICY:
-                policy = factory(**spec.policy.behavior_configuration)
-                selectors[seat] = counted(index, PolicySeatSelector(seat, policy), ())
-                continue
-            with _at(placement, index):
-                process = running.enter_context(
-                    SandboxedBot(spec.teacher, index, owner)
-                )
-                teacher = TeacherSeat(
-                    seat,
-                    process,
-                    start_seconds=limits.start_seconds,
-                    reply_seconds=limits.reply_seconds,
-                )
-                teacher.open()
-                startup_cpu[index] = process.usage()["cpu_microseconds"]
-            teachers[index], processes[index] = teacher, process
-            selectors[seat] = counted(index, teacher, teacher.transcript)
-        match = run_hanchan(
-            MatchState(seed=spec.seed, rules=stage_a_rules()),
-            selectors,
-            on_delivery=deliver,
-            on_round_evidence_complete=evidence.append,
-        )
-        rows = []
-        for index, teacher in teachers.items():
-            with _at(placement, index, teacher.transcript):
-                teacher.close()
-                usage = processes[index].usage()
-                processes[index].finish()
-            rows.append(
-                {
-                    "decision_lines": teacher.decision_lines,
-                    "placement": placement,
-                    "replayed": placement in spec.replay_placements,
-                    "run_id": run_id,
-                    "schema": TEACHER_SEAT_SCHEMA,
-                    "seat": index,
-                    "seed": spec.seed,
-                    "transcript": [list(pair) for pair in teacher.transcript],
-                    "usage": {
-                        **usage,
-                        "slowest_reply_milliseconds": round(
-                            teacher.slowest_reply_seconds * 1_000
-                        ),
-                        "startup_cpu_microseconds": startup_cpu[index],
-                    },
-                }
-            )
+    played = play_with_teachers(
+        spec.teacher,
+        placement,
+        MatchState(seed=spec.seed, rules=stage_a_rules()),
+        policy_seat,
+        owner=owner,
+        check=check,
+    )
+    rows = [
+        {
+            **teacher,
+            "placement": placement,
+            "replayed": placement in spec.replay_placements,
+            "run_id": run_id,
+            "schema": TEACHER_SEAT_SCHEMA,
+            "seat": index,
+            "seed": spec.seed,
+        }
+        for index, teacher in played.teachers.items()
+    ]
     for row in rows:
         if row["replayed"]:
-            with _at(placement, row["seat"], row["transcript"]):
+            with at_seat(placement, row["seat"], row["transcript"]):
                 with SandboxedBot(spec.teacher, row["seat"], owner) as again:
                     require_same_replies(
                         again,
@@ -416,17 +465,19 @@ def play_hanchan(
                     )
                     again.finish()
     capture = HanchanCapture(
-        match=match,
+        match=played.match,
         seed=spec.seed,
         placement=placement,
         seats=spec.expected_hanchans()[placement].seats,
-        selector_call_counts=tuple(calls),
+        selector_call_counts=played.calls,
         # 教師の席は「手として受理した返答の数」。selectorの呼び出し数との一致を要求する
         policy_call_counts=tuple(
-            len(teachers[index].decision_lines) if index in teachers else calls[index]
+            len(played.teachers[index]["decision_lines"])
+            if index in played.teachers
+            else played.calls[index]
             for index in range(len(SEATS))
         ),
-        round_evidence=tuple(evidence),
+        round_evidence=played.evidence,
     )
     return seal_hanchan(run_id, spec.digest, capture, rows)
 
@@ -766,7 +817,11 @@ def _verify_teacher_seat(row: Mapping, hanchan: Mapping, spec: BlockSpec) -> Non
         row["replayed"] is (row["placement"] in spec.replay_placements),
         f"{where}: the replay differs from the spec",
     )
-    usage = row["usage"]
+    verify_usage(row["usage"], where)
+    verify_transcript(row, hanchan, where)
+
+
+def verify_usage(usage: object, where: str) -> None:
     _require(
         type(usage) is dict
         and set(usage) == _USAGE_FIELDS
@@ -774,6 +829,10 @@ def _verify_teacher_seat(row: Mapping, hanchan: Mapping, spec: BlockSpec) -> Non
         and usage["startup_cpu_microseconds"] <= usage["cpu_microseconds"],
         f"{where}: invalid usage",
     )
+
+
+def verify_transcript(row: Mapping, hanchan: Mapping, where: str) -> None:
+    """``row`` の ``seat``・``transcript``・``decision_lines`` を調べる。"""
     transcript = row["transcript"]
     decisions = row["decision_lines"]
     _require(
@@ -893,11 +952,14 @@ __all__ = [
     "BlockSpec",
     "PROTOCOL_ID",
     "PlayedHanchan",
+    "PlayedSeats",
     "ROLE_POLICY",
     "ROLE_TEACHER",
     "VerifiedBlock",
+    "at_seat",
     "measure_environment",
     "play_hanchan",
+    "play_with_teachers",
     "read_block",
     "run_block",
     "run_planned_block",
@@ -906,4 +968,6 @@ __all__ = [
     "summarize_block",
     "summarize_metrics",
     "summarize_teacher",
+    "verify_transcript",
+    "verify_usage",
 ]

@@ -10,6 +10,7 @@ mjai_replies  botの返答を、engineの合法手の1つへ対応付ける
 sandbox       systemd user serviceでの隔離、上限、停止
 seat          上の3つをつないだ、engineのActionSelector
 rules         段階A専用のルールと、それを動かすengineの版
+own_games     段階Cの、教師2席と自作席2席の1半荘。保存と検査
 block         2席対2席の6半荘、局単位record、保存と検査
 stage_a_plan      計測・対局の、実行前に固定する計画と開始条件
 stage_a           計画の実行（並列・上限・停止）、保存と検査
