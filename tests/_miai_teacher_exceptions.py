@@ -1,8 +1,8 @@
 """engineの合法手と、復元した合法手が違ってよい場面（段階C、lisbun/lisjong-project#155 票 v3 §6）。
 
 ``explain`` は、1つの判断の違いを、表の項目で全部説明できる時だけ項目を返す。起きる条件と、増減する手の
-**両方**が合わなければ ``None`` で、呼ぶ側は止める。待ち・役の計算は、engineにもRiichiEnvにも頼らず、
-``_miai_teacher_legal`` の独立した実装を使う。
+**両方**が合わなければ ``None`` で、呼ぶ側は止める。待ち・役・フリテンの計算は、engineにもRiichiEnvにも
+頼らず、``_miai_teacher_legal`` の独立した実装を使う。片方が手を出さなかったことは、理由の証拠にしない。
 """
 
 from collections.abc import Sequence
@@ -16,6 +16,9 @@ from _miai_teacher_legal import (
     _forbidden,
     _keeps_the_waits,
     _less,
+    _readings,
+    _seven_pairs,
+    _thirteen_orphans,
     has_yaku,
     waits,
 )
@@ -69,6 +72,38 @@ def _plus(counts: tuple, kind: int) -> tuple:
     return counts[:kind] + (counts[kind] + 1,) + counts[kind + 1 :]
 
 
+def _groups(counts: tuple, *, without: int | None = None) -> set | None:
+    """和了形の、雀頭と面子の分け方。``without`` の刻子を、どの分け方からも1つ除く。
+
+    七対子か国士無双にも読める時と、``without`` の刻子がない分け方がある時は ``None``。
+    """
+    if _thirteen_orphans(counts) or _seven_pairs(counts):
+        return None
+    found = set()
+    for pair, sets in _readings(counts):
+        if without is not None:
+            if (False, without) not in sets:
+                return None
+            sets = list(sets)
+            sets.remove((False, without))
+        found.add((pair, tuple(sorted(sets))))
+    return found
+
+
+def _standard_keeps(hand: Hand, kind: int) -> tuple[bool, bool]:
+    """標準ルールの、立直後の暗槓の条件。(副露込みの待ちが同じか, 面子の分け方も同じか)。"""
+    before, after = _less(hand.counts, kind), _less(hand.counts, *[kind] * 4)
+    waiting = hand.waits(before)
+    # 暗槓した牌は4枚とも使うので、後の待ちには残らない
+    if waiting != hand.waits(after) - {kind}:
+        return False, False
+    return True, all(
+        (own := _groups(_plus(before, tile), without=kind)) is not None
+        and own == _groups(_plus(after, tile))
+        for tile in waiting
+    )
+
+
 class _Decision:
     """1つの判断と、それより前のイベント。"""
 
@@ -113,15 +148,63 @@ class _Decision:
 
     # -- ロン --------------------------------------------------------------
 
-    def completes_by_a_discard(self) -> bool:
-        """ほかの席の打牌で和了の形になり、自分の河に待ち牌がないこと。"""
-        if self.last["type"] != "dahai" or self.last["actor"] == self.seat:
-            return False
-        own_waits = self.hand.waits(self.hand.counts)
+    def ron_here(self, action: lisjong.RonAction) -> bool:
+        """直前の牌への、この席のロンであること。"""
+        return (
+            int(action.actor) == self.seat
+            and int(action.target) == self.last["actor"]
+            and _kind(action.winning_tile) == self.last_kind
+        )
+
+    def _yaku(self, index: int) -> bool:
+        """今の手牌で、その位置の牌にロンする役があるか。槍槓と河底も数える。
+
+        嶺上牌の直後の打牌の河底は数えない（標準ルール）。
+        """
+        event = self.events[index]
+        kind = _kind(tile_from_mjai(event["pai"]))
+        since = self.events[index + 1 : self.index + 1]
+        wall = self.wall + sum(e["type"] == "tsumo" for e in since)
+        last_tile = wall == 0 and not self._after_a_kan(index)
+        given = event["type"] == "kakan" or last_tile
+        full = _plus(self.hand.counts, kind)
+        return has_yaku(self.hand, full, kind, tsumo=False, given=given)
+
+    def _after_a_kan(self, index: int) -> bool:
+        """その位置の打牌が、嶺上牌の直後か。"""
+        before = [e for e in self.events[:index] if e["type"] != "dora"]
+        return (
+            len(before) > 1
+            and before[-1]["type"] == "tsumo"
+            and before[-2]["type"] in _KANS
+        )
+
+    def _passed(self) -> list[int]:
+        """自分の最後の打牌の後（立直なら宣言の後）に通った、当たり牌の形の牌。"""
+        since = self._own("reach" if self.hand.riichi else "dahai")
+        shape = waits(self.hand.counts)
+        return [
+            index
+            for index in range(since + 1, self.index)
+            if (event := self.events[index])["type"] in ("dahai", "kakan")
+            and event["actor"] != self.seat
+            and _kind(tile_from_mjai(event["pai"])) in shape
+        ]
+
+    def _wait_in_the_river(self) -> bool:
         river = {
             _kind(discard.tile) for discard in self.input.players[self.seat].discards
         }
-        return self.last_kind in own_waits and not own_waits & river
+        return bool(self.hand.waits(self.hand.counts) & river)
+
+    def completes_by_a_discard(self) -> bool:
+        """ほかの席の打牌で和了の形になり、自分の河に待ち牌がないこと。"""
+        return (
+            self.last["type"] == "dahai"
+            and self.last["actor"] != self.seat
+            and self.last_kind in self.hand.waits(self.hand.counts)
+            and not self._wait_in_the_river()
+        )
 
     def kokushi_on_a_closed_kan(self) -> bool:
         full = _plus(self.hand.counts, self.last_kind)
@@ -130,51 +213,44 @@ class _Decision:
             and self.last["actor"] != self.seat
             and sum(full[kind] for kind in ORPHANS) == 14 == sum(full)
             and all(full[kind] for kind in ORPHANS)
+            and not self._wait_in_the_river()
+            and not self._passed()
         )
 
     def last_discard_after_a_kan(self) -> bool:
         """残り0枚、嶺上牌の直後の打牌で、河底のほかに役がない。"""
-        before = [e for e in self.events[: self.index] if e["type"] != "dora"]
-        rinshan = (
-            len(before) > 1
-            and before[-1]["type"] == "tsumo"
-            and before[-2]["type"] in _KANS
+        return (
+            not self.wall
+            and self._after_a_kan(self.index)
+            and self.completes_by_a_discard()
+            and not self._yaku(self.index)
+            and not self._passed()
         )
-        if self.wall or not rinshan or not self.completes_by_a_discard():
-            return False
-        full, kind = _plus(self.hand.counts, self.last_kind), self.last_kind
-        return not has_yaku(self.hand, full, kind, tsumo=False, given=False)
 
     def yakuless_wait_passed(self) -> bool:
-        """自分の最後のツモ・打牌の後、engineがロンを出さなかった当たり牌が通っている。"""
-        if not self.completes_by_a_discard():
+        """今の牌には役があり、同じ巡目に通った当たり牌には、どれも役がなかった。"""
+        if not self.completes_by_a_discard() or not self._yaku(self.index):
             return False
-        since = self._own("dahai", "tsumo")
-        shape = waits(self.hand.counts)
-        return any(
-            event["type"] == "dahai"
-            and event["actor"] != self.seat
-            and _kind(tile_from_mjai(event["pai"])) in shape
-            and not self._offered_ron(index)
-            for index, event in enumerate(self.events[: self.index])
-            if index > since
+        passed = self._passed()
+        return bool(passed) and not any(
+            self._yaku(index) or self._offered_ron(index) for index in passed
         )
 
     def furiten_after_a_call(self) -> bool:
-        """ロンを見送った後、ツモらずに鳴いて打牌し、その後は見送りがない。"""
-        if not self.completes_by_a_discard():
+        """ロンを見送った後、ツモらずに鳴いて打牌し、その後は当たり牌が通っていない。"""
+        if not self.completes_by_a_discard() or not self._yaku(self.index):
             return False
         drawn, thrown = self._own("tsumo"), self._own("dahai")
         call = self._own("chi", "pon")
         if not drawn < call < thrown:
             return False
         missed = [i for i in range(drawn + 1, self.index) if self._offered_ron(i)]
-        return bool(missed) and max(missed) < call
+        return bool(missed) and max(missed) < call and not self._passed()
 
     # -- そのほか ------------------------------------------------------------
 
-    def closed_kan_after_riichi(self, action: lisjong.AnkanAction) -> bool | None:
-        """段階Aの条件で、この暗槓ができるか。立直後のツモ牌の4枚目でなければNone。"""
+    def closed_kan_after_riichi(self, action: lisjong.AnkanAction) -> str | None:
+        """段階Aと標準の条件が食い違う理由（表の2a・2b・2c）。食い違わなければNone。"""
         kind, drawn = _kind(action.tiles[0]), self.input.own_hand.drawn_tile
         if (
             not self.hand.riichi
@@ -182,9 +258,24 @@ class _Decision:
             or _kind(drawn) != kind
             or self.hand.counts[kind] != 4
             or not self.wall
+            or self._kans() >= 4
         ):
             return None
-        return _keeps_the_waits(self.hand.counts, kind)
+        stage_a = _keeps_the_waits(self.hand.counts, kind)
+        same_waits, same_groups = _standard_keeps(self.hand, kind)
+        if stage_a:
+            if not same_waits:
+                return "2b"
+            return None if same_groups else "2a"
+        return "2c" if same_groups else None
+
+    def _kans(self) -> int:
+        """場の槓の数。"""
+        return sum(
+            meld.kind.name in ("ANKAN", "KAKAN", "DAIMINKAN")
+            for player in self.input.players
+            for meld in player.melds
+        )
 
     def chi_without_a_discard(self, action: lisjong.ChiAction) -> bool:
         used = sorted(_kind(tile) for tile in action.consumed_tiles)
@@ -193,7 +284,10 @@ class _Decision:
         return not any(left[kind] for kind in KINDS if kind not in banned)
 
     def used_up_riichi(self, found: Difference) -> bool:
-        """復元だけが、待ちの残らない宣言牌を過不足なく余分に持つ。"""
+        """復元だけが、待ちの残らない宣言牌を過不足なく余分に持つ。
+
+        宣言牌が1つも残らない時だけ、立直そのものも復元だけにある。1つでも残れば、両方にある。
+        """
         if self.restored is None or found.declarations_only_engine:
             return False
         declared = self.restored.declarations
@@ -203,7 +297,16 @@ class _Decision:
         living = living_declarations(
             self.input.own_hand.concealed_tiles, own.melds, sorted(declared, key=repr)
         )
-        return found.declarations_only_restored == declared - set(living)
+        only_restored = any(
+            type(action) is lisjong.RiichiAction for action in found.only_restored
+        )
+        return (
+            found.declarations_only_restored == declared - set(living)
+            and any(
+                type(action) is lisjong.RiichiAction for action in self.restored.actions
+            )
+            and only_restored == (not living)
+        )
 
 
 def explain(
@@ -220,6 +323,9 @@ def explain(
         if not at.used_up_riichi(found):
             return None
         items.add(Item.USED_UP_RIICHI)
+    for action in (*found.only_engine, *found.only_restored):
+        if type(action) is lisjong.RonAction and not at.ron_here(action):
+            return None
     for action in found.only_engine:
         match action:
             case lisjong.RonAction() if not standard and at.kokushi_on_a_closed_kan():
@@ -227,7 +333,7 @@ def explain(
             case lisjong.RonAction() if standard and at.yakuless_wait_passed():
                 items.add(Item.YAKULESS_WAIT_PASSED)
             case lisjong.AnkanAction() if (
-                standard and at.closed_kan_after_riichi(action) is False
+                standard and at.closed_kan_after_riichi(action) == "2c"
             ):
                 items.add(Item.CLOSED_KAN_AFTER_RIICHI)
             case lisjong.ChiAction() if standard and at.chi_without_a_discard(action):
@@ -242,13 +348,10 @@ def explain(
                 items.add(Item.FURITEN_AFTER_A_CALL)
             case lisjong.AnkanAction() if standard and at.closed_kan_after_riichi(
                 action
-            ):
+            ) in ("2a", "2b"):
                 items.add(Item.CLOSED_KAN_AFTER_RIICHI)
-            case lisjong.RiichiAction() if (
-                Item.USED_UP_RIICHI in items
-                and found.declarations_only_restored == at.restored.declarations
-            ):
-                pass
+            case lisjong.RiichiAction() if Item.USED_UP_RIICHI in items:
+                pass  # 宣言牌との対応は、used_up_riichiが確かめている
             case _:
                 return None
     return frozenset(items)

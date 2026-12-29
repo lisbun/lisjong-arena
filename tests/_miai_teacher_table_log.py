@@ -13,7 +13,7 @@
 
 import copy
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from _miai_teacher_legal import SEATS
 from _miai_teacher_positions import label
@@ -42,6 +42,7 @@ from lisjong_engine.wall import Wall
 from lisjong_arena.lisjong_engine.decision import build_decision
 from lisjong_arena.miai_teacher.log_answers import Situation, prepare_game
 from lisjong_arena.miai_teacher.tiles import tile_name
+from lisjong_arena.riichienv.adapter.tile_conversion import tile_from_mjai
 
 MODE = "4p-red-half"
 WALL_OFFSET = 14
@@ -356,14 +357,49 @@ def differences(played: PlayedRound, restored: Restored) -> list[Difference]:
     return found
 
 
+ADDED_KAN = "added kan"
+
+
+def with_added_kan(event: dict, players: tuple) -> tuple | None:
+    """``event`` の加槓を、対象のポンへ先に入れた ``players``。対象がちょうど1つでなければNone。"""
+    if event["type"] != "kakan":
+        return None
+    added = tile_from_mjai(event["pai"])
+    used = sorted(map(repr, map(tile_from_mjai, event["consumed"])))
+    actor = players[event["actor"]]
+    pons = [
+        index
+        for index, meld in enumerate(actor.melds)
+        if meld.kind is lisjong.MeldKind.PON and sorted(map(repr, meld.tiles)) == used
+    ]
+    if len(pons) != 1:
+        return None
+    melds = list(actor.melds)
+    pon = melds[pons[0]]
+    if pon.called_tile.tile_type != added.tile_type:
+        return None
+    melds[pons[0]] = replace(
+        pon, kind=lisjong.MeldKind.KAKAN, tiles=(*pon.tiles, added)
+    )
+    changed = list(players)
+    changed[event["actor"]] = replace(actor, melds=tuple(melds))
+    return tuple(changed)
+
+
 def input_differences(played: PlayedRound, restored: Restored) -> list[tuple[Key, str]]:
-    """両方にある判断の、席から見える入力の違い。残り牌数は数え方の差（14）を除く。"""
+    """両方にある判断の、席から見える入力の違い。残り牌数は数え方の差（14）を除く。
+
+    加槓への応答で、復元だけが加槓の牌を先に副露へ入れる違いは ``ADDED_KAN`` と呼ぶ。対象のポンに
+    その牌（赤の区別を含む）が1枚加わる以外の違いが少しでもあれば、``players`` のまま返す。
+    """
     found = []
     for key in played.choices.keys() & restored.choices.keys():
         ours, theirs = played.choices[key].input, restored.choices[key].input
         for name in ("self_seat", "players"):
             if getattr(ours, name) != getattr(theirs, name):
-                found.append((key, name))
+                shown = with_added_kan(played.events[key[1]], ours.players)
+                early = name == "players" and shown == theirs.players
+                found.append((key, ADDED_KAN if early else name))
         if (
             sorted(map(repr, ours.own_hand.concealed_tiles)),
             ours.own_hand.drawn_tile,

@@ -7,15 +7,18 @@ A＝段階A専用のengineとルール、S＝標準のengineとルール、R＝�
 表の ``ROWS`` は、実行の前に決めた期待値。ここにない違いが1つでも出れば失敗する。
 """
 
+import random
 import unittest
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cache
 
-from _miai_teacher_exceptions import Item, explain
-from _miai_teacher_legal import SEATS, scripted_wall
-from _miai_teacher_positions import KNOWN, OTHERS
+from _miai_teacher_exceptions import Item, _Decision, _standard_keeps, explain
+from _miai_teacher_legal import KINDS, SEATS, Hand, scripted_wall, waits
+from _miai_teacher_positions import KNOWN, OTHERS, riichi_then_draw
 from _miai_teacher_table_log import (
+    ADDED_KAN,
     Choice,
     Difference,
     PlayedRound,
@@ -24,9 +27,13 @@ from _miai_teacher_table_log import (
     input_differences,
     play_scene,
     restore,
+    with_added_kan,
 )
 from lisjong import policy_contract as lisjong
+from lisjong_engine.kan import is_riichi_ankan_allowed
+from lisjong_engine.meld import Ankan
 from lisjong_engine.rules import RiichiAnkanPolicy, RuleSet
+from lisjong_engine.tile import STANDARD_TILES
 
 from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.miai_teacher.rules import stage_a_rules
@@ -115,6 +122,11 @@ def riichi_on_four_held_tiles() -> Scene:
         N: "P P F F 6s 6s 7s 7s 8s 8s W W C",
     }
     return Scene(scripted_wall(hands, "S"), ((E, "discard S drawn"),), 67)
+
+
+def closed_kan_allowed_by_both(rule_set):
+    """1mの使い方は刻子だけで、待ちは5p・8p。暗槓しても何も変わらない。"""
+    return riichi_then_draw(rule_set, "1m 1m 1m 4s 5s 6s 4p 5p 6p 6p 7p 9s 9s", "1m")
 
 
 def fourth_kan_by_two_seats() -> Scene:
@@ -223,6 +235,7 @@ ROWS = {
 """項目3（嶺上牌の後の最後の打牌）は、見送ると復元できないので、下で別に確かめる。"""
 
 SAME = {
+    "closed kan allowed by both": lambda: known(closed_kan_allowed_by_both),
     "chi with a discard left": lambda: three_melds("2m 3m 4m 5m"),
     "added kan with another pon": lambda: known(OTHERS["added kan with another pon"]),
     "win on the last draw": lambda: known(OTHERS["win on the last draw"]),
@@ -246,6 +259,15 @@ def rounds(name: str) -> tuple[PlayedRound, Restored]:
 
 def _types(found) -> list[str]:
     return sorted(type(action).__name__ for action in found)
+
+
+def _last_turn(side) -> tuple[int, int]:
+    """東家の最後の手番。"""
+    return max(
+        key
+        for key, choice in side.choices.items()
+        if key[0] == 0 and choice.input.own_hand.drawn_tile is not None
+    )
 
 
 def _won(events: list, actor: int, target: int, tile: str) -> list:
@@ -342,15 +364,77 @@ class RuleTableTest(unittest.TestCase):
         """加槓への応答では、復元だけが、加えた牌を先に副露へ入れる。選べる手はロンだけ。"""
         played, restored = rounds("ron on an added kan")
         [(key, name)] = input_differences(played, restored)
-        self.assertEqual((key[0], name), (2, "players"))
+        self.assertEqual((key[0], name), (2, ADDED_KAN))
         self.assertEqual(played.events[key[1]]["type"], "kakan")
-        ours = played.choices[key].input.players
-        theirs = restored.choices[key].input.players
-        self.assertEqual(ours[1:], theirs[1:])
-        self.assertEqual(ours[0].melds[0].kind, lisjong.MeldKind.PON)
-        self.assertEqual(theirs[0].melds[0].kind, lisjong.MeldKind.KAKAN)
-        self.assertEqual(replace(ours[0], melds=theirs[0].melds), theirs[0])
-        self.assertEqual(_types(played.choices[key].actions), [RON])
+        for side in (played, restored):
+            self.assertEqual(_types(side.choices[key].actions), [RON])
+        # 違いは1つだけなので、この後の共通の判断は、入力も一致に戻っている
+        common = played.choices.keys() & restored.choices.keys()
+        self.assertTrue(any(index > key[1] for _, index in common))
+
+    def test_only_the_added_tile_may_differ_during_the_reaction(self):
+        """加槓の牌が1枚加わる以外の違いは、隠さずに報告する。"""
+        played, restored = rounds("ron on an added kan")
+        [(key, _)] = input_differences(played, restored)
+        seen = restored.choices[key].input
+        first, second, *rest = seen.players
+        [kan] = first.melds
+        tile, seat = tile_from_mjai, lisjong.Seat
+        other = lisjong.PublicMeld(
+            lisjong.MeldKind.PON, (tile("9s"),) * 3, seat(3), tile("9s")
+        )
+        wrong = lisjong.PublicMeld(
+            lisjong.MeldKind.KAKAN, (tile("4m"),) * 4, kan.from_seat, tile("4m")
+        )
+        for name, players in {
+            "another tile": (replace(first, melds=(wrong,)), second, *rest),
+            "another source": (
+                replace(first, melds=(replace(kan, from_seat=seat(3)),)),
+                second,
+                *rest,
+            ),
+            "one more meld": (replace(first, melds=(kan, other)), second, *rest),
+            "another seat": (first, replace(second, melds=(other,)), *rest),
+            "the river": (replace(first, discards=()), second, *rest),
+        }.items():
+            with self.subTest(name=name):
+                changed = replace(seen, players=players)
+                choice = replace(restored.choices[key], input=changed)
+                choices = {**restored.choices, key: choice}
+                self.assertEqual(
+                    input_differences(played, replace(restored, choices=choices)),
+                    [(key, "players")],
+                )
+
+    def test_the_red_five_of_an_added_kan(self):
+        """対象のポンは元の3枚で選び、加える牌の赤も区別する。"""
+        played, _ = rounds("ron on an added kan")
+        players = next(iter(played.choices.values())).input.players
+        five, red = tile_from_mjai("5m"), tile_from_mjai("5mr")
+        nine = tile_from_mjai("9s")
+        pons = tuple(
+            lisjong.PublicMeld(lisjong.MeldKind.PON, tiles, lisjong.Seat(1), tiles[0])
+            for tiles in ((nine,) * 3, (five,) * 3)
+        )
+        table = (replace(players[0], melds=pons), *players[1:])
+        kan = {"type": "kakan", "actor": 0, "pai": "5mr", "consumed": ["5m"] * 3}
+        shown = with_added_kan(kan, table)
+        self.assertEqual(shown[1:], table[1:])
+        self.assertEqual(shown[0].melds[0], pons[0])
+        self.assertEqual(shown[0].melds[1].kind, lisjong.MeldKind.KAKAN)
+        self.assertEqual(sorted(shown[0].melds[1].tiles, key=repr).count(red), 1)
+        self.assertNotEqual(with_added_kan({**kan, "pai": "5m"}, table), shown)
+        for wrong in (
+            {"consumed": ["5m", "5m", "5mr"]},
+            {"pai": "4m"},
+            {"actor": 1},
+            {"type": "daiminkan"},
+        ):
+            self.assertIsNone(with_added_kan({**kan, **wrong}, table), wrong)
+
+    def test_a_closed_kan_that_changes_nothing_is_offered_by_both(self):
+        for side in rounds("closed kan allowed by both"):
+            self.assertIn(ANKAN, _types(side.choices[_last_turn(side)].actions))
 
     def test_the_last_discard_after_a_kan(self):
         """項目3。Aと復元はロンを出し、Sは出さない。見送った局は、復元そのものができない。"""
@@ -557,7 +641,11 @@ class Case:
         """自分の最初の打牌を ``tile`` だったことにする。"""
         key = self.found.key
         side = self.played.choices.get(key) or self.restored.choices[key]
-        first, *rest = side.input.players[key[0]].discards
+        discards = side.input.players[key[0]].discards
+        if not discards:
+            borrowed = rounds("yakuless wait, passed")[0].choices.values()
+            discards = max((c.input.players[0].discards for c in borrowed), key=len)[:1]
+        first, *rest = discards
         return self.own(discards=(replace(first, tile=_tile(tile)), *rest))
 
     def wall(self, left: int) -> Case:
@@ -583,6 +671,46 @@ class Case:
         else:
             del choices[seat, index]
         return replace(self, played=replace(self.played, choices=choices))
+
+    def four_kans(self) -> Case:
+        """ほかの1席が、すでに4つ槓している。"""
+        seat = (self.found.key[0] + 1) % 4
+        melds = tuple(
+            lisjong.PublicMeld(lisjong.MeldKind.ANKAN, (_tile(name),) * 4, None, None)
+            for name in ("E", "S", "W", "N")
+        )
+
+        def change(seen):
+            players = list(seen.players)
+            players[seat] = replace(players[seat], melds=melds)
+            return replace(seen, players=tuple(players))
+
+        return self.seen(change)
+
+    def ron_on(self, tile: str) -> Case:
+        """今の牌と、そのロンの両方を ``tile`` に変える。"""
+
+        def changed(found):
+            return frozenset(replace(ron, winning_tile=_tile(tile)) for ron in found)
+
+        found = replace(
+            self.found,
+            only_engine=changed(self.found.only_engine),
+            only_restored=changed(self.found.only_restored),
+        )
+        return replace(self.event(self.found.key[1], pai=tile), found=found)
+
+    def open_with(self, tiles: str, *more: str) -> Case:
+        """自分の副露を、その牌の3枚か4枚のポン・大明槓だけにする。"""
+        melds = []
+        for group in (tiles, *more):
+            held = tuple(map(_tile, group.split()))
+            kind = "PON" if len(held) == 3 else "DAIMINKAN"
+            source = lisjong.Seat((self.found.key[0] + 1) % 4)
+            melds.append(
+                lisjong.PublicMeld(lisjong.MeldKind[kind], held, source, held[0])
+            )
+        return self.own(melds=tuple(melds))
 
     def where(self, kind: str, **fields) -> int:
         """最後に起きた、その種類のイベントの位置。"""
@@ -610,6 +738,44 @@ def last_discard_case() -> Case:
     return Case(played, restored, found)
 
 
+def _hand_with_four(rng: random.Random) -> tuple | None:
+    """4枚目を引いた聴牌の手。3回に1回は、先に暗槓を1つ持つ。(手, 牌, 手の牌, 副露)"""
+    kinds, melds = [], ()
+    kind, start = rng.randrange(34), rng.randrange(3) * 9
+    own_kan = rng.random() < 1 / 3
+    if own_kan:
+        melds = (rng.randrange(start, start + 9),)
+    for _ in range(3 - own_kan):
+        low = start + rng.randrange(7)
+        run = rng.random() < 0.7
+        kinds += [low, low + 1, low + 2] if run else [start + rng.randrange(9)] * 3
+    if rng.random() < 0.7:
+        kind = start + rng.randrange(9)
+    if not own_kan and rng.random() < 0.2:
+        # 刻子3つにも順子3つにも読める形を、必ず一定数含める
+        kind = start + rng.randrange(7)
+        kinds[:6] = [kind + 1] * 3 + [kind + 2] * 3
+    kinds += [kind] * 3 + [start + rng.randrange(9)]
+    held = Counter([*kinds, kind])
+    if held[kind] != 4 or any(
+        held[tile] + 4 * (tile in melds) > 4 for tile in (*held, *melds)
+    ):
+        return None
+    hand = object.__new__(Hand)
+    hand.counts = tuple(held[tile] for tile in KINDS)
+    hand.melds = [("ankan", low) for low in melds]
+    before = tuple(n - (tile == kind) for tile, n in enumerate(hand.counts))
+    if not waits(before) or not hand.waits(before):
+        return None
+    copies = {tile: iter(_copies(tile)) for tile in KINDS}
+    tiles = tuple(next(copies[tile]) for tile in held.elements())
+    return hand, kind, tiles, tuple(Ankan(_copies(low)) for low in melds)
+
+
+def _copies(kind: int) -> tuple:
+    return tuple(tile for tile in STANDARD_TILES if tile.tile_type.id == kind)
+
+
 class ConditionTest(unittest.TestCase):
     """手の違いは表のままで、起きる条件だけが違うもの。すべて例外にしない。"""
 
@@ -632,6 +798,8 @@ class ConditionTest(unittest.TestCase):
                 "a kan of its own": base.event(kan, actor=2),
                 "another hand": base.hand("1m 1p 9p 1s 9s E S W N P F C 2m"),
                 "another tile": base.event(kan, consumed=["8m"] * 4),
+                "the wait in the own river": base.river("9m"),
+                "the wait has passed": base.event(kan - 1, type="dahai", pai="9m"),
             },
         )
 
@@ -654,6 +822,7 @@ class ConditionTest(unittest.TestCase):
                     ),
                     f"{name}: another drawn tile": base.drawn("3m"),
                     f"{name}: the last tile": base.wall(0),
+                    f"{name}: four kans": base.four_kans(),
                     f"{name}: the other side": replace(
                         base,
                         found=replace(
@@ -664,6 +833,77 @@ class ConditionTest(unittest.TestCase):
                     ),
                 },
             )
+
+    def test_a_closed_kan_allowed_by_both_rules(self):
+        """標準でも合法な暗槓が片側から消えた違いは、どちら向きでも例外にしない（R1）。"""
+        played, restored = rounds("closed kan allowed by both")
+        none, key = frozenset(), _last_turn(played)
+        [kan] = [a for a in played.choices[key].actions if type(a).__name__ == ANKAN]
+        one = frozenset({kan})
+        for only in ((one, none), (none, one)):
+            found = Difference(key, *only, none, none, False)
+            for engine in ("A", "S"):
+                self.assertIsNone(explain(engine, played, restored, found))
+
+    def test_a_closed_kan_refused_by_both_rules(self):
+        """どちらのルールでも待ちが変わる暗槓は、片側にだけあっても例外にしない。"""
+        if STAGE_A:
+            return self._never_offered("closed kan: another reading")
+        for name in (
+            "closed kan: another reading",
+            "closed kan: a wait used up before",
+        ):
+            base = case(name).own(melds=())
+            # 槓の前は2m・3m待ち、後は2mだけ
+            changed = base.hand("1m 1m 1m 1m 2m 4p 5p 6p 4s 5s 6s 9s 9s 9s")
+            self.assertIsNone(changed.drawn("1m").explained(), name)
+
+    def test_which_closed_kan_it_is(self):
+        """2a・2b・2cの、どれで食い違うのか。段階Aのengineでも、同じ局面から求まる。"""
+        for name, reason in {
+            "closed kan: another reading": "2a",
+            "closed kan: fourth copy of a wait": "2b",
+            "closed kan: a wait used up before": "2c",
+            "closed kan allowed by both": None,
+        }.items():
+            with self.subTest(name=name):
+                played, restored = rounds(name)
+                key = _last_turn(played)
+                none = frozenset()
+                at = _Decision(
+                    played, restored, Difference(key, none, none, none, none, False)
+                )
+                kan = lisjong.AnkanAction(lisjong.Seat(0), (_tile("1m"),) * 4)
+                self.assertEqual(at.closed_kan_after_riichi(kan), reason)
+
+    def test_the_standard_condition_agrees_with_the_engine(self):
+        """標準の暗槓の条件の書き直しを、合成した聴牌の手で、engineの判定と両方向に比べる。"""
+        rng, seen = random.Random(155), Counter()
+        policies = (
+            RiichiAnkanPolicy.PRESERVE_WAIT_ONLY,
+            RiichiAnkanPolicy.PRESERVE_WAIT_AND_DECOMPOSITION,
+        )
+        while sum(seen.values()) < 600:
+            made = _hand_with_four(rng)
+            if made is None:
+                continue
+            hand, kind, tiles, melds = made
+            four = tuple(tile for tile in tiles if tile.tile_type.id == kind)
+            expected = tuple(
+                is_riichi_ankan_allowed(
+                    hand_tiles=tiles,
+                    melds=melds,
+                    drawn_tile=four[0],
+                    tile_ids=tuple(tile.id for tile in four),
+                    policy=policy,
+                )
+                for policy in policies
+            )
+            found = _standard_keeps(hand, kind)
+            self.assertEqual(found, expected, (hand.counts, kind, hand.melds))
+            seen[found] += 1
+        self.assertEqual(len(seen), 3)
+        self.assertGreater(min(seen.values()), 30)
 
     def test_the_last_discard_after_a_kan(self):
         if STAGE_A:
@@ -677,6 +917,9 @@ class ConditionTest(unittest.TestCase):
                 "another yaku": base.hand("2m 3m 4m 2p 3p 4p 2s 3s 4s 6s 7s 8s E"),
                 "another wait": base.hand("1m 2m 3m 5m 6m 7m 2p 3p 4p 6s 7s 8s S"),
                 "the wait in the own river": base.river("E"),
+                "the wait has passed": base.event(
+                    base.where("tsumo", actor=3) + 1, pai="E"
+                ),
             },
         )
 
@@ -690,6 +933,11 @@ class ConditionTest(unittest.TestCase):
             {
                 "the ron was offered": base.ron_offered(passed, True),
                 "nothing passed": base.event(passed, pai="9p"),
+                # R2：ロンが出なかったことは、役がなかった証拠にならない
+                "the passed tile had a yaku": base.event(passed, pai="P"),
+                "the tile now has no yaku": base.ron_on("1m"),
+                "a ron on another tile": replace(base, found=base.ron_on("1m").found),
+                "the passed tile was an added kan": base.event(passed, type="kakan"),
                 "an own discard since": base.event(
                     passed + 1, type="dahai", actor=1, tsumogiri=True, pai="F"
                 ),
@@ -715,10 +963,50 @@ class ConditionTest(unittest.TestCase):
             {
                 "nothing was missed": base.ron_offered(missed, False),
                 "missed again": base.ron_offered(call + 1, True),
+                "a wait passed after the discard": base.event(
+                    call + 2, type="dahai", pai="4m"
+                ),
+                "a wait passed as an added kan": base.event(
+                    call + 2, type="kakan", pai="4m"
+                ),
+                "no yaku now": base.open_with("9s 9s 9s"),
                 "no discard after the call": base.event(call + 1, actor=3),
                 "no call": base.event(call, actor=3),
                 "a draw since": base.event(call + 2, actor=1),
                 "the wait in the own river": base.river("1m"),
+            },
+        )
+
+    def test_a_used_up_riichi(self):
+        """立直そのものと宣言牌の対応を、両方向で確かめる（R3）。どちらのengineでも同じ。"""
+        riichi = frozenset({lisjong.RiichiAction(lisjong.Seat(0))})
+        whole = case("used-up riichi: every tile")
+        part = case("used-up riichi: one of two tiles")
+        self.assertEqual(whole.found.only_restored, riichi)
+        self._refused(
+            whole,
+            {
+                "the engine still offers riichi": replace(
+                    whole, found=replace(whole.found, only_restored=frozenset())
+                )
+            },
+        )
+        self._refused(
+            part,
+            {
+                "the engine lost riichi": replace(
+                    part, found=replace(part.found, only_restored=riichi)
+                ),
+                "neither offers riichi": replace(
+                    part,
+                    restored=replace(
+                        part.restored,
+                        choices={
+                            key: replace(choice, actions=choice.actions - riichi)
+                            for key, choice in part.restored.choices.items()
+                        },
+                    ),
+                ),
             },
         )
 
