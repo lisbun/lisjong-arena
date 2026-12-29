@@ -16,9 +16,11 @@ found = read_own_hanchan(data, spec, placement, run_id)  # 全部を検査して
 same = comparable(data)  # やり直しの時に比べる部分
 ```
 
-- `spec`（`OwnGameSpec`）は、seed、教師、自作席、Arenaの版、環境、計画のdigestを、実行前に固定する。
+- `spec`（`OwnGameSpec`）は、seed、教師、自作席、Arenaの版、環境、計画のdigestを、実行前に固定する。自作席と環境は
+  `canonical_line` の文字列で渡す。もとの辞書を後から変えても、条件は変わらない。
 - `policy` は席の番号を受け取り、新しいPolicyを返す関数。ArenaはLearningをimportしないので、呼ぶ側が渡す。Policyは、
-  実際に読んだモデルから作った `participant` を持つ。`spec.own` と違えば、対局を始めない。
+  実際に読んだモデルから作った `participant` を持つ。2席とも `spec.own` と
+  比べ、違えば対局を始めない。対局の後にも、変わっていないことを確かめる。
 - 環境がspecと違えば、`OwnGames` を作れない。
 
 | 呼ぶ側が持つこと | 理由 |
@@ -54,6 +56,8 @@ same = comparable(data)  # やり直しの時に比べる部分
 | `kind` | 観測の判断の種類 | 直前の行の種類 |
 | `seen` | 観測と合法手のハッシュ | 保存した入力と合法手のハッシュ |
 | `chosen` | engineが適用した手 | 選んだ手 |
+
+比べる時は、`chosen` の中まで型も見る（0・`false`・0.0 は違う値）。行の中の数も、同じように型を決めて読む。
 
 `round` と `kind` と3つの数の組は、席ごとに1つの判断だけを指す。局の番号は、局単位recordのその番号の局と、場風・局・本場・
 供託・親・点が同じことも確かめる。

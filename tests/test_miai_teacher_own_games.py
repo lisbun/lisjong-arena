@@ -24,6 +24,7 @@ from lisjong_arena.heuristic_candidate_engine_aabb.errors import EngineAabbRecor
 from lisjong_arena.heuristic_candidate_engine_aabb.kyoku_record import canonical_line
 from lisjong_arena.miai_teacher import block, own_games
 from lisjong_arena.miai_teacher.errors import TeacherStop
+from lisjong_arena.miai_teacher.mjai_stream import require_visible
 from lisjong_arena.miai_teacher.own_games import (
     OwnGames,
     OwnGameSpec,
@@ -49,9 +50,9 @@ ENVIRONMENT = {
 SPEC = OwnGameSpec(
     seed=0,
     teacher=BOT,
-    own=OWN,
+    own=canonical_line(OWN),
     arena_revision=ARENA_REVISION,
-    environment=ENVIRONMENT,
+    environment=canonical_line(ENVIRONMENT),
     plan_digest="2" * 64,
 )
 
@@ -149,7 +150,9 @@ class OwnGamesTest(unittest.TestCase):
     def test_a_record_of_something_else_is_refused(self):
         (_, placement, *_), data = next(iter(self.data.items()))
         other = dataclasses.replace(SPEC, plan_digest="3" * 64)
-        model = dataclasses.replace(SPEC, own={**OWN, "configuration": {}})
+        model = dataclasses.replace(
+            SPEC, own=canonical_line({**OWN, "configuration": {}})
+        )
         for name, changes in {
             "placement": {"placement": placement + 1},
             "plan": {"spec": other},
@@ -347,6 +350,87 @@ class OwnGamesTest(unittest.TestCase):
             with self.subTest(changed=changed[:9]), self.assertRaises(TeacherStop):
                 self._read(changed, self.games[0][1])
 
+    def test_every_number_keeps_its_type(self):
+        """0・False・0.0 のように、``==`` では同じになる値への変更が、どの項目でも止まる。"""
+
+        def others(value):
+            if type(value) is int:
+                yield float(value)
+                if value in (0, 1):
+                    yield bool(value)
+            elif type(value) is bool:
+                yield int(value)
+
+        def places(value, path=()):
+            items = value.items() if type(value) is dict else enumerate(value)
+            for name, item in items:
+                if type(item) in (dict, list):
+                    yield from places(item, (*path, name))
+                else:
+                    yield path, name, item
+
+        def named(path):
+            return ".".join("*" if type(x) is int else x for x in path)
+
+        game = self.games[-1]
+        document = json.loads(self.data[game])
+        done = set()
+
+        def attempt(label):
+            done.add(label)
+            data = canonical_line(document).encode()
+            with self.subTest(label=label), self.assertRaises(TeacherStop):
+                self._read(data, game[1])
+
+        def every(root, prefix, write=lambda: None):
+            for path, name, value in list(places(root)):
+                for other in others(value):
+                    label = f"{prefix}{named((*path, name))} {type(other).__name__}"
+                    if label in done:
+                        continue
+                    at = root
+                    for step in path:
+                        at = at[step]
+                    at[name] = other
+                    write()
+                    attempt(label)
+                    at[name] = value
+                    write()
+
+        every(document, "")
+        transcript = document["teacher_seats"][0]["transcript"]
+        lines = document["own_seats"][0]["lines"]
+        for prefix, rows in (("own", lines), ("teacher", transcript)):
+            for index, row in enumerate(rows):
+                event = json.loads(row if prefix == "own" else row[0])
+
+                def write(rows=rows, index=index, event=event):
+                    text = json.dumps(event, separators=(",", ":"))
+                    if type(rows[index]) is str:
+                        rows[index] = text
+                    else:
+                        rows[index][0] = text
+
+                every(event, f"{prefix} {event['type']} ", write)
+        self.assertLessEqual(
+            {
+                *("seed bool", "seed float", "placement bool", "placement float"),
+                *("requests.*.*.round bool", "requests.*.*.round float"),
+                *("requests.*.*.chosen.actor float", "teacher_seats.*.seat bool"),
+                *("requests.*.*.chosen.tsumogiri int", "own dahai tsumogiri int"),
+                *("own start_kyoku scores.* float", "teacher tsumo actor float"),
+            },
+            done,
+        )
+        self.assertEqual(canonical_line(document).encode(), self.data[game])
+
+        start = next(e for e in map(json.loads, lines) if e["type"] == "start_kyoku")
+        seat = document["own_seats"][0]["seat"]
+        require_visible({**start, "scores": [0, 1, 0, 0]}, seat)
+        for name, value in (("scores", [0, True, 0, 0]), ("tehais", [["?", 1]] * 4)):
+            with self.subTest(name=name), self.assertRaises(TeacherStop):
+                require_visible({**start, name: value}, seat)
+
     def test_a_seat_of_another_game_is_refused(self):
         """同じ条件・同じ席でも、別の対局の記録は混ぜられない。"""
         game = self.games[0]
@@ -374,6 +458,55 @@ class OwnGamesTest(unittest.TestCase):
             self.assertTrue(all(bot.closed for bot in InProcessBot.created))
         with self.assertRaisesRegex(TeacherStop, "environment_mismatch"):
             play("riichi", 0, environment=MEASURED | {"host": {}})
+
+    def test_both_seats_are_compared_with_the_value_fixed_before(self):
+        """共有した設定を、席ごとに、または対局の途中で書き換えても通らない。"""
+
+        def settings(letter):
+            return {**OWN, "configuration": {"model_sha256": letter * 64}}
+
+        class Unused(OwnPolicy):
+            def choose_action(self, decision):
+                raise AssertionError("the game has started")
+
+        for first, second in ("de", "ed", "ee"):
+            shared = copy.deepcopy(OWN)
+            spec = dataclasses.replace(SPEC, own=canonical_line(shared))
+            letters = iter((first, second))
+
+            def policy(index, shared=shared, letters=letters):
+                shared.update(settings(next(letters)))
+                found = Unused(random.Random(index), 0.5)
+                found.participant = copy.deepcopy(shared)
+                return found
+
+            one, two = playing("calls")
+            with self.subTest(letters=first + second), one, two:
+                games = OwnGames(spec, policy, wheel_path="unused")
+                with self.assertRaisesRegex(TeacherStop, "participant_mismatch"):
+                    games.play(1, RUN)
+                self.assertEqual(spec, SPEC)
+
+        class Changing(OwnPolicy):
+            def choose_action(self, decision):
+                self.participant = settings("e")
+                return super().choose_action(decision)
+
+        with self.assertRaisesRegex(TeacherStop, "participant_mismatch"):
+            play("calls", 1, policy=lambda i: Changing(random.Random(f"1 {i}"), 0.5))
+
+    def test_the_conditions_do_not_change_with_the_given_values(self):
+        own, environment = copy.deepcopy(OWN), copy.deepcopy(ENVIRONMENT)
+        spec = dataclasses.replace(
+            SPEC, own=canonical_line(own), environment=canonical_line(environment)
+        )
+        before = spec.digest
+        own["configuration"]["model_sha256"] = "e" * 64
+        environment["host"].clear()
+        self.assertEqual((spec, spec.digest), (SPEC, before))
+        found = json.loads(spec.own)
+        found["configuration"].clear()
+        self.assertEqual(spec.digest, before)
 
     def test_a_policy_is_new_in_every_hanchan(self):
         kept = {}
@@ -424,14 +557,18 @@ class OwnGameSpecTest(unittest.TestCase):
         def provenance(**changes):
             arena = ENVIRONMENT["arena"]
             found = {**arena["provenance"], **changes}
-            return {**ENVIRONMENT, "arena": {**arena, "provenance": found}}
+            changed = {**ENVIRONMENT, "arena": {**arena, "provenance": found}}
+            return canonical_line(changed)
 
         for changes in (
             {"seed": True},
             {"seed": -1},
-            {"own": {"identity": "x"}},
-            {"own": {**OWN, "identity": ""}},
-            {"own": {**OWN, "identity": BOT.identity}},
+            {"own": OWN},
+            {"own": json.dumps(OWN, indent=1)},
+            {"own": canonical_line({"identity": "x"})},
+            {"own": canonical_line({**OWN, "identity": ""})},
+            {"own": canonical_line({**OWN, "identity": BOT.identity})},
+            {"environment": ENVIRONMENT},
             {"plan_digest": None},
             {"plan_digest": "2" * 63},
             {"arena_revision": "main"},

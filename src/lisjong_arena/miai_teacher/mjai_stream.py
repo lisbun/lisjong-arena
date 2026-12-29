@@ -410,16 +410,33 @@ _FIELDS = {
     "end_game": (),
 }
 """渡してよい行の種類と項目。これ以外が混ざれば送らずに止める。"""
+_TYPES = {
+    **dict.fromkeys(("actor", "honba", "kyoku", "kyotaku", "oya", "target"), int),
+    **dict.fromkeys(("bakaze", "dora_marker", "pai"), str),
+    "tsumogiri": bool,
+}
+
+
+def _typed(name: str, value: object) -> bool:
+    """値の型。``==`` では同じになる 0・``False``・0.0 を区別する。"""
+    if name == "tehais":
+        return type(value) is list and all(_typed("consumed", x) for x in value)
+    if name in ("consumed", "scores"):
+        item = int if name == "scores" else str
+        return type(value) is list and all(type(x) is item for x in value)
+    return type(value) is _TYPES[name]
 
 
 def require_visible(event: Mapping, seat: int) -> None:
-    """決めた項目だけを持ち、他家の配牌とツモが ``?`` だけであること。
+    """決めた項目と型だけを持ち、他家の配牌とツモが ``?`` だけであること。
 
     送る直前と、保存物の読込時に使う。
     """
     kind = event.get("type")
     if kind not in _FIELDS or set(event) != {"type", *_FIELDS[kind]}:
         raise TeacherStop("hidden_information", f"unexpected fields in {kind!r}")
+    if not all(_typed(name, event[name]) for name in _FIELDS[kind]):
+        raise TeacherStop("event_stream_mismatch", f"a value of another type in {kind}")
     if kind == "start_kyoku":
         hidden = [hand for index, hand in enumerate(event["tehais"]) if index != seat]
     elif kind == "tsumo" and event["actor"] != seat:

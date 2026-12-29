@@ -92,35 +92,49 @@ def _require(condition: bool, detail: str) -> None:
         raise _wrong(detail)
 
 
+def _same(one: object, other: object) -> bool:
+    """入れ子の中の型まで同じか。``==`` では、0 と ``False`` と 0.0 が同じになる。"""
+    return canonical_line(one) == canonical_line(other)
+
+
 # -- 実行前に固定する値 --------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
 class OwnGameSpec:
-    """同じseedの6半荘の条件。seedと計画が台帳どおりかは、呼ぶ側が先に確かめる。"""
+    """同じseedの6半荘の条件。seedと計画が台帳どおりかは、呼ぶ側が先に確かめる。
+
+    ``own`` と ``environment`` は、作った時の中身を ``canonical_line`` の文字列で持つ。渡した辞書を
+    後から変えても、条件もdigestも変わらない。
+    """
 
     seed: int
     teacher: ExternalBot
-    own: Mapping
-    """自作席の ``identity`` と ``configuration``（モデルのSHA-256など）。"""
+    own: str
+    """``canonical_line`` にした、自作席の ``identity`` と ``configuration``（モデルのSHA-256など）。"""
     arena_revision: str
-    environment: Mapping
-    """``measure_environment`` が返した、実行するprocessの環境。"""
+    environment: str
+    """``canonical_line`` にした、``measure_environment`` の値。実行するprocessの環境。"""
     plan_digest: str
     """seedと割付を固定した計画のdigest。"""
 
     def __post_init__(self) -> None:
         if type(self.seed) is not int or self.seed < 0:
             raise ValueError("the seed must be a whole number")
-        if set(self.own) != {"configuration", "identity"} or not (
-            type(self.own["identity"]) is str and self.own["identity"]
+        for name in ("own", "environment"):
+            text = getattr(self, name)
+            if type(text) is not str or canonical_line(parse_json_text(text)) != text:
+                raise ValueError(f"{name} must be the text of canonical_line")
+        own = parse_json_text(self.own)
+        if set(own) != {"configuration", "identity"} or not (
+            type(own["identity"]) is str and own["identity"]
         ):
             raise ValueError("the own seat needs an identity and a configuration")
-        if self.own["identity"] == self.teacher.identity:
+        if own["identity"] == self.teacher.identity:
             raise ValueError("the teacher and the own seat need different identities")
         require_hex(self.arena_revision, 40, "arena_revision")
         require_hex(self.plan_digest, 64, "plan_digest")
-        provenance = self.environment["arena"]["provenance"]
+        provenance = parse_json_text(self.environment)["arena"]["provenance"]
         if provenance["lisjong_engine_revision"] != ENGINE_REVISION:
             raise ValueError("the environment has another lisjong-engine revision")
         if provenance["lisjong_arena_revision"] != self.arena_revision:
@@ -131,10 +145,10 @@ class OwnGameSpec:
         return document_identity(
             {
                 "arena_revision": self.arena_revision,
-                "environment": dict(self.environment),
+                "environment": parse_json_text(self.environment),
                 "participants": {
                     ROLE_TEACHER: self.teacher.to_document(),
-                    ROLE_POLICY: dict(self.own),
+                    ROLE_POLICY: parse_json_text(self.own),
                 },
                 "plan_digest": self.plan_digest,
                 "protocol": PROTOCOL_ID,
@@ -147,7 +161,7 @@ class OwnGameSpec:
     def expected(self, placement: int) -> ExpectedHanchan:
         names = {
             ROLE_TEACHER: self.teacher.identity,
-            ROLE_POLICY: self.own["identity"],
+            ROLE_POLICY: parse_json_text(self.own)["identity"],
         }
         return ExpectedHanchan(
             self.seed,
@@ -253,9 +267,11 @@ def require_same_requests(record: OwnSeatRecord, requests: Sequence[Mapping]) ->
     """自席の判断が、engineが求めた手と、順番どおりに1件ずつ同じこと。"""
     found = _recorded(record)
     for index, (own, asked) in enumerate(zip(found, requests, strict=False)):
-        if own != asked:
-            names = sorted(k for k in own if own[k] != asked.get(k)) or ["fields"]
-            raise _wrong(f"seat {record.seat}: request {index} differs: {names}")
+        if not _same(own, asked):
+            names = [k for k in sorted(own) if not _same(own[k], asked.get(k))]
+            raise _wrong(
+                f"seat {record.seat}: request {index} differs: {names or ['fields']}"
+            )
     if len(found) != len(requests):
         raise _wrong(
             f"seat {record.seat}: {len(found)} decisions for {len(requests)} requests"
@@ -302,19 +318,23 @@ class OwnGames:
         wheel_path: str,
         check: Callable[[], None] = lambda: None,
     ) -> None:
-        if block.measure_environment(wheel_path) != spec.environment:
+        if canonical_line(block.measure_environment(wheel_path)) != spec.environment:
             raise TeacherStop("environment_mismatch", "the spec has another one")
         self._spec, self._policy, self._check = spec, policy, check
         self._given: list[Policy] = []
 
     def _new_policy(self, index: int) -> Policy:
         policy = self._policy(index)
+        self._require_participant(policy)
         if any(policy is other for other in self._given):
             raise TeacherStop("participant_mismatch", "a policy is used again")
         self._given.append(policy)
-        if policy.participant != dict(self._spec.own):
-            raise TeacherStop("participant_mismatch", "another own seat than the spec")
         return policy
+
+    def _require_participant(self, policy: Policy) -> None:
+        """両席とも、実行前に固定した同じ文字列と比べる。"""
+        if canonical_line(policy.participant) != self._spec.own:
+            raise TeacherStop("participant_mismatch", "another own seat than the spec")
 
     def play(self, placement: int, run_id: str) -> bytes:
         """1半荘を実行し、読む時と同じ検査に通った記録を返す。"""
@@ -354,6 +374,8 @@ class OwnGames:
         for index, seat in own.items():
             with block.at_seat(placement, index):
                 records[index] = seat.close()
+        for policy in self._given[-len(own) :]:
+            self._require_participant(policy)  # 対局の間も変わっていないこと
         hanchans, events, _ = build_records(
             [
                 HanchanCapture(
@@ -444,13 +466,15 @@ def read_own_hanchan(
     data: bytes, spec: OwnGameSpec, placement: int, run_id: str
 ) -> VerifiedOwnHanchan:
     """``spec``・``placement``・``run_id`` は、記録の外で決めた値を渡す。"""
-    if placement not in PLACEMENTS:
+    if type(placement) is not int or placement not in PLACEMENTS:
         raise ValueError("the placement must be in 0..5")
     try:
         document = _document(data)
         _require(
-            (document["spec_digest"], document["seed"], document["placement"])
-            == (spec.digest, spec.seed, placement),
+            _same(
+                [document[k] for k in ("spec_digest", "seed", "placement")],
+                [spec.digest, spec.seed, placement],
+            ),
             "the record belongs to another spec or hanchan",
         )
         _require(document["run"]["run_id"] == run_id, "the record is of another run")
@@ -477,7 +501,7 @@ def _verified(document: Mapping, spec: OwnGameSpec, placement: int):
 
     rows, usages = document["teacher_seats"], document["run"]["teacher_usage"]
     _require(
-        [row["seat"] for row in rows] == _seats(placement, ROLE_TEACHER),
+        _same([row["seat"] for row in rows], _seats(placement, ROLE_TEACHER)),
         "other teacher seats",
     )
     for row, usage in zip(rows, usages, strict=True):
