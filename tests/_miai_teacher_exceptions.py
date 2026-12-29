@@ -22,7 +22,13 @@ from _miai_teacher_legal import (
     has_yaku,
     waits,
 )
-from _miai_teacher_table_log import Choice, Difference, PlayedRound, Restored
+from _miai_teacher_table_log import (
+    Choice,
+    Difference,
+    PlayedRound,
+    Restored,
+    differences,
+)
 from lisjong import policy_contract as lisjong
 
 from lisjong_arena.miai_teacher.riichi_waits import living_declarations
@@ -309,6 +315,59 @@ class _Decision:
         )
 
 
+def declares_its_own_tiles(side: PlayedRound | Restored, key: tuple) -> bool:
+    """立直を選んだ直後の打牌の候補が、直前の判断でその側が示した宣言牌と、過不足なく同じか。
+
+    赤と、手出し・ツモ切りも区別する。両側から同じ牌が落ちても、ここで分かる。
+    """
+    before, now = side.choices.get((key[0], key[1] - 1)), side.choices.get(key)
+    return (
+        before is not None
+        and now is not None
+        and bool(before.declarations)
+        and any(type(action) is lisjong.RiichiAction for action in before.actions)
+        and now.actions == before.declarations
+        and not now.declarations
+    )
+
+
+def _continues_a_used_up_riichi(
+    engine: str, played: PlayedRound, restored: Restored, found: Difference
+) -> bool:
+    """直前の判断で認めた項目7の、同じ余分な宣言牌が、宣言牌を切る判断にも出ているだけか。"""
+    seat, index = found.key
+    drawn, reach, thrown = played.events[index - 1 : index + 2]
+    if (
+        (reach["type"], reach["actor"]) != ("reach", seat)
+        or (drawn["type"], drawn.get("actor")) != ("tsumo", seat)
+        or (thrown["type"], thrown.get("actor")) != ("dahai", seat)
+        or found.only_engine
+        or found.declarations_only_engine
+        or found.declarations_only_restored
+    ):
+        return False
+    before = [
+        one for one in differences(played, restored) if one.key == (seat, index - 1)
+    ]
+    if (
+        len(before) != 1
+        # 立直そのものは両方にあり、宣言牌の一部だけが違うこと
+        or before[0].only_engine
+        or before[0].only_restored
+        or explain(engine, played, restored, before[0]) != {Item.USED_UP_RIICHI}
+        or not declares_its_own_tiles(played, found.key)
+        or not declares_its_own_tiles(restored, found.key)
+    ):
+        return False
+    chosen = lisjong.DiscardAction(
+        lisjong.Seat(seat), tile_from_mjai(thrown["pai"]), thrown["tsumogiri"]
+    )
+    both = played.choices[found.key].actions & restored.choices[found.key].actions
+    return (
+        found.only_restored == before[0].declarations_only_restored and chosen in both
+    )
+
+
 def explain(
     engine: str, played: PlayedRound, restored: Restored, found: Difference
 ) -> frozenset[Item] | None:
@@ -316,6 +375,10 @@ def explain(
     if engine not in ("A", "S"):
         raise ValueError("an unknown engine")
     if found.unresolved:
+        return None
+    if played.events[found.key[1]]["type"] == "reach":
+        if _continues_a_used_up_riichi(engine, played, restored, found):
+            return frozenset({Item.USED_UP_RIICHI})
         return None
     at = _Decision(played, restored, found)
     standard, items = engine == "S", set()
