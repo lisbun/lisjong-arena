@@ -371,7 +371,8 @@ class SyntheticMatch(MatchState):
     """山だけを差し替えた半荘。局の進行・精算・終了はengineのまま。"""
 
     def __init__(self, walls: Iterator[Wall], **options):
-        super().__init__(seed=0, rules=stage_a_rules(), **options)
+        rules = options.pop("rules", None) or stage_a_rules()
+        super().__init__(seed=0, rules=rules, **options)
         self._walls = walls
 
     def start_round(self) -> RoundState:
