@@ -478,6 +478,89 @@ def _discards_after(match, observation, options, action) -> bool:
         return False
 
 
+class PossibleChoicesTest(unittest.TestCase):
+    """件数の検査が、あり得る判断の並びから作れる件数だけを受理すること。"""
+
+    NN = ("riichi_offered", "riichi_offered_to_nn")
+    KINDS = (
+        (),
+        ("riichi",),  # 和了も合法だった立直
+        ("riichi_offered",),
+        ("riichi_offered", "riichi_declared", "riichi"),
+        NN,
+        (*NN, "riichi_declared", "riichi_declared_by_nn", "riichi"),
+        ("calls_offered",),
+        ("calls_offered", "calls_continuable", "calls_passed"),
+        ("calls_offered", "chi_chosen"),  # 切れる牌の残らないチー。成立すれば止まる
+        *(
+            (*condition, f"{call}_chosen", *formed)
+            for call in ("chi", "pon")
+            for condition in (
+                (),
+                ("calls_offered", "calls_continuable", f"calls_{call}"),
+            )
+            for formed in ((), (f"{call}_formed",))
+        ),
+    )
+    """1つの判断で1になる項目の、全部の組。"""
+
+    def _row(self, *kinds):
+        return Counter(x for kind in kinds for x in ("decisions", *kind))
+
+    def test_exactly_the_possible_counts_are_accepted(self):
+        def key(row):
+            return tuple(row[name] for name in CHOICES)
+
+        rows = {
+            size: {
+                key(self._row(*kinds))
+                for kinds in itertools.combinations_with_replacement(self.KINDS, size)
+            }
+            for size in range(4)
+        }
+        possible = set().union(*rows.values())
+        changed = set(possible)
+        steps = [(i, d) for i in range(len(CHOICES)) for d in (-1, 1)]
+        for row in rows[0] | rows[1] | rows[2]:
+            for (i, one), (j, other) in itertools.combinations(steps, 2):
+                for moves in (((i, one),), ((i, one), (j, other))):
+                    values = list(row)
+                    for index, step in moves:
+                        values[index] += step
+                    if min(values) >= 0:
+                        changed.add(tuple(values))
+        wrong = [
+            row
+            for row in changed
+            if stable_games._possible(dict(zip(CHOICES, row, strict=True)))
+            is not (row in possible)
+        ]
+        self.assertEqual(wrong, [])
+        self.assertGreater(len(changed - possible), 1000)
+
+    def test_the_examples_of_the_review(self):
+        """100判断のうち、NNの条件での立直が1件。記録全体の検査で確かめる。"""
+        row = dict.fromkeys(CHOICES, 0) | self._row(self.KINDS[5], *[()] * 99)
+        empty = dict.fromkeys(CHOICES, 0)
+        hanchan = {"selector_call_counts": [100, 0, 0, 0]}
+        events = {"kyokus": [{"facts": [{"seat": 0, "type": "riichi_declared"}]}]}
+        for changes, accepted in (
+            ({}, True),
+            ({"calls_offered": 99}, True),
+            ({"calls_offered": 100}, False),
+            ({"riichi_declared_by_nn": 0}, False),
+            ({"riichi_declared_by_nn": 0, "riichi_offered_to_nn": 0}, True),
+            ({"riichi_declared_by_nn": 0, "riichi_offered": 2}, True),
+        ):
+            choices = [{**row, **changes}, empty, empty, empty]
+            with self.subTest(changes=changes):
+                if accepted:
+                    stable_games._require_choices(choices, hanchan, events)
+                    continue
+                with self.assertRaisesRegex(TeacherStop, "contradict"):
+                    stable_games._require_choices(choices, hanchan, events)
+
+
 class StableGameSpecTest(unittest.TestCase):
     def test_wrong_values_are_refused(self):
         def provenance(**changes):

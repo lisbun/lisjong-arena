@@ -240,26 +240,40 @@ def _require_choices(choices: object, hanchan: Mapping, events: Mapping) -> None
         if not (
             row["decisions"] == hanchan["selector_call_counts"][seat]
             and row["riichi"] == facts["riichi_declared", seat]
-            and row["chi_formed"] == facts["chi", seat] <= row["chi_chosen"]
-            and row["pon_formed"] == facts["pon", seat] <= row["pon_chosen"]
-            and row["riichi_declared"] <= row["riichi"]
-            and row["riichi_declared"] <= row["riichi_offered"] <= row["decisions"]
-            and row["riichi_declared_by_nn"] <= row["riichi_declared"]
-            and row["riichi_declared_by_nn"] <= row["riichi_offered_to_nn"]
-            and row["riichi_offered_to_nn"] <= row["riichi_offered"]
-            and row["calls_continuable"] <= row["calls_offered"] <= row["decisions"]
-            and row["calls_continuable"]
-            == row["calls_passed"] + row["calls_chi"] + row["calls_pon"]
-            and row["calls_chi"] <= row["chi_chosen"]
-            and row["calls_pon"] <= row["pon_chosen"]
-            # 数えた選択は、どれも別の判断
-            and row["calls_continuable"]
-            + (row["chi_chosen"] - row["calls_chi"])
-            + (row["pon_chosen"] - row["calls_pon"])
-            + row["riichi"]
-            <= row["decisions"]
+            and row["chi_formed"] == facts["chi", seat]
+            and row["pon_formed"] == facts["pon", seat]
+            and _possible(row)
         ):
             raise _wrong(f"seat {seat}: the choices contradict the record")
+
+
+def _possible(row: Mapping[str, int]) -> bool:
+    """この件数になる判断の並びがあるか。どの機会も、別々の判断として ``decisions`` に収まること。"""
+    offered, declared = row["riichi_offered"], row["riichi_declared"]
+    offered_to_nn, by_nn = row["riichi_offered_to_nn"], row["riichi_declared_by_nn"]
+    chi, pon = row["calls_chi"], row["calls_pon"]
+    continuable = row["calls_continuable"]
+    # 切れる牌の残らないチーを選んでも、他家の優先で成立しなければ対局は続く
+    lost = min(
+        row["calls_offered"] - continuable,
+        row["chi_chosen"] - max(chi, row["chi_formed"]),
+    )
+    # calls_offered の外（ロンか大明槓も合法だった応答）で選んだ鳴きの、最も少ない数
+    outside = (row["chi_chosen"] - chi) + (row["pon_chosen"] - pon) - lost
+    return (
+        by_nn <= offered_to_nn
+        and by_nn <= declared <= row["riichi"]
+        and declared - by_nn <= offered - offered_to_nn  # NNの条件の外の立直
+        and continuable <= row["calls_offered"]
+        and continuable == row["calls_passed"] + chi + pon
+        and chi <= row["chi_chosen"] >= row["chi_formed"]
+        and pon <= row["pon_chosen"] >= row["pon_formed"]
+        and offered
+        + (row["riichi"] - declared)  # 和了も合法だった立直
+        + row["calls_offered"]
+        + outside
+        <= row["decisions"]
+    )
 
 
 # -- 対局 ----------------------------------------------------------------------
