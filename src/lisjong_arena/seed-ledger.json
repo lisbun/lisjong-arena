@@ -683,6 +683,28 @@
       "state": "RESERVED"
     },
     {
+      "allocation_identity": "5a2adc115e2edca9c946a829997c61aad8c0b12ed1331e9f8c1bf41ea7fbdccd",
+      "allocation_timestamp": "2026-12-30T05:52:18.797711Z",
+      "arena_revision": "34b08aaad79700a1baa1db8d5f7bf650a26ac5d9",
+      "owner_issue": "lisbun/lisjong-arena#654",
+      "owner_repository": "lisbun/lisjong-arena",
+      "population": "miai-teacher-stage-c",
+      "protocol": "miai-teacher-stage-c-v1",
+      "protocol_revision": "65e6b9b35350fd8c111941fa818d5630c91534c5",
+      "provenance_reference": "https://github.com/lisbun/lisjong-project/issues/155#issuecomment-8211367625",
+      "purpose": "T1 stage C asking again, round 3 of at most 3 (development, not a formal evaluation)",
+      "schema_version": "arena-seed-allocation-v1",
+      "seed_domain": "lisjong-engine-project-standard-v1-hanchan-v1",
+      "seed_membership": {
+        "first": 655068,
+        "kind": "range",
+        "last": 655101
+      },
+      "seed_membership_identity": "a87ad0ad1a68df4822ea3c12609454da09e3c072b0f503a044f6250f7430bda0",
+      "split": "ROUND-3",
+      "state": "RESERVED"
+    },
+    {
       "allocation_identity": "196ab0bd5969ed851ff713765c6a8321c3ff5f8ac5770e5301419d1924c7c81d",
       "allocation_timestamp": "2026-09-24T22:50:21.494309Z",
       "arena_revision": "bfa578d276555852fd5fac273d5d3f29b7ee9d09",
