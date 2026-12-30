@@ -680,7 +680,7 @@
       },
       "seed_membership_identity": "dd3d92ea6943ad98b42636bf8a8b0553980426b34491ef46923bb53911defe79",
       "split": "ROUND-2",
-      "state": "RESERVED"
+      "state": "COMMITTED"
     },
     {
       "allocation_identity": "5a2adc115e2edca9c946a829997c61aad8c0b12ed1331e9f8c1bf41ea7fbdccd",
