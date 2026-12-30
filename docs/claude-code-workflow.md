@@ -87,7 +87,7 @@ commit時は`-a`やpathspec指定の有無によらず、stage済みの変更と
 
 ## Hooksが担わないこと
 
-- Hooksはmerge可否を保証しない。AGENTS.mdの#106の条件（同一headの必要CIとsemantic review、expected head、個別保留等）を確認する。
+- Hooksはmerge可否を保証しない。AGENTS.mdの#106の条件（Project #172による更新を含む自己点検・同一headの必要CI・保護条件・該当時の独立レビュー・expected head・個別保留等）を確認する。
 - **research / one-shot evaluationのintegrity保証はHooksの責務ではない。**
   評価protocolのseed固定・duplicate layout・one-shot制約等はapplication /
   protocol code側で強制するものであり、`/evaluation-preflight`が行う確認も
