@@ -2,7 +2,9 @@
 
 ## 実行・観測・比較
 
-両AIのconsumer。評価 → 実行・観測 → 対象AI契約の依存方向を守る。戦略・学習・推論・説明は該当AI owner（Heuristicと既存Learningはlisjong、新規Learningはlisjong-learning）。ルール・状態遷移はengine。既存のArena内学習実装は履歴・参照・固定済み実験用。接続方式は未決。[Architecture](docs/architecture.md)を参照。
+新規開発は終了し、過去の実験と再現、seedの記録、稼働中のbot、進行中のT1を担当する。今後のAI開発と新しい対局比較はlisjongに集約する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。部品を移すまでは、ここの既存の実装を使う。
+
+評価 → 実行・観測 → 対象AI契約の依存方向を守る。戦略・学習・推論・説明はlisjong（進行中のT1はlisjong-learning）。ルール・状態遷移はengine。既存のArena内学習実装は履歴・参照・固定済み実験用。[Architecture](docs/architecture.md)を参照。
 
 - 目的に合う開発比較と重要な棋力判断用の独立正式半荘を区別する。候補・相手の実体、指標・K・判定・費用・停止条件を事前固定し、同名mainと採用版の同一性を仮定しない。既存protocolのfamily / artifact / allowlist制限を維持する。
 - Project #138 T1のauthority履歴保護、固定main・trusted checkpoint・合法遷移・権限分離・readbackとT2の禁止path検査を維持。拒否・不整合で停止し、保護解除や再試行をしない。[seed契約](docs/seed-registry.md)に従う。

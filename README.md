@@ -24,7 +24,7 @@ candidate generation             matchup / seeds / rotation
 feature / dataset / training     metrics / artifact / provenance
 ```
 
-[Project #75](https://github.com/lisbun/lisjong-project/issues/75)に沿って両AIの実行・観測・評価を担当します。新規Learningはlisjong-learning、Heuristicと既存Learningはlisjongが担当します。Arena内の既存Learning実装は、
+新規開発は終了し、過去の実験と再現、seedの記録、稼働中のbot、進行中のT1を担当します。今後のAI開発と新しい対局比較はlisjongに集約します（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。部品を移すまでは、ここの既存の実装を使います。Arena内の既存Learning実装は、
 historical / already-locked experimentのpreservation / referenceとして残せます。
 
 重要な境界は次です。

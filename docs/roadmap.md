@@ -2,7 +2,7 @@
 
 ## 目的
 
-`lisjong-arena` は両AIの実行・観測・比較を担当する。Heuristicと既存Learningはlisjong、新規Learningはlisjong-learningが担当する。既存のlisjong接続は再利用候補で、新たな接続方法は未決。
+新規開発は終了し、過去の実験と再現、seedの記録、稼働中のbot、進行中のT1を担当する。今後のAI開発と新しい対局比較はlisjongに集約する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。部品を移すまでは、ここの既存の実装を使う。以下は、既存経路を維持・再利用する時の指針として残す。
 
 長期的なtarget trackは次の2つとする。
 
@@ -350,7 +350,7 @@ prediction quality improvementだけでPolicy strength improvementを主張し�
 
 ## Learned Policy roadmap interaction
 
-新規Learningのfeature / dataset / teacher / trainer / artifact / inferenceはlisjong-learningで開発する。
+今後のfeature / dataset / teacher / trainer / artifact / inferenceはlisjongで開発する。
 
 Arenaは次を担当する。
 
