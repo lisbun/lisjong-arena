@@ -727,6 +727,28 @@
       "state": "RESERVED"
     },
     {
+      "allocation_identity": "266c7edd83903628c9327c6ec02c59922b00059e1384297d90809c101e86a548",
+      "allocation_timestamp": "2026-12-31T00:53:11.005896Z",
+      "arena_revision": "34b08aaad79700a1baa1db8d5f7bf650a26ac5d9",
+      "owner_issue": "lisbun/lisjong-arena#654",
+      "owner_repository": "lisbun/lisjong-arena",
+      "population": "miai-teacher-stage-c",
+      "protocol": "miai-teacher-stage-c-v1",
+      "protocol_revision": "65e6b9b35350fd8c111941fa818d5630c91534c5",
+      "provenance_reference": "https://github.com/lisbun/lisjong-project/issues/155#issuecomment-8211367625",
+      "purpose": "T1 stage C main comparison against Stable, 328 blocks (development, not a formal evaluation)",
+      "schema_version": "arena-seed-allocation-v1",
+      "seed_domain": "lisjong-engine-project-standard-v1-hanchan-v1",
+      "seed_membership": {
+        "first": 656100,
+        "kind": "range",
+        "last": 656427
+      },
+      "seed_membership_identity": "3e14fcb1174c97df3b0769a3be10ab330a12477eba905b5a47faaa033ee1a6c2",
+      "split": "MAIN",
+      "state": "RESERVED"
+    },
+    {
       "allocation_identity": "196ab0bd5969ed851ff713765c6a8321c3ff5f8ac5770e5301419d1924c7c81d",
       "allocation_timestamp": "2026-09-24T22:50:21.494309Z",
       "arena_revision": "bfa578d276555852fd5fac273d5d3f29b7ee9d09",
