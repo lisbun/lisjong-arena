@@ -2,7 +2,7 @@
 
 ## 実行・観測・比較
 
-新規開発は終了し、過去の実験と再現、seedの記録、稼働中のbot、進行中のT1を担当する。今後のAI開発と新しい対局比較はlisjongに集約する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。部品を移すまでは、ここの既存の実装を使う。
+担当は、過去の実験と再現、seedの記録、外部対局への接続（今後のbotをつなぐために必要な最小の変更を含む）、進行中のT1と、残す機能の保守。それ以外の新規開発はしない。今後のAI開発と新しい対局比較はlisjongに集約する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。部品を移すまでは、ここの既存の実装を使う。比較の部品を移す時は、以下の評価の決まりも同じか、より厳しい内容で一緒に移す。
 
 評価 → 実行・観測 → 対象AI契約の依存方向を守る。戦略・学習・推論・説明はlisjong（進行中のT1はlisjong-learning）。ルール・状態遷移はengine。既存のArena内学習実装は履歴・参照・固定済み実験用。[Architecture](docs/architecture.md)を参照。
 

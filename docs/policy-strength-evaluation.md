@@ -21,7 +21,7 @@ Policy strengthに関する情報は、役割ごとに次のownerへ分離する
 
 | Owner | Responsibility |
 | --- | --- |
-| 各AI owner | Policy実装と詳細状態。Heuristic・既存Learningはlisjong、新規Learningはlisjong-learning |
+| 各AI owner | Policy実装と詳細状態。lisjong（進行中のT1はlisjong-learning） |
 | `lisjong-arena` | evaluation protocol、fixed-seed execution、measurement、statistics、evaluation artifact、本書の共通評価方針 |
 | bounded GitHub Issue / PR | 個別evaluation plan、実行条件、artifact参照、解釈、decision、work / decision history |
 | `lisjong-project` | cross-repository direction、ownership、governance |
