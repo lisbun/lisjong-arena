@@ -25,7 +25,7 @@ repository READMEは入口に留め、本ページで「いま正本として読
 | [Testing policy](testing.md) | current test placement, CI coverage, and consolidation gate |
 | [Rust-only consumer compatibility](rust-only-consumer-compatibility.md) | D3: 保存物の読取・再集計と旧Policy再実行の境界、Rust-only移行の順序 |
 
-PolicyInputなどの契約と、今後の学習・推論の意味はlisjongが所有する。進行中のT1はlisjong-learningが担当する。担当は、過去の実験と再現、seedの記録、外部対局への接続（今後のbotをつなぐために必要な最小の変更を含む）、進行中のT1と、残す機能の保守。それ以外の新規開発はしない。今後のAI開発と新しい対局比較はlisjongに集約する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。部品を移すまでは、ここの既存の実装を使う。
+PolicyInputなどの契約と、今後の学習・推論の意味はlisjongが所有する。完了したT1の記録はlisjong-learningに残す。Arenaの担当は、過去の実験と再現、seedの記録、外部対局への接続（今後のbotをつなぐために必要な最小の変更を含む）と、残す機能の保守。それ以外の新規開発はしない。今後のAI開発と新しい対局比較はlisjongに集約する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。部品を移すまでは、ここの既存の実装を使う。
 
 ## 2. Current execution / acquisition operator docs
 
@@ -59,7 +59,7 @@ PolicyInputなどの契約と、今後の学習・推論の意味はlisjongが�
 
 - [#625 実行票](points-pilot-625.md)は戦略上中止（NOT-RUN）。[Project #134](https://github.com/lisbun/lisjong-project/issues/134)の調査は完了。補正効果・採算は未測定。
 - [旧loopのseed設計](strength-loop-seeds.md)・[guard](strength-loop-guard.md)は凍結済みの参考資料。運用の準備・予約を開始しない。
-- [lisjong #285のformal test](hand-belief-formal-test-285.md)は実装済み・未実行。凍結条件は変更しない。
+- [lisjong #285のformal test](hand-belief-formal-test-285.md)は実装済み・未実行のまま、[2027-01-01に終了](https://github.com/lisbun/lisjong/issues/285)。手順は記録として残し、実行しない。
 ### Bounded evaluation contracts pending execution
 
 - [Progression development evaluation](progression-development-evaluation.md) — Issue #252のfeasibility gate + paired passive-x3 development screen（real executionはmerge後のoperator作業）

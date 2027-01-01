@@ -24,7 +24,7 @@ candidate generation             matchup / seeds / rotation
 feature / dataset / training     metrics / artifact / provenance
 ```
 
-担当は、過去の実験と再現、seedの記録、外部対局への接続（今後のbotをつなぐために必要な最小の変更を含む）、進行中のT1と、残す機能の保守です。それ以外の新規開発はしません。今後のAI開発と新しい対局比較はlisjongに集約します（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。部品を移すまでは、ここの既存の実装を使います。Arena内の既存Learning実装は、
+担当は、過去の実験と再現、seedの記録、外部対局への接続（今後のbotをつなぐために必要な最小の変更を含む）と、残す機能の保守です。それ以外の新規開発はしません。今後のAI開発と新しい対局比較はlisjongに集約します（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。部品を移すまでは、ここの既存の実装を使います。Arena内の既存Learning実装は、
 historical / already-locked experimentのpreservation / referenceとして残せます。
 
 重要な境界は次です。
