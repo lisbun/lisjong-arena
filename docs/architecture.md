@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`lisjong-arena` はHeuristicとLearningを実行・観測・比較する。既存の接続先はlisjongとengine。新規Learningの接続方式は未決であり、両AIのconsumerという責務は新規経路の動作保証ではない。
+`lisjong-arena` はHeuristicとLearningを実行・観測・比較する。既存の接続先はlisjongとengine。担当は、過去の実験と再現、seedの記録、外部対局への接続（今後のbotをつなぐために必要な最小の変更を含む）、進行中のT1と、残す機能の保守。それ以外の新規開発はしない。今後のAI開発と新しい対局比較はlisjongに集約する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。部品を移すまでは、ここの既存の実装を使う。以下は既存経路の設計を示す。
 
 project-wideなrepository responsibilityとdependency directionは[`lisjong-project`](https://github.com/lisbun/lisjong-project)の[`docs/architecture.md`](https://github.com/lisbun/lisjong-project/blob/main/docs/architecture.md)を正本とする。本書は、その方針を`lisjong-arena`内部の責務・依存方向・promotion boundaryへ具体化するrepository-local architectureの正本である。
 
@@ -179,7 +179,7 @@ splitは、例えば次のpressureが複数同時に具体化した場合だけ�
 - 一責務に明確に独立したdistribution / lifecycle contractが成立する
 - historical / transitional packageのpreservation burdenがtarget responsibilityのrelease / dependency lifecycleをmaterially阻害する
 
-Arena内部のExecution / Evaluation分割とAIの開発先を区別する。新規Learningの開発先はlisjong-learning。既存コードは一括移管しない。
+Arena内部のExecution / Evaluation分割とAIの開発先を区別する。今後の学習・予測の開発先はlisjong。既存コードは一括移管せず、必要な部分だけを移す。
 
 ## Execution / Observation
 
@@ -380,7 +380,7 @@ existing Arena implementation
     = historical / reference / transitional
 
 new canonical feature / dataset / teacher / trainer / model / inference
-    = lisjong-learning
+    = lisjong
 ```
 
 ### Purpose-specific before generic
@@ -466,7 +466,7 @@ INVALID
 
 ## AI / Learning semantics ownership
 
-[Project #75](https://github.com/lisbun/lisjong-project/issues/75)・ADR 0012に従い、以下の意味は該当AI owner（Heuristic・既存Learningはlisjong、新規Learningはlisjong-learning）が管理する。以降のlisjong固有の型・契約は既存経路を指す。
+[Project #75](https://github.com/lisbun/lisjong-project/issues/75)・ADR 0012・ADR 0014に従い、以下の意味はlisjongが管理する（進行中のT1はlisjong-learning）。以降のlisjong固有の型・契約は既存経路を指す。
 
 - `Policy`
 - `DecisionContext` / `PolicyInput`
@@ -656,6 +656,8 @@ candidate strength comparison
 historical Arena experimentのdataset / checkpoint identityはそのまま保持する。positive experimentをproduction promotionと同義にせず、新しいcanonical pathへのbulk migrationも要求しない。
 
 ## Ownership matrix
+
+`lisjong-learning` は進行中のT1に限る。evaluationの行は、部品をlisjongへ移すまでの既存経路を指す。
 
 | Responsibility | Contract owner | Typical physical owner |
 | --- | --- | --- |

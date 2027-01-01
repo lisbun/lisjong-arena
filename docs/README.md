@@ -25,7 +25,7 @@ repository READMEは入口に留め、本ページで「いま正本として読
 | [Testing policy](testing.md) | current test placement, CI coverage, and consolidation gate |
 | [Rust-only consumer compatibility](rust-only-consumer-compatibility.md) | D3: 保存物の読取・再集計と旧Policy再実行の境界、Rust-only移行の順序 |
 
-既存のPolicyInputなどはlisjongが所有する。新規Learningはlisjong-learningが学習・推論の意味を持つ。Arenaは両AIの実行・比較を担う。
+PolicyInputなどの契約と、今後の学習・推論の意味はlisjongが所有する。進行中のT1はlisjong-learningが担当する。担当は、過去の実験と再現、seedの記録、外部対局への接続（今後のbotをつなぐために必要な最小の変更を含む）、進行中のT1と、残す機能の保守。それ以外の新規開発はしない。今後のAI開発と新しい対局比較はlisjongに集約する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。部品を移すまでは、ここの既存の実装を使う。
 
 ## 2. Current execution / acquisition operator docs
 

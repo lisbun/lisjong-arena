@@ -21,7 +21,7 @@ Policy strengthに関する情報は、役割ごとに次のownerへ分離する
 
 | Owner | Responsibility |
 | --- | --- |
-| 各AI owner | Policy実装と詳細状態。Heuristic・既存Learningはlisjong、新規Learningはlisjong-learning |
+| 各AI owner | Policy実装と詳細状態。lisjong（進行中のT1はlisjong-learning） |
 | `lisjong-arena` | evaluation protocol、fixed-seed execution、measurement、statistics、evaluation artifact、本書の共通評価方針 |
 | bounded GitHub Issue / PR | 個別evaluation plan、実行条件、artifact参照、解釈、decision、work / decision history |
 | `lisjong-project` | cross-repository direction、ownership、governance |
@@ -39,7 +39,7 @@ decision、cross-repository governanceを複数の場所で独立に更新しな
 - [Heuristic engine v1](heuristic-candidate-engine-aabb-half.md)は同一revision・登録済みHeuristic・学習artifactなし。[既存Learning](learning-candidate-engine-aabb.md)はL2a対旧Arm Yの固定binding。旧OverallのH/L契約を含めfamily・artifact・allowlistを維持し、Hybridや新規Learningの受理を仮定しない。
 - 長期比較は必要な節目に固定baselineへ直接行い、世代間の差を加算しない。Overallの指定・継承や毎回の対C0・AI間比較は不要。旧4配置・engine 6配置の指標や母数を混合しない。
 - 実行前に候補・相手・主指標・効果量・block分散・検出力・K・判定・多重性・停止条件・費用・環境を目的に応じて固定する。開発・再確認・正式評価のpopulationを分離し、使用済み・RETIRED seedで独立性を主張しない。追加seed・条件変更で救済しない。
-- [AGENTS.md](../AGENTS.md)の#439局単位記録を同じ実行で満たす。局を独立標本にしない。監視不能なら停止し、技術STOP / INVALIDと科学的結果を区別する。独立verifyと独立レビューを維持する。
+- [新規評価の局単位記録チェック](heuristic-candidate-aabb-half.md)（#439）を同じ実行で満たす。局を独立標本にしない。監視不能なら停止し、技術STOP / INVALIDと科学的結果を区別する。独立verifyと独立レビューを維持する。
 
 ## ABBB単局の開発比較
 
